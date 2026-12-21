@@ -1,0 +1,10 @@
+# Build output
+/target/
+
+# Runtime workspace state (checkpoints, screenshots, Chrome profile, downloads)
+/.teachflow/
+/downloads/
+
+# Local logs / editor noise
+*.log
+.DS_Store

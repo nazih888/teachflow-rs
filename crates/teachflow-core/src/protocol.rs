@@ -1,0 +1,1200 @@
+//! Brain protocol — tolerant parsing and validation of the JSON decisions
+//! produced by language models.
+//!
+//! Models are unreliable JSON generators. This module:
+//!  - extracts a JSON object from prose / fenced code blocks,
+//!  - normalizes camelCase keys and common field aliases,
+//!  - fills missing ids and defaults in intent analysis,
+//!  - accepts several common action tool names,
+//!  - validates the decision into the typed [`BrainDecision`] model,
+//!  - synthesizes a default expected outcome for mutations so verification is
+//!    never skipped.
+
+use crate::types::*;
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+
+// ---------------------------------------------------------------------------
+// JSON extraction
+// ---------------------------------------------------------------------------
+
+fn strip_trailing_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escape = false;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn find_balanced_object(input: &str) -> Option<&str> {
+    let start = input.find('{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (offset, ch) in input[start..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&input[start..start + offset + ch.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract the first JSON object from a model response.
+pub fn extract_json_object(text: &str) -> Result<Value, String> {
+    let mut candidate = text.trim();
+    if let Some(stripped) = candidate.strip_prefix("```") {
+        let after_lang = stripped.find('\n').map(|i| &stripped[i + 1..]).unwrap_or(stripped);
+        candidate = after_lang.trim();
+        if let Some(end) = candidate.rfind("```") {
+            candidate = candidate[..end].trim();
+        }
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(candidate) {
+        if value.is_object() {
+            return Ok(value);
+        }
+    }
+    let Some(slice) = find_balanced_object(candidate) else {
+        return Err(format!(
+            "no JSON object found in the model response (starts with: {})",
+            candidate.chars().take(160).collect::<String>()
+        ));
+    };
+    let cleaned = strip_trailing_commas(slice);
+    serde_json::from_str::<Value>(&cleaned).map_err(|err| {
+        format!(
+            "invalid JSON object: {err} (starts with: {})",
+            slice.chars().take(200).collect::<String>()
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Key normalization
+// ---------------------------------------------------------------------------
+
+fn camel_to_snake(key: &str) -> String {
+    if !key.chars().any(|c| c.is_ascii_uppercase()) {
+        return key.to_string();
+    }
+    let mut out = String::with_capacity(key.len() + 4);
+    for (index, ch) in key.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let original = std::mem::take(map);
+            for (key, mut child) in original {
+                normalize_keys(&mut child);
+                map.insert(camel_to_snake(&key), child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn string_array(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let items: Vec<Value> = text
+                .split('\n')
+                .map(|s| s.trim().trim_start_matches("- ").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(Value::String)
+                .collect();
+            *value = Value::Array(items);
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                if !item.is_string() {
+                    *item = Value::String(item.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ensure_string(map: &mut Map<String, Value>, key: &str, fallback: &str) {
+    let needs = map
+        .get(key)
+        .map(|v| v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(true))
+        .unwrap_or(true);
+    if needs {
+        map.insert(key.to_string(), Value::String(fallback.to_string()));
+    }
+}
+
+fn ensure_id(map: &mut Map<String, Value>, prefix: &str) {
+    let needs = map
+        .get("id")
+        .map(|v| v.as_str().map(|s| s.trim().is_empty()).unwrap_or(true))
+        .unwrap_or(true);
+    if needs {
+        map.insert(
+            "id".to_string(),
+            Value::String(format!("{prefix}-{}", short_id())),
+        );
+    }
+}
+
+fn object_or_string_array(
+    value: &mut Value,
+    prefix: &str,
+    string_key: &str,
+    extra: impl Fn(&mut Map<String, Value>),
+) {
+    if value.is_null() {
+        *value = Value::Array(vec![]);
+        return;
+    }
+    if let Some(text) = value.as_str().map(str::to_string) {
+        *value = Value::Array(vec![Value::String(text)]);
+    }
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if let Some(text) = item.as_str().map(str::to_string) {
+            let mut map = Map::new();
+            map.insert(string_key.to_string(), Value::String(text));
+            *item = Value::Object(map);
+        }
+        if let Some(map) = item.as_object_mut() {
+            ensure_id(map, prefix);
+            extra(map);
+        }
+    }
+}
+
+fn normalize_fact_status(value: &mut Value) {
+    let Some(text) = value.as_str().map(|s| s.to_lowercase()) else {
+        return;
+    };
+    let mapped = match text.as_str() {
+        "confirmed" | "verified" | "fact" | "certain" => "confirmed",
+        "inferred" | "assumed" | "assumption" | "likely" => "inferred",
+        "unknown" | "uncertain" => "unknown",
+        "conflicting" | "contradiction" | "conflict" => "conflicting",
+        "outdated" | "stale" | "old" => "outdated",
+        _ => "inferred",
+    };
+    *value = Value::String(mapped.to_string());
+}
+
+fn normalize_fact_items(value: &mut Value) {
+    if let Some(text) = value.as_str().map(str::to_string) {
+        *value = Value::Array(vec![json!({ "statement": text })]);
+    }
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if let Some(text) = item.as_str().map(str::to_string) {
+            *item = json!({ "statement": text });
+        }
+        if let Some(map) = item.as_object_mut() {
+            if !map.contains_key("statement") {
+                if let Some(text) = map
+                    .remove("fact")
+                    .or_else(|| map.remove("text"))
+                    .or_else(|| map.remove("claim"))
+                {
+                    map.insert("statement".to_string(), text);
+                }
+            }
+            ensure_string(map, "statement", "");
+            if let Some(status) = map.get_mut("status") {
+                normalize_fact_status(status);
+            }
+            if let Some(source) = map.get_mut("source") {
+                if !source.is_string() {
+                    *source = Value::String(source.to_string());
+                }
+            }
+            if let Some(evidence) = map.get_mut("evidence") {
+                if !evidence.is_string() {
+                    *evidence = Value::String(evidence.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn normalize_task_spec(spec: &mut Map<String, Value>) {
+    if !spec.contains_key("objective") {
+        spec.insert("objective".to_string(), Value::String(String::new()));
+    }
+    if let Some(value) = spec.remove("requirements") {
+        spec.entry("explicit_requirements".to_string()).or_insert(value);
+    }
+    for (key, prefix, string_key) in [
+        ("explicit_requirements", "r", "description"),
+        ("implicit_requirements", "r", "description"),
+    ] {
+        if let Some(value) = spec.get_mut(key) {
+            let explicit = key == "explicit_requirements";
+            object_or_string_array(value, prefix, string_key, |map| {
+                ensure_string(map, "description", "");
+                map.insert("explicit".to_string(), Value::Bool(explicit));
+            });
+        }
+    }
+    if let Some(value) = spec.get_mut("constraints") {
+        object_or_string_array(value, "c", "description", |map| {
+            ensure_string(map, "description", "");
+            map.entry("hard".to_string()).or_insert(Value::Bool(true));
+        });
+    }
+    if let Some(value) = spec.get_mut("deliverables") {
+        object_or_string_array(value, "d", "description", |map| {
+            ensure_string(map, "description", "");
+            ensure_string(map, "kind", "");
+        });
+    }
+    if let Some(value) = spec.get_mut("unknowns") {
+        object_or_string_array(value, "u", "question", |map| {
+            ensure_string(map, "question", "");
+            map.entry("material".to_string()).or_insert(Value::Bool(true));
+            map.entry("can_discover_safely".to_string())
+                .or_insert(Value::Bool(false));
+        });
+    }
+    if let Some(value) = spec.get_mut("assumptions") {
+        object_or_string_array(value, "as", "statement", |map| {
+            ensure_string(map, "statement", "");
+            map.entry("reversible".to_string()).or_insert(Value::Bool(true));
+            map.entry("created_at".to_string())
+                .or_insert(Value::String(Utc::now().to_rfc3339()));
+        });
+    }
+    if let Some(value) = spec.get_mut("completion_criteria") {
+        object_or_string_array(value, "cc", "description", |map| {
+            ensure_string(map, "description", "");
+        });
+    }
+    if let Some(value) = spec.get_mut("preferences") {
+        string_array(value);
+    }
+    if let Some(value) = spec.get_mut("prohibited_actions") {
+        string_array(value);
+    }
+}
+
+fn normalize_plan_drafts(value: &mut Value) {
+    if let Some(text) = value.as_str().map(str::to_string) {
+        *value = Value::Array(vec![json!({ "title": text })]);
+    }
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if let Some(text) = item.as_str().map(str::to_string) {
+            *item = json!({ "title": text });
+        }
+        if let Some(map) = item.as_object_mut() {
+            if !map.contains_key("title") {
+                if let Some(text) = map
+                    .remove("step")
+                    .or_else(|| map.remove("name"))
+                    .or_else(|| map.remove("description"))
+                {
+                    map.insert("title".to_string(), text);
+                }
+            }
+            ensure_string(map, "title", "Next step");
+            if let Some(deps) = map.get_mut("depends_on") {
+                string_array(deps);
+            }
+            if let Some(refs) = map.get_mut("goal_refs") {
+                string_array(refs);
+            }
+        }
+    }
+}
+
+/// Normalize the intent analysis JSON into a shape `GoalAnalysis` can parse.
+pub fn normalize_goal_analysis(mut value: Value) -> Value {
+    normalize_keys(&mut value);
+    if !value.is_object() {
+        return value;
+    }
+    let obj = value.as_object_mut().unwrap();
+
+    let plan = obj
+        .remove("initial_plan")
+        .or_else(|| obj.remove("plan"))
+        .or_else(|| obj.remove("steps"));
+    let top_level_keys = [
+        "objective",
+        "intent_summary",
+        "explicit_requirements",
+        "requirements",
+        "implicit_requirements",
+        "preferences",
+        "constraints",
+        "deliverables",
+        "prohibited_actions",
+        "unknowns",
+        "assumptions",
+        "completion_criteria",
+    ];
+    if !obj.get("task_spec").map(|v| v.is_object()).unwrap_or(false) {
+        let mut spec = Map::new();
+        for key in top_level_keys {
+            if let Some(v) = obj.remove(key) {
+                spec.insert(key.to_string(), v);
+            }
+        }
+        if !spec.is_empty() {
+            obj.insert("task_spec".to_string(), Value::Object(spec));
+        }
+    }
+    if let Some(plan) = plan {
+        obj.insert("initial_plan".to_string(), plan);
+    }
+    if let Some(spec) = obj.get_mut("task_spec").and_then(|v| v.as_object_mut()) {
+        normalize_task_spec(spec);
+    }
+    if let Some(plan) = obj.get_mut("initial_plan") {
+        normalize_plan_drafts(plan);
+    }
+    if let Some(questions) = obj.get_mut("clarification_questions") {
+        string_array(questions);
+    }
+    if !obj.contains_key("needs_clarification") {
+        let has_questions = obj
+            .get("clarification_questions")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        obj.insert("needs_clarification".to_string(), Value::Bool(has_questions));
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Decision normalization
+// ---------------------------------------------------------------------------
+
+fn canonical_tool(tool: &str) -> String {
+    let normalized = tool
+        .trim()
+        .to_lowercase()
+        .replace([' ', '-'], "_");
+    match normalized.as_str() {
+        "goto" | "go_to" | "navigate_to" | "open_url" | "visit" => "navigate",
+        "new_tab" | "create_tab" => "open_tab",
+        "close" | "close_current_tab" => "close_tab",
+        "tabs" | "get_tabs" => "list_tabs",
+        "type" | "input" | "fill" | "set_text" | "type_into" => "type_text",
+        "press_key" | "keypress" | "hotkey" | "key" => "press",
+        "scroll_page" | "scroll_by" => "scroll",
+        "select" | "choose" | "choose_option" => "select_option",
+        "upload" | "attach_file" | "choose_file" => "upload_file",
+        "download_file" | "save_file" => "download",
+        "extract" | "get_text" | "read_text" | "extract_text_from" => "extract_text",
+        "screenshot" | "capture_screenshot" | "capture" => "screenshot",
+        "sleep" | "pause" | "delay" => "wait",
+        "read" | "read_text_file" | "open_file" => "read_file",
+        "write" | "write_text_file" | "save_file_content" => "write_file",
+        "ls" | "list_dir" | "list_directory" | "dir" => "list_files",
+        "bash" | "shell" | "run" | "exec" | "execute" | "execute_command" | "terminal"
+        | "run_command" | "shell_command" => "terminal_exec",
+        "spawn" | "start_process" | "background_command" => "terminal_spawn",
+        "ask" | "ask_user_for_help" | "request_user" | "request_help" | "handoff"
+        | "request_intervention" => "ask_user",
+        "done" | "complete" | "finish_task" | "task_complete" => "finish",
+        other => other,
+    }
+    .to_string()
+}
+
+fn take_string(map: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = map.remove(*key) {
+            if let Some(text) = value.as_str() {
+                return Some(text.to_string());
+            }
+            if let Some(number) = value.as_i64() {
+                return Some(number.to_string());
+            }
+            if !value.is_null() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn set_if_missing(map: &mut Map<String, Value>, key: &str, value: Value) {
+    let missing = map
+        .get(key)
+        .map(|v| v.is_null())
+        .unwrap_or(true);
+    if missing {
+        map.insert(key.to_string(), value);
+    }
+}
+
+fn normalize_action(action: &mut Value) -> Result<(), String> {
+    let Some(map) = action.as_object_mut() else {
+        return Err("action must be a JSON object".to_string());
+    };
+    let tool = take_string(map, &["tool", "tool_name", "name", "type", "action_type"])
+        .or_else(|| take_string(map, &["action"]))
+        .ok_or_else(|| "action object has no tool name".to_string())?;
+    let tool = canonical_tool(&tool);
+    map.insert("tool".to_string(), Value::String(tool.clone()));
+
+    // Common reference aliases.
+    if !map.contains_key("ref") {
+        if let Some(reference) = take_string(
+            map,
+            &["ref_id", "element_id", "element", "target_ref", "id", "selector", "target"],
+        ) {
+            map.insert("ref".to_string(), Value::String(reference));
+        }
+    }
+    if !map.contains_key("tab_id") {
+        if let Some(tab) = take_string(map, &["tab", "tabid"]) {
+            map.insert("tab_id".to_string(), Value::String(tab));
+        }
+    }
+
+    let required_string = |map: &mut Map<String, Value>, key: &str| {
+        set_if_missing(map, key, Value::String(String::new()));
+        if map.get(key).map(|v| v.is_null()).unwrap_or(false) {
+            map.insert(key.to_string(), Value::String(String::new()));
+        }
+    };
+
+    match tool.as_str() {
+        "observe" => {
+            if let Some(mode) = map.get("mode").and_then(|v| v.as_str()).map(str::to_lowercase) {
+                let mode = match mode.as_str() {
+                    "full" | "detailed" => "full",
+                    _ => "compact",
+                };
+                map.insert("mode".to_string(), Value::String(mode.to_string()));
+            }
+        }
+        "navigate" => {
+            if let Some(url) = take_string(map, &["url", "href", "link", "address"]) {
+                map.insert("url".to_string(), Value::String(url));
+            }
+            required_string(map, "url");
+            required_string(map, "tab_id");
+        }
+        "open_tab" => {
+            if let Some(url) = take_string(map, &["url", "href", "link", "address"]) {
+                map.insert("url".to_string(), Value::String(url));
+            }
+            required_string(map, "url");
+        }
+        "close_tab" => required_string(map, "tab_id"),
+        "click" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+        }
+        "type_text" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+            if let Some(text) = take_string(map, &["text", "value", "content", "input"]) {
+                map.insert("text".to_string(), Value::String(text));
+            }
+            required_string(map, "text");
+        }
+        "press" => {
+            required_string(map, "tab_id");
+            if let Some(key) = take_string(map, &["key", "key_name", "text", "value"]) {
+                map.insert("key".to_string(), Value::String(key));
+            }
+            required_string(map, "key");
+        }
+        "scroll" => {
+            required_string(map, "tab_id");
+            if !map.contains_key("delta_y") {
+                let delta = take_string(map, &["delta", "amount", "pixels", "y", "delta_y"]);
+                let parsed = delta
+                    .and_then(|d| d.parse::<f64>().ok())
+                    .unwrap_or(600.0);
+                map.insert(
+                    "delta_y".to_string(),
+                    Value::Number(serde_json::Number::from(parsed as i64)),
+                );
+            }
+        }
+        "select_option" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+            if let Some(value) = take_string(map, &["value", "option", "label", "text"]) {
+                map.insert("value".to_string(), Value::String(value));
+            }
+            required_string(map, "value");
+        }
+        "upload_file" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+            if let Some(path) = take_string(map, &["path", "file", "file_path", "filename"]) {
+                map.insert("path".to_string(), Value::String(path));
+            }
+            required_string(map, "path");
+        }
+        "download" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+        }
+        "extract_text" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+        }
+        "screenshot" => required_string(map, "tab_id"),
+        "wait" => {
+            if !map.contains_key("ms") {
+                let had_seconds = map.contains_key("seconds");
+                let ms = take_string(map, &["ms", "milliseconds", "duration", "seconds"])
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(500.0);
+                let ms = if had_seconds { ms * 1000.0 } else { ms };
+                map.insert(
+                    "ms".to_string(),
+                    Value::Number(serde_json::Number::from(ms.clamp(0.0, 30_000.0) as u64)),
+                );
+            }
+        }
+        "read_file" => {
+            if let Some(path) = take_string(map, &["path", "file", "file_path", "filename"]) {
+                map.insert("path".to_string(), Value::String(path));
+            }
+            required_string(map, "path");
+        }
+        "write_file" => {
+            if let Some(path) = take_string(map, &["path", "file", "file_path", "filename"]) {
+                map.insert("path".to_string(), Value::String(path));
+            }
+            required_string(map, "path");
+            if let Some(content) = take_string(map, &["content", "text", "data"]) {
+                map.insert("content".to_string(), Value::String(content));
+            }
+            required_string(map, "content");
+        }
+        "terminal_exec" | "terminal_spawn" => {
+            if let Some(command) = take_string(map, &["command", "cmd", "script", "code"]) {
+                map.insert("command".to_string(), Value::String(command));
+            }
+            required_string(map, "command");
+        }
+        "terminal_write" => {
+            required_string(map, "job_id");
+            required_string(map, "text");
+        }
+        "terminal_read" | "terminal_kill" => {
+            if tool == "terminal_kill" {
+                required_string(map, "job_id");
+            }
+        }
+        "ask_user" => {
+            if let Some(message) = take_string(map, &["message", "question", "prompt", "text"]) {
+                map.insert("message".to_string(), Value::String(message));
+            }
+            required_string(map, "message");
+            let reason = take_string(map, &["reason", "kind", "type"])
+                .unwrap_or_else(|| "user_choice".to_string())
+                .to_lowercase();
+            let reason = match reason.as_str() {
+                "login" | "auth" | "authentication" | "sign_in" => "login",
+                "captcha" | "cloudflare" | "challenge" | "anti_bot" | "bot_check" => "captcha",
+                "permission" | "approval" | "confirm" | "confirmation" => "permission",
+                "missing_tab" | "tab" | "no_tab" => "missing_tab",
+                "ui" | "navigation" | "navigate" => "ui_navigation",
+                _ => "user_choice",
+            };
+            map.insert("reason".to_string(), Value::String(reason.to_string()));
+        }
+        "finish" => {
+            if let Some(message) = take_string(map, &["message", "summary", "result", "answer", "text"]) {
+                map.insert("message".to_string(), Value::String(message));
+            }
+            required_string(map, "message");
+        }
+        "list_tabs" | "list_files" | "terminal_list_jobs" => {}
+        other => {
+            return Err(format!(
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, list_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, ask_user, finish"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_expected_outcome(value: &mut Value, purpose: &str) {
+    if let Some(text) = value.as_str().map(str::to_string) {
+        *value = json!({ "kind": "custom", "description": text });
+    }
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let kind = take_string(map, &["kind", "type", "outcome"])
+        .unwrap_or_else(|| "state_changed".to_string())
+        .to_lowercase();
+    let kind = match kind.as_str() {
+        "state_change" | "changed" | "change" | "state_changed" => "state_changed",
+        "visible" | "element_appears" | "element_visible" => "element_visible",
+        "text" | "text_present" | "content_present" => "text_present",
+        "dialog" | "modal" | "dialog_visible" => "dialog_visible",
+        "url" | "url_contains" | "navigated" => "url_contains",
+        "value" | "value_changed" => "value_changed",
+        "download" | "download_started" | "file_downloaded" => "download_started",
+        "navigation" | "navigation_completed" | "page_loaded" => "navigation_completed",
+        _ => "custom",
+    };
+    map.insert("kind".to_string(), Value::String(kind.to_string()));
+    if !map.contains_key("description") || map.get("description").map(|v| v.is_null()).unwrap_or(true) {
+        map.insert("description".to_string(), Value::String(purpose.to_string()));
+    }
+    if let Some(target) = map.get_mut("target") {
+        if !target.is_string() && !target.is_null() {
+            *target = Value::String(target.to_string());
+        }
+    }
+    if let Some(keywords) = map.get_mut("evidence_keywords") {
+        string_array(keywords);
+    }
+}
+
+fn normalize_updates(value: &mut Value, kind: &str) {
+    if let Some(map) = value.as_object().cloned() {
+        let mut array = Vec::new();
+        for (id, item) in map {
+            match item {
+                Value::Bool(done) => {
+                    if kind == "requirement" {
+                        array.push(json!({ "id": id, "satisfied": done }));
+                    } else {
+                        array.push(json!({ "id": id, "completed": done }));
+                    }
+                }
+                Value::String(evidence) => {
+                    if kind == "requirement" {
+                        array.push(json!({ "id": id, "satisfied": true, "evidence": evidence }));
+                    } else {
+                        array.push(json!({ "id": id, "completed": true, "evidence": evidence }));
+                    }
+                }
+                Value::Object(mut obj) => {
+                    obj.insert("id".to_string(), Value::String(id));
+                    array.push(Value::Object(obj));
+                }
+                _ => {}
+            }
+        }
+        *value = Value::Array(array);
+    }
+    if let Some(items) = value.as_array_mut() {
+        for item in items.iter_mut() {
+            if let Some(map) = item.as_object_mut() {
+                ensure_id(map, if kind == "requirement" { "r" } else { "d" });
+            }
+        }
+    }
+}
+
+fn clamp_score(value: f32) -> f32 {
+    if value > 1.0 {
+        (value / 100.0).clamp(0.0, 1.0)
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Normalize a raw decision JSON object into a parseable `BrainDecision`.
+pub fn normalize_decision(mut value: Value) -> Value {
+    normalize_keys(&mut value);
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+
+    // Top-level tool format: {"tool": "...", ...} -> {"action": {...}}
+    let action_missing = obj
+        .get("action")
+        .map(|a| a.is_null())
+        .unwrap_or(true);
+    if action_missing {
+        let tool = take_string(obj, &["tool", "tool_name", "action_name"]);
+        if let Some(tool) = tool {
+            let mut action = Map::new();
+            action.insert("tool".to_string(), Value::String(tool));
+            for alias in ["args", "arguments", "input", "action_input", "parameters"] {
+                if let Some(Value::Object(args)) = obj.remove(alias) {
+                    for (k, v) in args {
+                        action.insert(k, v);
+                    }
+                }
+            }
+            let known: &[&str] = &[
+                "turn",
+                "state_assessment",
+                "plan_update",
+                "purpose",
+                "expected_outcome",
+                "evidence_needed",
+                "uncertainty",
+                "confidence",
+                "facts",
+                "requirement_updates",
+                "deliverable_updates",
+                "resolve_blockers",
+                "blocker",
+                "complete_step",
+                "note",
+                "thought",
+                "reasoning",
+                "action",
+            ];
+            let keys: Vec<String> = obj.keys().cloned().collect();
+            for key in keys {
+                if known.contains(&key.as_str()) {
+                    continue;
+                }
+                if let Some(v) = obj.remove(&key) {
+                    action.insert(key, v);
+                }
+            }
+            obj.insert("action".to_string(), Value::Object(action));
+        }
+    }
+
+    // Common top-level aliases.
+    for (from, to) in [
+        ("expected", "expected_outcome"),
+        ("expectation", "expected_outcome"),
+        ("evidence", "evidence_needed"),
+        ("state", "state_assessment"),
+        ("assessment", "state_assessment"),
+        ("completed_step", "complete_step"),
+    ] {
+        if !obj.contains_key(to) {
+            if let Some(value) = obj.remove(from) {
+                obj.insert(to.to_string(), value);
+            }
+        }
+    }
+
+    if let Some(facts) = obj.get_mut("facts") {
+        normalize_fact_items(facts);
+    }
+    if let Some(value) = obj.get_mut("requirement_updates") {
+        normalize_updates(value, "requirement");
+    }
+    if let Some(value) = obj.get_mut("deliverable_updates") {
+        normalize_updates(value, "deliverable");
+    }
+    if let Some(value) = obj.get_mut("resolve_blockers") {
+        string_array(value);
+    }
+    if let Some(value) = obj.get_mut("evidence_needed") {
+        string_array(value);
+    }
+    if let Some(plan_update) = obj.get_mut("plan_update") {
+        if let Some(map) = plan_update.as_object_mut() {
+            if let Some(value) = map.get_mut("replace_pending") {
+                normalize_plan_drafts(value);
+            }
+            for key in ["complete", "invalidate"] {
+                if let Some(value) = map.get_mut(key) {
+                    string_array(value);
+                }
+            }
+        }
+    }
+    if let Some(blocker) = obj.get_mut("blocker") {
+        if let Some(text) = blocker.as_str().map(str::to_string) {
+            *blocker = json!({
+                "description": text,
+                "kind": "other",
+                "requires_user": true
+            });
+        }
+        if let Some(map) = blocker.as_object_mut() {
+            ensure_string(map, "description", "");
+            if let Some(kind) = map.get_mut("kind") {
+                if let Some(text) = kind.as_str().map(|s| s.to_lowercase()) {
+                    let mapped = match text.as_str() {
+                        "auth" | "login" | "authentication" => "authentication",
+                        "captcha" | "cloudflare" | "challenge" | "anti_bot" => "captcha",
+                        "permission" | "approval" => "permission",
+                        "missing_app" | "missing_application" => "missing_application",
+                        "missing_info" | "missing_information" => "missing_information",
+                        "dialog" | "unexpected_dialog" => "unexpected_dialog",
+                        "network" | "offline" => "network",
+                        "policy" | "blocked" => "policy",
+                        _ => "other",
+                    };
+                    *kind = Value::String(mapped.to_string());
+                }
+            }
+        }
+    }
+
+    let purpose = obj
+        .get("purpose")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(expected) = obj.get_mut("expected_outcome") {
+        if !expected.is_null() {
+            normalize_expected_outcome(expected, &purpose);
+        }
+    }
+
+    if let Some(action) = obj.get_mut("action") {
+        if !action.is_null() {
+            if action.is_string() {
+                let text = action.as_str().unwrap_or("").to_string();
+                *action = json!({ "tool": text });
+            }
+            if let Err(err) = normalize_action(action) {
+                obj.insert("__error".to_string(), Value::String(err));
+            }
+        }
+    }
+
+    for key in ["uncertainty", "confidence"] {
+        if let Some(value) = obj.get_mut(key) {
+            if let Some(number) = value.as_f64() {
+                *value = json!(clamp_score(number as f32));
+            } else if let Some(text) = value.as_str() {
+                if let Ok(number) = text.trim_end_matches('%').parse::<f64>() {
+                    let score = if text.ends_with('%') {
+                        (number / 100.0) as f32
+                    } else {
+                        number as f32
+                    };
+                    *value = json!(clamp_score(score));
+                }
+            }
+        }
+    }
+    value
+}
+
+fn is_mutating_action(action: &ComputerAction) -> bool {
+    crate::permissions::action_is_mutating(action)
+}
+
+/// Fill tab defaults from the world so the brain may omit the active tab id.
+pub fn fill_action_defaults(action: &mut ComputerAction, world: &WorldState) {
+    let default_tab = world.active_or_first_tab();
+    let fix = |value: &mut String| {
+        if value.trim().is_empty() || value == "active" || value == "current" {
+            if let Some(tab) = &default_tab {
+                *value = tab.clone();
+            }
+        }
+    };
+    match action {
+        ComputerAction::Navigate { tab_id, .. }
+        | ComputerAction::Click { tab_id, .. }
+        | ComputerAction::TypeText { tab_id, .. }
+        | ComputerAction::Press { tab_id, .. }
+        | ComputerAction::SelectOption { tab_id, .. }
+        | ComputerAction::UploadFile { tab_id, .. }
+        | ComputerAction::Download { tab_id, .. }
+        | ComputerAction::ExtractText { tab_id, .. }
+        | ComputerAction::Screenshot { tab_id }
+        | ComputerAction::CloseTab { tab_id } => fix(tab_id),
+        ComputerAction::Scroll { tab_id, .. } => fix(tab_id),
+        ComputerAction::Observe { tab_id, .. } | ComputerAction::Wait { tab_id, .. } => {
+            if let Some(id) = tab_id {
+                fix(id);
+            }
+        }
+        _ => {}
+    }
+    match action {
+        ComputerAction::Click { ref_id, .. }
+        | ComputerAction::TypeText { ref_id, .. }
+        | ComputerAction::SelectOption { ref_id, .. }
+        | ComputerAction::UploadFile { ref_id, .. }
+        | ComputerAction::Download { ref_id, .. }
+        | ComputerAction::ExtractText { ref_id, .. } => {
+            *ref_id = Observation::norm_ref(ref_id);
+        }
+        ComputerAction::Scroll { ref_id, .. } => {
+            if let Some(id) = ref_id {
+                *id = Observation::norm_ref(id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_decision(mut decision: BrainDecision) -> Result<BrainDecision, String> {
+    decision.uncertainty = clamp_score(decision.uncertainty);
+    decision.confidence = clamp_score(decision.confidence);
+
+    if let Some(action) = &decision.action {
+        if is_mutating_action(action) && decision.expected_outcome.is_none() {
+            decision.expected_outcome = Some(ExpectedOutcome {
+                kind: OutcomeKind::StateChanged,
+                description: if decision.purpose.trim().is_empty() {
+                    format!("the state changes after {}", action.tool_name())
+                } else {
+                    decision.purpose.clone()
+                },
+                target: None,
+                evidence_keywords: Vec::new(),
+            });
+        }
+    }
+    if let Some(expected) = &mut decision.expected_outcome {
+        if expected.description.trim().is_empty() {
+            expected.description = if decision.purpose.trim().is_empty() {
+                "the expected state is reached".to_string()
+            } else {
+                decision.purpose.clone()
+            };
+        }
+    }
+    if let Some(action) = &mut decision.action {
+        match action {
+            ComputerAction::Finish { message } if message.trim().is_empty() => {
+                *message = if decision.purpose.trim().is_empty() {
+                    "Task finished.".to_string()
+                } else {
+                    decision.purpose.clone()
+                };
+            }
+            ComputerAction::AskUser { message, .. } if message.trim().is_empty() => {
+                *message = if decision.purpose.trim().is_empty() {
+                    "I need your input to continue.".to_string()
+                } else {
+                    decision.purpose.clone()
+                };
+            }
+            _ => {}
+        }
+    }
+    let has_metadata = decision.plan_update.is_some()
+        || !decision.facts.is_empty()
+        || !decision.requirement_updates.is_empty()
+        || !decision.deliverable_updates.is_empty()
+        || !decision.resolve_blockers.is_empty()
+        || decision.blocker.is_some()
+        || decision.complete_step.is_some();
+    if decision.action.is_none() && !has_metadata {
+        return Err(
+            "the decision has neither an action nor any state updates (facts/plan/requirements)"
+                .to_string(),
+        );
+    }
+    Ok(decision)
+}
+
+/// Parse a brain decision from free-form model output.
+pub fn parse_decision(text: &str, world: &WorldState) -> Result<BrainDecision, String> {
+    let value = extract_json_object(text)?;
+    let mut value = normalize_decision(value);
+    if let Some(error) = value
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__error"))
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        return Err(error);
+    }
+    let mut decision: BrainDecision = serde_json::from_value(value)
+        .map_err(|err| format!("decision does not match the protocol: {err}"))?;
+    if let Some(action) = &mut decision.action {
+        fill_action_defaults(action, world);
+    }
+    validate_decision(decision)
+}
+
+/// Parse an intent analysis from free-form model output.
+pub fn parse_goal_analysis(text: &str) -> Result<GoalAnalysis, String> {
+    let value = extract_json_object(text)?;
+    let value = normalize_goal_analysis(value);
+    serde_json::from_value(value)
+        .map_err(|err| format!("intent analysis does not match the protocol: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intent::baseline_spec;
+
+    fn world() -> WorldState {
+        let spec = baseline_spec("Find a laptop");
+        let plan = GoalGraph::from_drafts("g", crate::intent::baseline_plan(&spec));
+        let mut permissions = PermissionState::default();
+        permissions
+            .tabs
+            .push(TabPermission::new("tab1", "Shop", "https://shop.example"));
+        let mut world = WorldState::new("t", "goal", spec, plan, permissions);
+        world.environment.active_tab_id = Some("tab1".into());
+        world
+    }
+
+    #[test]
+    fn extracts_fenced_json_with_prose_and_trailing_commas() {
+        let text = "Sure, here is my decision:\n```json\n{\"purpose\": \"open\", \"action\": {\"tool\": \"click\", \"ref\": \"e1\",},}\n```\nThanks";
+        let value = extract_json_object(text).unwrap();
+        assert_eq!(value["purpose"], "open");
+        let decision = parse_decision(text, &world()).unwrap();
+        assert!(decision.action.is_some());
+    }
+
+    #[test]
+    fn accepts_camel_case_and_top_level_tool_format() {
+        let text = r#"{"stateAssessment":"on page","purpose":"Search","expectedOutcome":{"kind":"text_present","description":"results shown","evidenceKeywords":["results"]},"tool":"type","refId":"e3","text":"laptop","tabId":"tab1"}"#;
+        let decision = parse_decision(text, &world()).unwrap();
+        assert_eq!(decision.state_assessment, "on page");
+        match decision.action.clone().unwrap() {
+            ComputerAction::TypeText { tab_id, ref_id, text } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e3");
+                assert_eq!(text, "laptop");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let expected = decision.expected_outcome.unwrap();
+        assert_eq!(expected.kind, OutcomeKind::TextPresent);
+        assert_eq!(expected.evidence_keywords, vec!["results".to_string()]);
+    }
+
+    #[test]
+    fn fills_active_tab_and_defaults_expected_outcome() {
+        let text = r#"{"purpose":"Click search","action":{"tool":"click","ref":"[e4]"},"expected_outcome":{"kind":"dialog","description":"filters open"}}"#;
+        let decision = parse_decision(text, &world()).unwrap();
+        match decision.action.clone().unwrap() {
+            ComputerAction::Click { tab_id, ref_id } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e4");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let expected = decision.expected_outcome.unwrap();
+        assert_eq!(expected.kind, OutcomeKind::DialogVisible);
+    }
+
+    #[test]
+    fn unknown_tool_is_reported() {
+        let err = parse_decision(r#"{"action":{"tool":"teleport","x":1}}"#, &world()).unwrap_err();
+        assert!(err.contains("unknown tool"));
+    }
+
+    #[test]
+    fn decision_without_action_or_updates_is_rejected() {
+        let err = parse_decision(r#"{"purpose":"thinking"}"#, &world()).unwrap_err();
+        assert!(err.contains("neither an action"));
+    }
+
+    #[test]
+    fn goal_analysis_gets_ids_and_defaults() {
+        let text = r#"{
+          "task_spec": {
+            "objective": "Compare monitors",
+            "requirements": ["Find three monitors under $300"],
+            "constraints": [{"description": "Budget $300"}],
+            "deliverables": [{"description": "Comparison", "kind": "comparison"}],
+            "unknowns": ["Warranty terms"],
+            "assumptions": [{"statement": "Prices are USD"}],
+            "completion_criteria": ["Three candidates compared with sources"]
+          },
+          "initial_plan": ["Research", {"title": "Compare", "depends_on": ["step-1"]}],
+          "clarificationQuestions": []
+        }"#;
+        let analysis = parse_goal_analysis(text).unwrap();
+        assert_eq!(analysis.task_spec.objective, "Compare monitors");
+        assert!(!analysis.task_spec.explicit_requirements.is_empty());
+        assert!(analysis.task_spec.explicit_requirements[0].id.starts_with("r-"));
+        assert!(analysis.task_spec.assumptions[0].created_at.timestamp() > 0);
+        assert_eq!(analysis.initial_plan.len(), 2);
+        assert!(!analysis.needs_clarification);
+    }
+
+    #[test]
+    fn requirement_updates_object_map_is_accepted() {
+        let text = r#"{"requirement_updates":{"r-1":true},"facts":["Monitor A costs $250"]}"#;
+        let decision = parse_decision(text, &world()).unwrap();
+        assert_eq!(decision.requirement_updates[0].id, "r-1");
+        assert_eq!(decision.facts[0].statement, "Monitor A costs $250");
+    }
+
+    #[test]
+    fn percentages_are_clamped() {
+        let text = r#"{"confidence":85,"uncertainty":-1,"facts":["x"]}"#;
+        let decision = parse_decision(text, &world()).unwrap();
+        assert!((decision.confidence - 0.85).abs() < 0.001);
+        assert_eq!(decision.uncertainty, 0.0);
+    }
+}

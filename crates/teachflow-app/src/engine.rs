@@ -1,0 +1,3010 @@
+//! The Teachflow engine orchestrator.
+//!
+//! Pipeline per task:
+//!   Intent analysis -> Goal definition -> Dynamic plan -> World state loop
+//!   (decision -> permission check -> execution -> verification -> progress ->
+//!    recovery) -> Completion verification.
+//!
+//! Everything the UI, the CLI and tests observe goes through [`Engine`]:
+//! [`Engine::snapshot`] for the current state and [`Engine::subscribe`] for a
+//! live event stream. The engine is independent of any specific brain or
+//! computer adapter.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use teachflow_computer::FileAdapter;
+use teachflow_core::completion::{self, CompletionReport};
+use teachflow_core::computer::AgentComputer;
+use teachflow_core::context::{ContextManager, DecisionExtras};
+use teachflow_core::intent;
+use teachflow_core::intervention::{
+    ApprovalResponse, Intervention, InterventionKind, PendingApproval, UserPrompt,
+};
+use teachflow_core::permissions::{self, PolicyDecision};
+use teachflow_core::planner;
+use teachflow_core::progress::{self, ProgressEvaluation, ProgressTracker};
+use teachflow_core::provider::{BrainError, BrainProvider};
+use teachflow_core::recovery::{self, RecoveryAction, RecoveryContext};
+use teachflow_core::types::*;
+use teachflow_core::world::{self, WorldUpdateSummary};
+use tokio::sync::broadcast;
+
+// ---------------------------------------------------------------------------
+// Options, phases, snapshot and wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub goal: String,
+    pub approval_mode: ApprovalMode,
+    pub publication_budget: u32,
+    pub max_actions: u32,
+    pub allow_outside_workspace: bool,
+    pub max_cycles: u32,
+    pub context_budget: usize,
+    pub context_max_elements: usize,
+    pub initial_urls: Vec<String>,
+    pub initial_tab_ids: Vec<String>,
+    pub authorize_existing_tabs: bool,
+    pub brain_tab_id: Option<String>,
+    pub brain_url_markers: Vec<String>,
+    pub resume_from: Option<PathBuf>,
+    pub checkpoint_dir: Option<PathBuf>,
+    pub cycle_delay_ms: u64,
+    pub model: Option<String>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            goal: String::new(),
+            approval_mode: ApprovalMode::Automatic,
+            publication_budget: 1,
+            max_actions: 300,
+            allow_outside_workspace: false,
+            max_cycles: 80,
+            context_budget: 30_000,
+            context_max_elements: 70,
+            initial_urls: Vec::new(),
+            initial_tab_ids: Vec::new(),
+            authorize_existing_tabs: false,
+            brain_tab_id: None,
+            brain_url_markers: Vec::new(),
+            resume_from: None,
+            checkpoint_dir: None,
+            cycle_delay_ms: 0,
+            model: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnginePhase {
+    Idle,
+    Analyzing,
+    Planning,
+    Running,
+    WaitingForApproval,
+    WaitingForUser,
+    Paused,
+    UserControl,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl EnginePhase {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            EnginePhase::Completed | EnginePhase::Failed | EnginePhase::Stopped
+        )
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self, EnginePhase::Idle) && !self.is_terminal()
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            EnginePhase::Idle => "idle",
+            EnginePhase::Analyzing => "analyzing",
+            EnginePhase::Planning => "planning",
+            EnginePhase::Running => "running",
+            EnginePhase::WaitingForApproval => "waiting for approval",
+            EnginePhase::WaitingForUser => "waiting for user",
+            EnginePhase::Paused => "paused",
+            EnginePhase::UserControl => "user control",
+            EnginePhase::Completed => "completed",
+            EnginePhase::Failed => "failed",
+            EnginePhase::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub cycle: u32,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub phase: EnginePhase,
+    pub cycle: u32,
+    #[serde(default)]
+    pub event: Option<TimelineEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub task_id: String,
+    pub goal: String,
+    pub phase: EnginePhase,
+    pub cycle: u32,
+    pub world: Option<WorldState>,
+    pub completion: Option<CompletionReport>,
+    pub final_message: Option<String>,
+    pub error: Option<String>,
+    pub pending_approval: Option<PendingApproval>,
+    pub pending_prompt: Option<UserPrompt>,
+    pub timeline: Vec<TimelineEvent>,
+    pub screenshots: Vec<String>,
+    pub capabilities: Vec<Capability>,
+    pub brain_name: String,
+    pub model: Option<String>,
+    pub progress: Option<ProgressEvaluation>,
+    pub last_verification: Option<VerificationResult>,
+    pub workspace: String,
+    pub turn_nonce: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub version: u32,
+    pub saved_at: DateTime<Utc>,
+    pub goal: String,
+    pub task_id: String,
+    pub world: WorldState,
+    pub timeline: Vec<TimelineEvent>,
+    pub screenshots: Vec<String>,
+    pub final_message: Option<String>,
+    pub brain_name: String,
+}
+
+/// Load a checkpoint written by [`Engine`]. The file format is plain JSON.
+pub fn load_checkpoint(path: &Path) -> Result<Checkpoint, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let checkpoint: Checkpoint = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid checkpoint {}: {e}", path.display()))?;
+    if checkpoint.version > 1 {
+        return Err(format!(
+            "checkpoint version {} is newer than this build supports (1)",
+            checkpoint.version
+        ));
+    }
+    Ok(checkpoint)
+}
+
+#[derive(Debug, Default)]
+struct ControlState {
+    stop_requested: bool,
+    paused: bool,
+    user_control: bool,
+    stale_requested: Option<String>,
+    interventions: VecDeque<Intervention>,
+    pending_approval: Option<PendingApproval>,
+    approval_nonce: Option<String>,
+    approval_response: Option<ApprovalResponse>,
+    pending_prompt: Option<UserPrompt>,
+    prompt_nonce: Option<String>,
+    prompt_answer: Option<String>,
+}
+
+enum Gate {
+    Stop,
+    Runnable,
+}
+
+enum RecoveryFlow {
+    Continue,
+    Stop,
+    Fail(String),
+}
+
+enum ExecOutcome {
+    Success(ActionResult),
+    Failure(String),
+}
+
+macro_rules! run_recovery {
+    ($self:expr, $eval:expr, $world:expr, $cycle:expr, $notes:expr, $tracker:expr, $recovery_attempts:expr, $obs_cache:expr, $terminal:expr, $error_msg:expr) => {{
+        match $self
+            .handle_recovery(
+                &mut $world,
+                &$eval,
+                $cycle,
+                &mut $notes,
+                &mut $tracker,
+                &mut $recovery_attempts,
+                &mut $obs_cache,
+            )
+            .await
+        {
+            RecoveryFlow::Continue => {
+                if $self.options.cycle_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis($self.options.cycle_delay_ms)).await;
+                }
+                continue;
+            }
+            RecoveryFlow::Stop => {
+                $terminal = Some(EnginePhase::Stopped);
+                break;
+            }
+            RecoveryFlow::Fail(reason) => {
+                $error_msg = Some(reason);
+                $terminal = Some(EnginePhase::Failed);
+                break;
+            }
+        }
+    }};
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+pub struct Engine {
+    pub options: EngineOptions,
+    pub brain: Arc<dyn BrainProvider>,
+    pub computer: Arc<dyn AgentComputer>,
+    pub files: FileAdapter,
+    state: Mutex<EngineSnapshot>,
+    control: Mutex<ControlState>,
+    events: broadcast::Sender<EngineEvent>,
+    seq: AtomicU64,
+    running: AtomicBool,
+}
+
+impl Engine {
+    pub fn new(
+        options: EngineOptions,
+        brain: Arc<dyn BrainProvider>,
+        computer: Arc<dyn AgentComputer>,
+        files: FileAdapter,
+    ) -> Self {
+        let now = Utc::now();
+        let snapshot = EngineSnapshot {
+            task_id: format!("task-{}", short_id()),
+            goal: options.goal.clone(),
+            phase: EnginePhase::Idle,
+            cycle: 0,
+            world: None,
+            completion: None,
+            final_message: None,
+            error: None,
+            pending_approval: None,
+            pending_prompt: None,
+            timeline: Vec::new(),
+            screenshots: Vec::new(),
+            capabilities: Vec::new(),
+            brain_name: brain.name().to_string(),
+            model: options.model.clone(),
+            progress: None,
+            last_verification: None,
+            workspace: files.workspace().to_string_lossy().to_string(),
+            turn_nonce: None,
+            started_at: now,
+            updated_at: now,
+            finished_at: None,
+        };
+        let (events, _) = broadcast::channel(512);
+        Self {
+            options,
+            brain,
+            computer,
+            files,
+            state: Mutex::new(snapshot),
+            control: Mutex::new(ControlState::default()),
+            events,
+            seq: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn snapshot(&self) -> EngineSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn phase(&self) -> EnginePhase {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .phase
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&mut EngineSnapshot) -> R) -> R {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let out = f(&mut guard);
+        guard.updated_at = Utc::now();
+        out
+    }
+
+    fn emit(&self, kind: &str, event: Option<TimelineEvent>) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (phase, cycle) = {
+            let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (s.phase, s.cycle)
+        };
+        let _ = self.events.send(EngineEvent {
+            seq,
+            kind: kind.to_string(),
+            phase,
+            cycle,
+            event,
+        });
+    }
+
+    fn push_timeline(
+        &self,
+        cycle: u32,
+        kind: &str,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        data: Value,
+    ) -> TimelineEvent {
+        let detail: String = detail.into();
+        let event = TimelineEvent {
+            id: format!("ev-{}", short_id()),
+            at: Utc::now(),
+            cycle,
+            kind: kind.to_string(),
+            title: title.into(),
+            detail: truncate_chars(&detail, 700),
+            data,
+        };
+        self.with_state(|s| {
+            s.timeline.push(event.clone());
+            if s.timeline.len() > 450 {
+                let overflow = s.timeline.len() - 450;
+                s.timeline.drain(0..overflow);
+            }
+        });
+        self.emit("timeline", Some(event.clone()));
+        event
+    }
+
+    fn set_phase(&self, phase: EnginePhase) {
+        let changed = self.with_state(|s| {
+            if s.phase != phase {
+                s.phase = phase;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.emit("phase", None);
+        }
+    }
+
+    fn sync_world(&self, world: &WorldState, cycle: u32) {
+        self.with_state(|s| {
+            s.world = Some(world.clone());
+            s.cycle = cycle;
+        });
+        self.emit("world", None);
+    }
+
+    fn set_progress(&self, progress: Option<ProgressEvaluation>) {
+        self.with_state(|s| s.progress = progress);
+        self.emit("progress", None);
+    }
+
+    fn set_verification(&self, verification: Option<VerificationResult>) {
+        self.with_state(|s| s.last_verification = verification);
+        self.emit("verification", None);
+    }
+
+    fn set_completion(&self, completion: Option<CompletionReport>) {
+        self.with_state(|s| s.completion = completion);
+        self.emit("completion", None);
+    }
+
+    fn new_turn_nonce(&self) -> String {
+        let nonce = format!("n-{}", short_id());
+        self.with_state(|s| s.turn_nonce = Some(nonce.clone()));
+        nonce
+    }
+
+    // -- Live controls ------------------------------------------------------
+
+    pub fn pause(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.paused = true;
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.paused = false;
+        }
+    }
+
+    pub fn request_stop(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.stop_requested = true;
+        }
+    }
+
+    pub fn take_control(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.user_control = true;
+        }
+    }
+
+    pub fn return_control(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.user_control = false;
+            c.stale_requested = Some("the user returned manual control".to_string());
+        }
+    }
+
+    pub fn intervene(&self, kind: InterventionKind, text: impl Into<String>) -> Result<(), String> {
+        let text = text.into();
+        let phase = self.phase();
+        if !phase.is_active() {
+            return Err("no active task is running".to_string());
+        }
+        match kind {
+            InterventionKind::Pause => self.pause(),
+            InterventionKind::Resume => self.resume(),
+            InterventionKind::Stop => self.request_stop(),
+            InterventionKind::TakeControl => self.take_control(),
+            InterventionKind::ReturnControl => self.return_control(),
+            other => {
+                let mut c = self
+                    .control
+                    .lock()
+                    .map_err(|_| "engine control lock poisoned".to_string())?;
+                c.interventions.push_back(Intervention::new(other, text));
+                drop(c);
+                self.emit("intervention_queued", None);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        note: &str,
+        nonce: Option<&str>,
+    ) -> Result<(), String> {
+        let mut c = self
+            .control
+            .lock()
+            .map_err(|_| "engine control lock poisoned".to_string())?;
+        let Some(pending) = &c.pending_approval else {
+            return Err("no approval is currently pending".to_string());
+        };
+        if pending.id != approval_id {
+            return Err(format!(
+                "approval id '{approval_id}' does not match the pending approval"
+            ));
+        }
+        if let (Some(expected), Some(provided)) = (c.approval_nonce.as_deref(), nonce) {
+            if expected != provided {
+                return Err(
+                    "stale approval nonce: this approval request belongs to a different turn"
+                        .to_string(),
+                );
+            }
+        }
+        if c.approval_response.is_some() {
+            return Err("an approval response was already submitted for this request".to_string());
+        }
+        c.approval_response = Some(ApprovalResponse {
+            approval_id: approval_id.to_string(),
+            approved,
+            note: note.trim().to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn answer_prompt(
+        &self,
+        prompt_id: &str,
+        answer: &str,
+        nonce: Option<&str>,
+    ) -> Result<(), String> {
+        let mut c = self
+            .control
+            .lock()
+            .map_err(|_| "engine control lock poisoned".to_string())?;
+        let Some(pending) = &c.pending_prompt else {
+            return Err("no question is currently pending".to_string());
+        };
+        if pending.id != prompt_id {
+            return Err(format!(
+                "prompt id '{prompt_id}' does not match the pending question"
+            ));
+        }
+        if let (Some(expected), Some(provided)) = (c.prompt_nonce.as_deref(), nonce) {
+            if expected != provided {
+                return Err(
+                    "stale prompt nonce: this question belongs to a different turn".to_string(),
+                );
+            }
+        }
+        if c.prompt_answer.is_some() {
+            return Err("an answer was already submitted for this question".to_string());
+        }
+        c.prompt_answer = Some(answer.trim().to_string());
+        Ok(())
+    }
+
+    async fn wait_for_approval(&self, pending: PendingApproval, nonce: &str) -> Option<ApprovalResponse> {
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_approval = Some(pending.clone());
+            c.approval_nonce = Some(nonce.to_string());
+            c.approval_response = None;
+        }
+        self.with_state(|s| {
+            s.pending_approval = Some(pending.clone());
+            s.turn_nonce = Some(nonce.to_string());
+            s.phase = EnginePhase::WaitingForApproval;
+        });
+        self.emit("approval_requested", None);
+        loop {
+            let stop = self
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_requested;
+            if stop {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_approval = None;
+                c.approval_nonce = None;
+                c.approval_response = None;
+                drop(c);
+                self.with_state(|s| {
+                    s.pending_approval = None;
+                    s.phase = EnginePhase::Running;
+                });
+                self.emit("approval_cancelled", None);
+                return None;
+            }
+            let response = self
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .approval_response
+                .take();
+            if let Some(response) = response {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_approval = None;
+                c.approval_nonce = None;
+                drop(c);
+                self.with_state(|s| {
+                    s.pending_approval = None;
+                    s.phase = EnginePhase::Running;
+                });
+                self.emit("approval_resolved", None);
+                return Some(response);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    async fn wait_for_prompt(&self, prompt: UserPrompt, nonce: &str) -> Option<String> {
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = Some(prompt.clone());
+            c.prompt_nonce = Some(nonce.to_string());
+            c.prompt_answer = None;
+        }
+        self.with_state(|s| {
+            s.pending_prompt = Some(prompt.clone());
+            s.turn_nonce = Some(nonce.to_string());
+            s.phase = EnginePhase::WaitingForUser;
+        });
+        self.emit("prompt_requested", None);
+        loop {
+            let stop = self
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_requested;
+            if stop {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = None;
+                c.prompt_nonce = None;
+                c.prompt_answer = None;
+                drop(c);
+                self.with_state(|s| {
+                    s.pending_prompt = None;
+                    s.phase = EnginePhase::Running;
+                });
+                self.emit("prompt_cancelled", None);
+                return None;
+            }
+            let answer = self
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .prompt_answer
+                .take();
+            if let Some(answer) = answer {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = None;
+                c.prompt_nonce = None;
+                drop(c);
+                self.with_state(|s| {
+                    s.pending_prompt = None;
+                    s.phase = EnginePhase::Running;
+                });
+                self.emit("prompt_resolved", None);
+                return Some(answer);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    async fn gate(&self) -> Gate {
+        loop {
+            let (stop, paused, user_control) = {
+                let c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                (c.stop_requested, c.paused, c.user_control)
+            };
+            if stop {
+                return Gate::Stop;
+            }
+            if user_control {
+                self.transition_control_phase(EnginePhase::UserControl);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+            if paused {
+                self.transition_control_phase(EnginePhase::Paused);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+            self.restore_running_phase();
+            return Gate::Runnable;
+        }
+    }
+
+    fn transition_control_phase(&self, phase: EnginePhase) {
+        let changed = self.with_state(|s| {
+            if matches!(
+                s.phase,
+                EnginePhase::Running | EnginePhase::Paused | EnginePhase::UserControl
+            ) && s.phase != phase
+            {
+                s.phase = phase;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.emit("phase", None);
+        }
+    }
+
+    fn restore_running_phase(&self) {
+        let changed = self.with_state(|s| {
+            if matches!(s.phase, EnginePhase::Paused | EnginePhase::UserControl) {
+                s.phase = EnginePhase::Running;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.emit("phase", None);
+        }
+    }
+
+    // -- Screenshots and checkpoints ---------------------------------------
+
+    fn note_screenshot(&self, path: &str) {
+        let rel = self.files.relative_display(Path::new(path));
+        let changed = self.with_state(|s| {
+            if s.screenshots.iter().any(|p| p == &rel) {
+                false
+            } else {
+                s.screenshots.push(rel.clone());
+                if s.screenshots.len() > 40 {
+                    let overflow = s.screenshots.len() - 40;
+                    s.screenshots.drain(0..overflow);
+                }
+                true
+            }
+        });
+        if changed {
+            self.emit("screenshot", None);
+        }
+    }
+
+    fn checkpoint_dir(&self) -> PathBuf {
+        self.options
+            .checkpoint_dir
+            .clone()
+            .unwrap_or_else(|| self.files.workspace().join(".teachflow").join("checkpoints"))
+    }
+
+    fn save_checkpoint(&self, world: &WorldState, final_message: Option<&str>) -> Option<PathBuf> {
+        let dir = self.checkpoint_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!("cannot create checkpoint dir {}: {e}", dir.display());
+            return None;
+        }
+        let (timeline, screenshots, task_id, brain_name) = {
+            let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                s.timeline.clone(),
+                s.screenshots.clone(),
+                s.task_id.clone(),
+                s.brain_name.clone(),
+            )
+        };
+        let checkpoint = Checkpoint {
+            version: 1,
+            saved_at: Utc::now(),
+            goal: world.goal.clone(),
+            task_id: task_id.clone(),
+            world: world.clone(),
+            timeline,
+            screenshots,
+            final_message: final_message.map(str::to_string),
+            brain_name,
+        };
+        let bytes = match serde_json::to_vec_pretty(&checkpoint) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("cannot serialize checkpoint: {e}");
+                return None;
+            }
+        };
+        let safe_id: String = task_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{safe_id}.json"));
+        if let Err(e) = std::fs::write(&path, &bytes) {
+            tracing::warn!("cannot write checkpoint {}: {e}", path.display());
+            return None;
+        }
+        let _ = std::fs::write(dir.join("latest.json"), &bytes);
+        Some(path)
+    }
+
+    // -- Observation, recovery and finalization helpers --------------------
+
+    async fn observe_tab(
+        &self,
+        world: &mut WorldState,
+        tab_id: &str,
+        cycle: u32,
+        notes: &mut Vec<String>,
+    ) -> Result<Observation, String> {
+        match self.computer.observe(Some(tab_id), ObserveMode::Compact).await {
+            Ok(obs) => {
+                world.record_observation(&obs);
+                let title = if obs.title.trim().is_empty() {
+                    obs.url.clone()
+                } else {
+                    obs.title.clone()
+                };
+                let hash: String = obs.content_hash.chars().take(12).collect();
+                let detail = format!(
+                    "{} — {} element(s), {} text chars, hash {}",
+                    obs.url,
+                    obs.elements.len(),
+                    obs.document_text_length,
+                    hash
+                );
+                if let Some(path) = &obs.screenshot_path {
+                    if path.contains("screenshots") {
+                        self.note_screenshot(path);
+                    }
+                }
+                self.push_timeline(
+                    cycle,
+                    "observation",
+                    format!("Observed: {title}"),
+                    detail,
+                    json!({
+                        "tab_id": tab_id,
+                        "observation_id": obs.id,
+                        "url": obs.url,
+                        "elements": obs.elements.len(),
+                        "content_hash": obs.content_hash
+                    }),
+                );
+                self.sync_world(world, cycle);
+                Ok(obs)
+            }
+            Err(e) => {
+                let msg = format!("Observation of tab {tab_id} failed: {e}");
+                notes.push(msg.clone());
+                self.push_timeline(
+                    cycle,
+                    "observation_failed",
+                    "Observation failed",
+                    msg,
+                    json!({ "tab_id": tab_id }),
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    async fn handle_recovery(
+        &self,
+        world: &mut WorldState,
+        eval: &ProgressEvaluation,
+        cycle: u32,
+        notes: &mut Vec<String>,
+        tracker: &mut ProgressTracker,
+        recovery_attempts: &mut u32,
+        obs_cache: &mut HashMap<String, Observation>,
+    ) -> RecoveryFlow {
+        let open: Vec<Blocker> = world.open_blockers().into_iter().cloned().collect();
+        // Human handoff points are handled at the top of the main loop with a
+        // tailored prompt; recovery never tries to work around them.
+        if open
+            .iter()
+            .any(|b| b.requires_user || b.kind.requires_human())
+        {
+            return RecoveryFlow::Continue;
+        }
+        let decision = recovery::choose_recovery(&RecoveryContext {
+            progress: eval,
+            consecutive_failures: world.execution.consecutive_failures,
+            open_blockers: &open,
+            actions_used: world.permissions.total_actions,
+            max_actions: world.permissions.max_actions,
+            recovery_attempts: *recovery_attempts,
+        });
+        match decision {
+            RecoveryAction::Continue => {
+                if eval.meaningful_progress {
+                    *recovery_attempts = 0;
+                    let resolved = world::resolve_automatable_blockers(world);
+                    if !resolved.is_empty() {
+                        self.push_timeline(
+                            cycle,
+                            "blockers_resolved",
+                            "Automatable blockers resolved",
+                            format!("{} blocker(s) cleared after verified progress.", resolved.len()),
+                            json!({ "resolved": resolved }),
+                        );
+                        notes.push(format!(
+                            "{} automatable blocker(s) were cleared after verified progress.",
+                            resolved.len()
+                        ));
+                    }
+                }
+                RecoveryFlow::Continue
+            }
+            RecoveryAction::ObserveAndReassess { reason } => {
+                *recovery_attempts += 1;
+                self.push_timeline(
+                    cycle,
+                    "recovery",
+                    "Recovery: observe and reassess",
+                    reason.clone(),
+                    json!({ "action": "observe_and_reassess" }),
+                );
+                notes.push(format!("Recovery (observe and reassess): {reason}"));
+                if let Some(tab) = world.active_or_first_tab() {
+                    if let Ok(obs) = self.observe_tab(world, &tab, cycle, notes).await {
+                        obs_cache.insert(tab, obs);
+                    }
+                }
+                self.sync_world(world, cycle);
+                RecoveryFlow::Continue
+            }
+            RecoveryAction::Replan { reason } => {
+                *recovery_attempts += 1;
+                let spec_clone = world.spec.clone();
+                let changed = planner::replan_adaptive(&spec_clone, world, &reason);
+                world.current_subgoal = world.plan.active_step().map(|s| s.id.clone());
+                self.push_timeline(
+                    cycle,
+                    "replan",
+                    "Recovery: replanned",
+                    format!("{reason} — {} step(s) updated", changed.len()),
+                    json!({ "action": "replan", "steps": changed }),
+                );
+                notes.push(format!(
+                    "Recovery (replanned): {reason}. New plan: {}",
+                    planner::remaining_titles(world).join(" -> ")
+                ));
+                self.sync_world(world, cycle);
+                RecoveryFlow::Continue
+            }
+            RecoveryAction::AskUser { reason } => {
+                *recovery_attempts += 1;
+                self.push_timeline(
+                    cycle,
+                    "recovery_ask_user",
+                    "Asking the user for guidance",
+                    reason.clone(),
+                    json!({ "action": "ask_user" }),
+                );
+                let nonce = self.new_turn_nonce();
+                let message = format!(
+                    "I need your guidance to continue: {reason}.\n\nWhat would you like me to do next?"
+                );
+                match self
+                    .wait_for_prompt(UserPrompt::new(message, "recovery:ask_user"), &nonce)
+                    .await
+                {
+                    None => RecoveryFlow::Stop,
+                    Some(answer) => {
+                        let text = answer.trim().to_string();
+                        if !text.is_empty() {
+                            world.push_feedback(format!("User guidance: {text}"));
+                            world.spec.preferences.push(format!("User guidance: {text}"));
+                            notes.push(format!("User guidance after recovery escalation: {text}"));
+                        } else {
+                            notes.push("The user asked me to continue without extra guidance.".into());
+                        }
+                        self.push_timeline(
+                            cycle,
+                            "user_reply",
+                            "User provided guidance",
+                            if text.is_empty() { "(continue)".to_string() } else { text },
+                            json!({}),
+                        );
+                        tracker.reset();
+                        *recovery_attempts = 0;
+                        world.execution.consecutive_failures = 0;
+                        self.sync_world(world, cycle);
+                        RecoveryFlow::Continue
+                    }
+                }
+            }
+            RecoveryAction::PauseForIntervention { reason } => {
+                *recovery_attempts += 1;
+                self.push_timeline(
+                    cycle,
+                    "recovery_pause",
+                    "Pausing for user intervention",
+                    reason.clone(),
+                    json!({ "action": "pause_for_intervention" }),
+                );
+                let nonce = self.new_turn_nonce();
+                let message = format!(
+                    "I am pausing because: {reason}.\n\nPlease resolve this in the browser or tell me how to proceed, then confirm here."
+                );
+                match self
+                    .wait_for_prompt(UserPrompt::new(message, "recovery:pause"), &nonce)
+                    .await
+                {
+                    None => RecoveryFlow::Stop,
+                    Some(answer) => {
+                        let text = answer.trim().to_string();
+                        if !text.is_empty() {
+                            world.push_feedback(format!("User note after pause: {text}"));
+                            world.spec.preferences.push(format!("User note after pause: {text}"));
+                            notes.push(format!("User note after pause: {text}"));
+                        }
+                        world::resolve_automatable_blockers(world);
+                        world::mark_observations_stale(world, "the user intervened");
+                        if let Some(tab) = world.active_or_first_tab() {
+                            if let Ok(obs) = self.observe_tab(world, &tab, cycle, notes).await {
+                                obs_cache.insert(tab, obs);
+                            }
+                        }
+                        tracker.reset();
+                        *recovery_attempts = 0;
+                        world.execution.consecutive_failures = 0;
+                        self.sync_world(world, cycle);
+                        RecoveryFlow::Continue
+                    }
+                }
+            }
+            RecoveryAction::Abort { reason } => {
+                self.push_timeline(
+                    cycle,
+                    "recovery_abort",
+                    "Aborting",
+                    reason.clone(),
+                    json!({ "action": "abort" }),
+                );
+                notes.push(format!("Aborting: {reason}"));
+                RecoveryFlow::Fail(reason)
+            }
+        }
+    }
+
+    fn fail_immediately(&self, message: &str) {
+        self.with_state(|s| {
+            s.phase = EnginePhase::Failed;
+            s.error = Some(message.to_string());
+            s.finished_at = Some(Utc::now());
+        });
+        self.push_timeline(0, "failed", "Task failed", message, json!({}));
+        self.emit("finished", None);
+    }
+
+    fn finalize_run(
+        &self,
+        world: WorldState,
+        phase: EnginePhase,
+        final_message: Option<String>,
+        error_msg: Option<String>,
+        completion_report: Option<CompletionReport>,
+        last_verification: Option<VerificationResult>,
+        progress_eval: Option<ProgressEvaluation>,
+    ) {
+        let cycle = world.cycle;
+        let report = match (&phase, completion_report) {
+            (EnginePhase::Completed, Some(report)) => report,
+            _ => completion::evaluate_completion(
+                &world,
+                false,
+                final_message.as_deref(),
+                last_verification.as_ref(),
+            ),
+        };
+        let (kind, title, detail) = match phase {
+            EnginePhase::Completed => (
+                "finished",
+                "Task completed (verified)".to_string(),
+                final_message.clone().unwrap_or_else(|| report.summary.clone()),
+            ),
+            EnginePhase::Stopped => (
+                "stopped",
+                "Task stopped".to_string(),
+                error_msg
+                    .clone()
+                    .unwrap_or_else(|| "Stopped on user request.".to_string()),
+            ),
+            _ => (
+                "failed",
+                "Task failed".to_string(),
+                error_msg.clone().unwrap_or_else(|| report.summary.clone()),
+            ),
+        };
+        self.with_state(|s| {
+            s.phase = phase;
+            s.world = Some(world.clone());
+            s.cycle = cycle;
+            s.completion = Some(report.clone());
+            s.final_message = final_message.clone();
+            s.error = error_msg.clone();
+            s.pending_approval = None;
+            s.pending_prompt = None;
+            s.progress = progress_eval.clone();
+            s.last_verification = last_verification.clone();
+            s.finished_at = Some(Utc::now());
+        });
+        self.push_timeline(
+            cycle,
+            kind,
+            title,
+            detail,
+            json!({ "completion_status": report.status, "summary": report.summary }),
+        );
+        let _ = self.save_checkpoint(&world, final_message.as_deref());
+        self.emit("finished", None);
+    }
+
+    // -- Entry point ---------------------------------------------------------
+
+    pub async fn run(self: Arc<Self>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.run_inner().await;
+        self.computer.shutdown().await;
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    async fn run_inner(&self) {
+        let mut world: WorldState;
+        let mut cycle: u32 = 0;
+        let mut notes: Vec<String> = Vec::new();
+        let mut recent_actions: Vec<ActionRecord> = Vec::new();
+        let mut obs_cache: HashMap<String, Observation> = HashMap::new();
+        let mut tracker = ProgressTracker::new();
+        let mut recovery_attempts: u32 = 0;
+        let mut brain_errors: u32 = 0;
+        let mut last_verification: Option<VerificationResult> = None;
+        let mut progress_eval: Option<ProgressEvaluation> = None;
+        let mut final_message: Option<String> = None;
+        let mut error_msg: Option<String> = None;
+        let mut completion_report: Option<CompletionReport> = None;
+        #[allow(unused_assignments)]
+        let mut terminal: Option<EnginePhase> = None;
+        #[allow(unused_assignments)]
+        let mut capabilities: Vec<Capability> = Vec::new();
+        let ctx = ContextManager::new(
+            self.options.context_budget,
+            self.options.context_max_elements,
+        );
+
+        // ------------------------------------------------------------------
+        // Initialization: resume from a checkpoint or start a fresh task.
+        // ------------------------------------------------------------------
+        if let Some(path) = self.options.resume_from.clone() {
+            match load_checkpoint(&path) {
+                Ok(cp) => {
+                    let mut w = cp.world;
+                    // Current run options win over the saved permission settings;
+                    // consumed publication budget and action counts are kept.
+                    w.permissions.approval_mode = self.options.approval_mode;
+                    w.permissions.publication_budget = self.options.publication_budget;
+                    w.permissions.max_actions = self.options.max_actions;
+                    w.permissions.allow_outside_workspace = self.options.allow_outside_workspace;
+                    self.computer
+                        .set_allow_outside(self.options.allow_outside_workspace);
+                    self.with_state(|s| {
+                        s.task_id = cp.task_id.clone();
+                        s.goal = cp.goal.clone();
+                        s.world = Some(w.clone());
+                        s.timeline = cp.timeline.clone();
+                        s.screenshots = cp.screenshots.clone();
+                        s.final_message = cp.final_message.clone();
+                        s.brain_name = cp.brain_name.clone();
+                        s.phase = EnginePhase::Planning;
+                        s.cycle = w.cycle;
+                    });
+                    self.emit("phase", None);
+                    cycle = w.cycle;
+                    self.push_timeline(
+                        cycle,
+                        "resumed",
+                        "Resumed from checkpoint",
+                        format!("Loaded {} (saved {})", path.display(), cp.saved_at.to_rfc3339()),
+                        json!({ "path": path.display().to_string() }),
+                    );
+                    match self.computer.list_tabs().await {
+                        Ok(tabs) => sync_tabs(&mut w, &tabs, &self.options, false),
+                        Err(e) => notes.push(format!("Could not list tabs on resume: {e}")),
+                    }
+                    world::mark_observations_stale(&mut w, "the task was resumed from a checkpoint");
+                    tracker.reset();
+                    if let Some(tab) = w.active_or_first_tab() {
+                        match self.observe_tab(&mut w, &tab, cycle, &mut notes).await {
+                            Ok(obs) => {
+                                obs_cache.insert(tab, obs);
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        notes.push(
+                            "No authorized tab is open after resume; open one with open_tab."
+                                .to_string(),
+                        );
+                    }
+                    self.set_phase(EnginePhase::Running);
+                    self.sync_world(&w, cycle);
+                    world = w;
+                }
+                Err(e) => {
+                    self.fail_immediately(&format!(
+                        "cannot resume checkpoint {}: {e}",
+                        path.display()
+                    ));
+                    return;
+                }
+            }
+        } else {
+            let raw_goal = self.options.goal.trim().to_string();
+            if raw_goal.is_empty() {
+                self.fail_immediately("no goal was provided");
+                return;
+            }
+            self.set_phase(EnginePhase::Analyzing);
+            self.push_timeline(
+                0,
+                "analysis_started",
+                "Analyzing the goal",
+                raw_goal.clone(),
+                json!({}),
+            );
+            let baseline = intent::baseline_spec(&raw_goal);
+            let analysis_prompt = ctx.build_analysis_prompt(&raw_goal, &baseline);
+            let analysis = match self.brain.analyze(&raw_goal, &baseline, &analysis_prompt).await
+            {
+                Ok(analysis) => {
+                    self.push_timeline(
+                        0,
+                        "analysis",
+                        "Goal analyzed",
+                        format!(
+                            "Objective: {} | {} plan step(s) proposed",
+                            analysis.task_spec.objective,
+                            analysis.initial_plan.len()
+                        ),
+                        json!({ "needs_clarification": analysis.needs_clarification }),
+                    );
+                    analysis
+                }
+                Err(e) => {
+                    self.push_timeline(
+                        0,
+                        "analysis_fallback",
+                        "Analysis fallback",
+                        format!(
+                            "The brain's analysis failed ({e}); using the deterministic baseline specification."
+                        ),
+                        json!({}),
+                    );
+                    GoalAnalysis {
+                        task_spec: baseline.clone(),
+                        initial_plan: intent::baseline_plan(&baseline),
+                        needs_clarification: false,
+                        clarification_questions: Vec::new(),
+                    }
+                }
+            };
+            let merged = intent::merge_specs(baseline, analysis.task_spec);
+            let mut questions: Vec<String> = Vec::new();
+            for q in &analysis.clarification_questions {
+                push_question(&mut questions, q);
+            }
+            for q in intent::questions_requiring_user(&merged) {
+                push_question(&mut questions, &q);
+            }
+            if analysis.needs_clarification && questions.is_empty() {
+                push_question(
+                    &mut questions,
+                    "Could you clarify any details that materially affect the result before I proceed?",
+                );
+            }
+
+            self.set_phase(EnginePhase::Planning);
+            let drafts = if analysis.initial_plan.is_empty() {
+                intent::baseline_plan(&merged)
+            } else {
+                analysis.initial_plan.clone()
+            };
+            let mut plan = GoalGraph::from_drafts(merged.objective.clone(), drafts);
+            plan.ensure_active_step();
+            let mut permissions = PermissionState::default();
+            permissions.approval_mode = self.options.approval_mode;
+            permissions.publication_budget = self.options.publication_budget;
+            permissions.max_actions = self.options.max_actions;
+            permissions.allow_outside_workspace = self.options.allow_outside_workspace;
+            self.computer
+                .set_allow_outside(self.options.allow_outside_workspace);
+            let task_id = self.with_state(|s| s.task_id.clone());
+            let mut w = WorldState::new(
+                task_id,
+                merged.objective.clone(),
+                merged.clone(),
+                plan,
+                permissions,
+            );
+            w.knowledge.assumptions = w.spec.assumptions.clone();
+            w.knowledge.unknowns = w
+                .spec
+                .unknowns
+                .iter()
+                .map(|u| u.question.clone())
+                .collect();
+            w.current_subgoal = w.plan.active_step().map(|s| s.title.clone());
+
+            match self.computer.list_tabs().await {
+                Ok(tabs) => {
+                    let total = tabs.len();
+                    sync_tabs(&mut w, &tabs, &self.options, self.options.authorize_existing_tabs);
+                    let authorized = w
+                        .permissions
+                        .tabs
+                        .iter()
+                        .filter(|p| p.authorized && !p.is_brain_tab)
+                        .count();
+                    self.push_timeline(
+                        0,
+                        "tabs_synced",
+                        "Environment inspected",
+                        format!("{total} tab(s) found, {authorized} authorized for this task."),
+                        json!({ "tabs": total, "authorized": authorized }),
+                    );
+                }
+                Err(e) => notes.push(format!("Could not list browser tabs: {e}")),
+            }
+            self.push_timeline(
+                0,
+                "plan",
+                "Plan ready",
+                format!(
+                    "{} requirement(s), {} deliverable(s), {} plan step(s).",
+                    w.spec.all_requirements().count(),
+                    w.spec.deliverables.len(),
+                    w.plan.steps.len()
+                ),
+                json!({
+                    "steps": w.plan.steps.iter().map(|s| s.title.clone()).collect::<Vec<_>>(),
+                    "requirements": w.spec.all_requirements().map(|r| format!("{}: {}", r.id, r.description)).collect::<Vec<_>>(),
+                    "deliverables": w.spec.deliverables.iter().map(|d| format!("{}: {}", d.id, d.description)).collect::<Vec<_>>(),
+                }),
+            );
+            self.sync_world(&w, 0);
+
+            if !questions.is_empty() {
+                let message = format!(
+                    "Before I start, I need a quick clarification:\n- {}",
+                    questions.join("\n- ")
+                );
+                let nonce = self.new_turn_nonce();
+                self.push_timeline(
+                    0,
+                    "clarification",
+                    "Waiting for clarification",
+                    message.clone(),
+                    json!({ "questions": questions }),
+                );
+                match self
+                    .wait_for_prompt(UserPrompt::new(message, "clarification"), &nonce)
+                    .await
+                {
+                    None => {
+                        self.finalize_run(
+                            w,
+                            EnginePhase::Stopped,
+                            None,
+                            None,
+                            completion_report,
+                            last_verification,
+                            progress_eval,
+                        );
+                        return;
+                    }
+                    Some(answer) => {
+                        let text = answer.trim().to_string();
+                        if !text.is_empty() {
+                            w.push_feedback(format!("User clarification: {text}"));
+                            w.spec.preferences.push(format!("User clarification: {text}"));
+                        }
+                        self.push_timeline(
+                            0,
+                            "clarification_answered",
+                            "Clarification received",
+                            if text.is_empty() { "(no extra details)".to_string() } else { text },
+                            json!({}),
+                        );
+                    }
+                }
+            }
+
+            for url in self.options.initial_urls.clone() {
+                match self.computer.open_tab(&url, None).await {
+                    Ok(mut info) => {
+                        if is_brain_tab_info(&info, &self.options) {
+                            info.is_brain_tab = true;
+                        }
+                        world::note_tab_created(&mut w, &info, None);
+                        if info.is_brain_tab {
+                            if let Some(p) = w.permissions.tab_mut(&info.id) {
+                                p.authorized = false;
+                                p.is_brain_tab = true;
+                            }
+                            if let Some(t) = w.environment.tab_mut(&info.id) {
+                                t.authorized = false;
+                                t.is_brain_tab = true;
+                            }
+                        }
+                        w.environment.active_tab_id = Some(info.id.clone());
+                        self.push_timeline(
+                            0,
+                            "tab_opened",
+                            "Opened tab",
+                            format!("{} — {}", info.url, info.title),
+                            json!({ "tab_id": info.id, "url": info.url }),
+                        );
+                        if !info.is_brain_tab {
+                            match self.observe_tab(&mut w, &info.id, 0, &mut notes).await {
+                                Ok(obs) => {
+                                    obs_cache.insert(info.id.clone(), obs);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        notes.push(format!("Could not open initial URL {url}: {e}"));
+                        self.push_timeline(
+                            0,
+                            "tab_open_failed",
+                            "Could not open tab",
+                            format!("{url}: {e}"),
+                            json!({ "url": url }),
+                        );
+                    }
+                }
+            }
+
+            if let Some(tab) = w.active_or_first_tab() {
+                if !obs_cache.contains_key(&tab) {
+                    if let Ok(obs) = self.observe_tab(&mut w, &tab, 0, &mut notes).await {
+                        obs_cache.insert(tab, obs);
+                    }
+                }
+            } else {
+                notes.push(
+                    "No authorized tab is open yet; open one with open_tab before interacting with pages."
+                        .to_string(),
+                );
+            }
+            self.set_phase(EnginePhase::Running);
+            self.push_timeline(
+                0,
+                "running",
+                "Execution started",
+                format!(
+                    "Brain: {} | approval mode: {:?} | publication budget: {}",
+                    self.brain.name(),
+                    self.options.approval_mode,
+                    self.options.publication_budget
+                ),
+                json!({}),
+            );
+            self.sync_world(&w, 0);
+            let _ = self.save_checkpoint(&w, None);
+            world = w;
+        }
+
+        // ------------------------------------------------------------------
+        // Main decision loop.
+        // ------------------------------------------------------------------
+        let mut turn: u32 = 0;
+        loop {
+            if turn >= self.options.max_cycles {
+                error_msg = Some(format!(
+                    "cycle budget exhausted ({} decision turns) without verified completion",
+                    self.options.max_cycles
+                ));
+                terminal = Some(EnginePhase::Failed);
+                break;
+            }
+            turn += 1;
+            cycle += 1;
+            world.cycle = cycle;
+            self.with_state(|s| s.cycle = cycle);
+
+            match self.gate().await {
+                Gate::Stop => {
+                    terminal = Some(EnginePhase::Stopped);
+                    break;
+                }
+                Gate::Runnable => {}
+            }
+
+            // Manual control returned: refresh tabs and re-observe before deciding.
+            let stale = {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.stale_requested.take()
+            };
+            if let Some(reason) = stale {
+                world::mark_observations_stale(&mut world, &reason);
+                tracker.reset();
+                recovery_attempts = 0;
+                self.push_timeline(
+                    cycle,
+                    "observations_stale",
+                    "Observations invalidated",
+                    reason.clone(),
+                    json!({}),
+                );
+                notes.push(format!(
+                    "Observations were invalidated ({reason}); the active tab was re-observed."
+                ));
+                if let Ok(tabs) = self.computer.list_tabs().await {
+                    sync_tabs(&mut world, &tabs, &self.options, false);
+                }
+                if let Some(tab) = world.active_or_first_tab() {
+                    if let Ok(obs) = self.observe_tab(&mut world, &tab, cycle, &mut notes).await {
+                        obs_cache.insert(tab, obs);
+                    }
+                }
+            }
+
+            // Live interventions queued by the user.
+            let mut had_interventions = false;
+            loop {
+                let next = {
+                    let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                    c.interventions.pop_front()
+                };
+                let Some(intervention) = next else { break };
+                had_interventions = true;
+                match intervention.kind {
+                    InterventionKind::Instruction
+                    | InterventionKind::Correction
+                    | InterventionKind::Answer => {
+                        let text = intervention.text.trim().to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        world::apply_intervention(&mut world, &text);
+                        let spec_clone = world.spec.clone();
+                        let changed = planner::replan_adaptive(
+                            &spec_clone,
+                            &mut world,
+                            "live user instruction",
+                        );
+                        world.current_subgoal = world.plan.active_step().map(|s| s.id.clone());
+                        tracker.reset();
+                        recovery_attempts = 0;
+                        world.execution.consecutive_failures = 0;
+                        let title = match intervention.kind {
+                            InterventionKind::Correction => "User correction applied",
+                            InterventionKind::Answer => "User answer applied",
+                            _ => "User instruction applied",
+                        };
+                        self.push_timeline(
+                            cycle,
+                            "intervention",
+                            title,
+                            format!("{text} ({} plan step(s) updated)", changed.len()),
+                            json!({ "kind": intervention.kind }),
+                        );
+                        notes.push(format!("Live user instruction: {text}"));
+                    }
+                    InterventionKind::Explain => {
+                        let summary = world::summarize(&world);
+                        let extra = format!(
+                            "Current focus: {}. Open requirements: {}. Deliverables: {}/{} completed.",
+                            planner::current_focus(&world),
+                            world.spec.open_requirements().len(),
+                            world.spec.deliverables.iter().filter(|d| d.completed).count(),
+                            world.spec.deliverables.len()
+                        );
+                        self.push_timeline(
+                            cycle,
+                            "explain",
+                            "Progress explanation",
+                            format!("{summary}\n{extra}"),
+                            json!({}),
+                        );
+                        notes.push(format!(
+                            "The user asked for a progress explanation; it was shown in the timeline. {extra}"
+                        ));
+                    }
+                    InterventionKind::Findings => {
+                        let mut lines = Vec::new();
+                        for fact in world.knowledge.facts.iter().rev().take(12).rev() {
+                            lines.push(format!(
+                                "- [{:?}] {} ({})",
+                                fact.status,
+                                fact.statement,
+                                fact.source.clone().unwrap_or_else(|| "unknown source".into())
+                            ));
+                        }
+                        let text = if lines.is_empty() {
+                            "No findings recorded yet.".to_string()
+                        } else {
+                            lines.join("\n")
+                        };
+                        self.push_timeline(
+                            cycle,
+                            "findings",
+                            "Current findings",
+                            text.clone(),
+                            json!({}),
+                        );
+                        notes.push(format!(
+                            "The user asked for current findings; they were shown in the timeline.\n{text}"
+                        ));
+                    }
+                    InterventionKind::SkipStep => {
+                        let active = world
+                            .plan
+                            .active_step()
+                            .map(|s| (s.id.clone(), s.title.clone()));
+                        if let Some((id, title)) = active {
+                            if let Some(step) = world.plan.step_mut(&id) {
+                                step.status = StepStatus::Skipped;
+                                step.updated_at = Utc::now();
+                            }
+                            let next = world.plan.ensure_active_step();
+                            world.current_subgoal = world.plan.active_step().map(|s| s.id.clone());
+                            tracker.reset();
+                            recovery_attempts = 0;
+                            self.push_timeline(
+                                cycle,
+                                "step_skipped",
+                                "Step skipped by user",
+                                format!(
+                                    "{title} (next active step: {})",
+                                    next.unwrap_or_else(|| "none".into())
+                                ),
+                                json!({ "step_id": id }),
+                            );
+                            notes.push(format!(
+                                "The user skipped step '{title}'. Do not resume it."
+                            ));
+                        } else {
+                            notes.push(
+                                "The user asked to skip the current step, but no step was active."
+                                    .into(),
+                            );
+                        }
+                    }
+                    InterventionKind::Pause => self.pause(),
+                    InterventionKind::Resume => self.resume(),
+                    InterventionKind::Stop => self.request_stop(),
+                    InterventionKind::TakeControl => self.take_control(),
+                    InterventionKind::ReturnControl => self.return_control(),
+                }
+            }
+            if had_interventions {
+                match self.gate().await {
+                    Gate::Stop => {
+                        terminal = Some(EnginePhase::Stopped);
+                        break;
+                    }
+                    Gate::Runnable => {}
+                }
+                self.sync_world(&world, cycle);
+            }
+
+            // Human handoff points (login, CAPTCHA, permission, missing info...).
+            let human_blocker = world
+                .open_blockers()
+                .into_iter()
+                .find(|b| b.requires_user || b.kind.requires_human())
+                .cloned();
+            if let Some(blocker) = human_blocker {
+                let message = human_blocker_message(&blocker);
+                let reason = format!("blocker:{}", blocker.kind.label());
+                let nonce = self.new_turn_nonce();
+                self.push_timeline(
+                    cycle,
+                    "handoff",
+                    "Waiting for the user",
+                    format!("[{}] {}", blocker.kind.label(), blocker.description),
+                    json!({ "blocker_id": blocker.id, "kind": blocker.kind }),
+                );
+                match self
+                    .wait_for_prompt(UserPrompt::new(message, reason), &nonce)
+                    .await
+                {
+                    None => {
+                        terminal = Some(EnginePhase::Stopped);
+                        break;
+                    }
+                    Some(answer) => {
+                        world.resolve_blocker(&blocker.id);
+                        let text = answer.trim().to_string();
+                        if !text.is_empty() {
+                            world.push_feedback(format!(
+                                "User resolved the {} blocker: {text}",
+                                blocker.kind.label()
+                            ));
+                            world.spec.preferences.push(format!(
+                                "User note after resolving {}: {text}",
+                                blocker.kind.label()
+                            ));
+                            notes.push(format!(
+                                "The user resolved the {} blocker and said: {text}",
+                                blocker.kind.label()
+                            ));
+                        } else {
+                            world.push_feedback(format!(
+                                "The user confirmed the {} blocker is resolved.",
+                                blocker.kind.label()
+                            ));
+                            notes.push(format!(
+                                "The user confirmed the {} blocker is resolved.",
+                                blocker.kind.label()
+                            ));
+                        }
+                        self.push_timeline(
+                            cycle,
+                            "blocker_resolved",
+                            "User resolved the blocker",
+                            format!(
+                                "{} — {}",
+                                blocker.description,
+                                if text.is_empty() { "(confirmed done)".to_string() } else { text }
+                            ),
+                            json!({ "blocker_id": blocker.id }),
+                        );
+                        world::mark_observations_stale(
+                            &mut world,
+                            "a human handoff point was resolved",
+                        );
+                        if let Ok(tabs) = self.computer.list_tabs().await {
+                            sync_tabs(&mut world, &tabs, &self.options, false);
+                        }
+                        if let Some(tab) = world.active_or_first_tab() {
+                            if let Ok(obs) =
+                                self.observe_tab(&mut world, &tab, cycle, &mut notes).await
+                            {
+                                obs_cache.insert(tab, obs);
+                            }
+                        }
+                        tracker.reset();
+                        recovery_attempts = 0;
+                        world.execution.consecutive_failures = 0;
+                        self.sync_world(&world, cycle);
+                        continue;
+                    }
+                }
+            }
+
+            // Capability discovery for this turn.
+            capabilities = self.computer.capabilities();
+            for cap in
+                permissions::discover_capabilities(&world.permissions, world.last_observation.as_ref())
+            {
+                if !capabilities.iter().any(|c| c.id == cap.id) {
+                    capabilities.push(cap);
+                }
+            }
+            self.with_state(|s| s.capabilities = capabilities.clone());
+            self.emit("capabilities", None);
+
+            // Decision turn.
+            let prompt = ctx.build_decision_prompt(
+                &world,
+                &DecisionExtras {
+                    recent_actions: &recent_actions,
+                    capabilities: &capabilities,
+                    notes: &notes,
+                    progress: progress_eval.as_ref(),
+                },
+            );
+            let _turn_nonce = self.new_turn_nonce();
+            let decision = match self.brain.decide(&prompt, &world).await {
+                Ok(decision) => {
+                    brain_errors = 0;
+                    decision
+                }
+                Err(err) => match &err {
+                    BrainError::Exhausted => {
+                        error_msg = Some(
+                            "the brain provider ran out of steps before the task was verified complete"
+                                .to_string(),
+                        );
+                        self.push_timeline(
+                            cycle,
+                            "brain_error",
+                            "Brain exhausted",
+                            error_msg.clone().unwrap_or_default(),
+                            json!({}),
+                        );
+                        terminal = Some(EnginePhase::Failed);
+                        break;
+                    }
+                    _ => {
+                        brain_errors += 1;
+                        let msg = format!("Brain error ({brain_errors} consecutive): {err}");
+                        notes.push(msg.clone());
+                        self.push_timeline(
+                            cycle,
+                            "brain_error",
+                            "Brain request failed",
+                            msg.clone(),
+                            json!({}),
+                        );
+                        if brain_errors >= 3 {
+                            error_msg = Some(format!(
+                                "the brain provider failed 3 times in a row: {err}"
+                            ));
+                            terminal = Some(EnginePhase::Failed);
+                            break;
+                        }
+                        if self.options.cycle_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(self.options.cycle_delay_ms))
+                                .await;
+                        }
+                        continue;
+                    }
+                },
+            };
+
+            // Apply metadata updates (plan, facts, requirements, deliverables, blockers).
+            let summary = world::apply_decision_updates(&mut world, &decision);
+            world.plan.ensure_active_step();
+            world.current_subgoal = world.plan.active_step().map(|s| s.id.clone());
+            let tool_name = decision
+                .action
+                .as_ref()
+                .map(|a| a.tool_name())
+                .unwrap_or("update_state");
+            let decision_detail = decision_detail_text(&decision, &summary);
+            self.push_timeline(
+                cycle,
+                "decision",
+                format!("Decision: {tool_name}"),
+                decision_detail,
+                json!({
+                    "tool": tool_name,
+                    "has_action": decision.action.is_some(),
+                    "purpose": decision.purpose,
+                    "new_facts": summary.new_facts,
+                    "updated_facts": summary.updated_facts,
+                    "requirement_changes": summary.requirement_changes,
+                    "deliverable_changes": summary.deliverable_changes,
+                    "completed_steps": summary.completed_steps,
+                    "plan_replaced": summary.plan_replaced,
+                }),
+            );
+            self.sync_world(&world, cycle);
+
+            let action_opt = decision.action.clone();
+            match action_opt {
+                None => {
+                    let eval = tracker.record(&world, cycle, None, true, None, capabilities.len());
+                    progress_eval = Some(eval.clone());
+                    self.set_progress(Some(eval.clone()));
+                    self.sync_world(&world, cycle);
+                    run_recovery!(
+                        self, eval, world, cycle, notes, tracker, recovery_attempts, obs_cache,
+                        terminal, error_msg
+                    );
+                }
+                Some(ComputerAction::Finish { message }) => {
+                    let report = completion::evaluate_completion(
+                        &world,
+                        true,
+                        Some(&message),
+                        last_verification.as_ref(),
+                    );
+                    completion_report = Some(report.clone());
+                    self.set_completion(Some(report.clone()));
+                    self.push_timeline(
+                        cycle,
+                        "completion_check",
+                        format!("Completion check: {}", report.status.label()),
+                        report.summary.clone(),
+                        serde_json::to_value(&report).unwrap_or(Value::Null),
+                    );
+                    if report.can_finish {
+                        final_message = Some(message);
+                        terminal = Some(EnginePhase::Completed);
+                        break;
+                    }
+                    let mut detail = format!("{} ", report.summary);
+                    if !report.unsatisfied_requirements.is_empty() {
+                        detail.push_str(&format!(
+                            "Unsatisfied requirements: {}. ",
+                            report.unsatisfied_requirements.join("; ")
+                        ));
+                    }
+                    if !report.missing_deliverables.is_empty() {
+                        detail.push_str(&format!(
+                            "Missing deliverables: {}. ",
+                            report.missing_deliverables.join("; ")
+                        ));
+                    }
+                    if !report.open_blockers.is_empty() {
+                        detail.push_str(&format!(
+                            "Open blockers: {}. ",
+                            report.open_blockers.join("; ")
+                        ));
+                    }
+                    let fb = format!(
+                        "Finish rejected — the task is not verified complete yet. {detail}"
+                    );
+                    world.push_feedback(fb.clone());
+                    notes.push(fb);
+                    self.push_timeline(
+                        cycle,
+                        "completion_rejected",
+                        "Finish rejected — not yet verified",
+                        detail,
+                        json!({ "status": report.status }),
+                    );
+                    let eval = tracker.record(&world, cycle, None, false, None, capabilities.len());
+                    progress_eval = Some(eval.clone());
+                    self.set_progress(Some(eval.clone()));
+                    self.sync_world(&world, cycle);
+                    run_recovery!(
+                        self, eval, world, cycle, notes, tracker, recovery_attempts, obs_cache,
+                        terminal, error_msg
+                    );
+                }
+                Some(ComputerAction::AskUser { message, reason }) => {
+                    let reason_key = ask_reason_key(reason);
+                    let prompt_reason = format!("ask_user:{reason_key}");
+                    let prompt_nonce = self.new_turn_nonce();
+                    self.push_timeline(
+                        cycle,
+                        "ask_user",
+                        "Waiting for the user",
+                        message.clone(),
+                        json!({ "reason": prompt_reason }),
+                    );
+                    match self
+                        .wait_for_prompt(
+                            UserPrompt::new(message.clone(), prompt_reason),
+                            &prompt_nonce,
+                        )
+                        .await
+                    {
+                        None => {
+                            terminal = Some(EnginePhase::Stopped);
+                            break;
+                        }
+                        Some(answer) => {
+                            let text = answer.trim().to_string();
+                            if !text.is_empty() {
+                                world.push_feedback(format!("User replied: {text}"));
+                                world
+                                    .spec
+                                    .preferences
+                                    .push(format!("User input ({reason_key}): {text}"));
+                                notes.push(format!(
+                                    "The user replied to your question \"{}\": {text}",
+                                    truncate_chars(&message, 160)
+                                ));
+                            } else {
+                                world.push_feedback(
+                                    "The user replied without additional text (confirmed done)."
+                                        .to_string(),
+                                );
+                                notes.push(format!(
+                                    "The user confirmed \"{}\" without extra details.",
+                                    truncate_chars(&message, 160)
+                                ));
+                            }
+                            let resolved = resolve_blockers_for_ask(&mut world, reason);
+                            self.push_timeline(
+                                cycle,
+                                "user_reply",
+                                "User replied",
+                                if text.is_empty() { "(confirmed)".to_string() } else { text },
+                                json!({ "reason": reason_key, "resolved_blockers": resolved }),
+                            );
+                            let needs_refresh = matches!(
+                                reason,
+                                AskReason::Login
+                                    | AskReason::Captcha
+                                    | AskReason::UiNavigation
+                                    | AskReason::MissingTab
+                            );
+                            if needs_refresh {
+                                if matches!(reason, AskReason::Login | AskReason::MissingTab) {
+                                    if let Ok(tabs) = self.computer.list_tabs().await {
+                                        sync_tabs(&mut world, &tabs, &self.options, false);
+                                    }
+                                }
+                                world::mark_observations_stale(
+                                    &mut world,
+                                    "the user handled a handoff point",
+                                );
+                                if let Some(tab) = world.active_or_first_tab() {
+                                    if let Ok(obs) =
+                                        self.observe_tab(&mut world, &tab, cycle, &mut notes).await
+                                    {
+                                        obs_cache.insert(tab, obs);
+                                    }
+                                }
+                            }
+                            tracker.reset();
+                            recovery_attempts = 0;
+                            world.execution.consecutive_failures = 0;
+                            self.sync_world(&world, cycle);
+                            if self.options.cycle_delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    self.options.cycle_delay_ms,
+                                ))
+                                .await;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Some(action) => {
+                    let tool = action.tool_name();
+                    let sig = action.signature();
+                    let purpose_owned = if decision.purpose.trim().is_empty() {
+                        tool.to_string()
+                    } else {
+                        decision.purpose.trim().to_string()
+                    };
+                    let policy = permissions::check_action(
+                        &action,
+                        &world.permissions,
+                        &world,
+                        self.files.workspace(),
+                        &purpose_owned,
+                    );
+                    match &policy {
+                        PolicyDecision::Allow => {}
+                        PolicyDecision::Deny { reason } => {
+                            let reason = reason.clone();
+                            world::record_failure(&mut world, Some(&action), &reason, cycle);
+                            let fb = format!("Policy denied {tool}: {reason}");
+                            world.push_feedback(fb.clone());
+                            notes.push(fb);
+                            recent_actions.push(ActionRecord {
+                                action: action.clone(),
+                                summary: format!("DENIED by policy: {reason}"),
+                                cycle,
+                                at: Utc::now(),
+                            });
+                            trim_recent(&mut recent_actions);
+                            self.push_timeline(
+                                cycle,
+                                "policy_denied",
+                                format!("Denied: {tool}"),
+                                reason.clone(),
+                                json!({ "tool": tool, "reason": reason }),
+                            );
+                            let eval = tracker.record(
+                                &world,
+                                cycle,
+                                Some(&sig),
+                                false,
+                                None,
+                                capabilities.len(),
+                            );
+                            progress_eval = Some(eval.clone());
+                            self.set_progress(Some(eval.clone()));
+                            self.sync_world(&world, cycle);
+                            run_recovery!(
+                                self, eval, world, cycle, notes, tracker, recovery_attempts,
+                                obs_cache, terminal, error_msg
+                            );
+                        }
+                        PolicyDecision::RequireApproval { reason } => {
+                            let reason = reason.clone();
+                            let approval_nonce = self.new_turn_nonce();
+                            self.push_timeline(
+                                cycle,
+                                "approval_requested",
+                                format!("Approval required: {tool}"),
+                                reason.clone(),
+                                json!({ "tool": tool, "reason": reason, "purpose": purpose_owned }),
+                            );
+                            let pending = PendingApproval::new(
+                                action.clone(),
+                                purpose_owned.clone(),
+                                reason.clone(),
+                                cycle,
+                            );
+                            match self.wait_for_approval(pending, &approval_nonce).await {
+                                None => {
+                                    terminal = Some(EnginePhase::Stopped);
+                                    break;
+                                }
+                                Some(response) if !response.approved => {
+                                    let note = response.note.trim().to_string();
+                                    let detail = if note.is_empty() {
+                                        "The user denied this action.".to_string()
+                                    } else {
+                                        format!("The user denied this action: {note}")
+                                    };
+                                    world::record_failure(&mut world, Some(&action), &detail, cycle);
+                                    let fb = format!("Approval denied for {tool}: {detail}");
+                                    world.push_feedback(fb.clone());
+                                    notes.push(fb);
+                                    recent_actions.push(ActionRecord {
+                                        action: action.clone(),
+                                        summary: format!("DENIED by user: {detail}"),
+                                        cycle,
+                                        at: Utc::now(),
+                                    });
+                                    trim_recent(&mut recent_actions);
+                                    self.push_timeline(
+                                        cycle,
+                                        "approval_denied",
+                                        format!("Approval denied: {tool}"),
+                                        detail,
+                                        json!({ "tool": tool }),
+                                    );
+                                    let eval = tracker.record(
+                                        &world,
+                                        cycle,
+                                        Some(&sig),
+                                        false,
+                                        None,
+                                        capabilities.len(),
+                                    );
+                                    progress_eval = Some(eval.clone());
+                                    self.set_progress(Some(eval.clone()));
+                                    self.sync_world(&world, cycle);
+                                    run_recovery!(
+                                        self, eval, world, cycle, notes, tracker, recovery_attempts,
+                                        obs_cache, terminal, error_msg
+                                    );
+                                }
+                                Some(response) => {
+                                    let note = response.note.trim().to_string();
+                                    self.push_timeline(
+                                        cycle,
+                                        "approval_granted",
+                                        format!("Approval granted: {tool}"),
+                                        if note.is_empty() {
+                                            reason.clone()
+                                        } else {
+                                            format!("{reason} — user note: {note}")
+                                        },
+                                        json!({ "tool": tool, "note": note }),
+                                    );
+                                    if !note.is_empty() {
+                                        world.push_feedback(format!("User note on approval: {note}"));
+                                        notes.push(format!("User note on approval: {note}"));
+                                        world
+                                            .spec
+                                            .preferences
+                                            .push(format!("User note on approval: {note}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let is_publication =
+                        permissions::is_publication(&action, &world, &purpose_owned);
+                    let target_tab = action
+                        .tab_id()
+                        .map(str::to_string)
+                        .or_else(|| world.active_or_first_tab());
+                    let prev_obs = target_tab.as_ref().and_then(|t| obs_cache.get(t)).cloned();
+                    let mut opened_tab_id: Option<String> = None;
+
+                    let outcome = if let ComputerAction::Observe { tab_id, .. } = &action {
+                        let resolved = tab_id.clone().or_else(|| world.active_or_first_tab());
+                        match resolved {
+                            None => ExecOutcome::Failure(
+                                "no authorized tab is open to observe".to_string(),
+                            ),
+                            Some(tab_id) => {
+                                if !world.is_authorized_tab(&tab_id) {
+                                    ExecOutcome::Failure(format!(
+                                        "tab '{tab_id}' is not authorized"
+                                    ))
+                                } else {
+                                    match self
+                                        .observe_tab(&mut world, &tab_id, cycle, &mut notes)
+                                        .await
+                                    {
+                                        Ok(obs) => {
+                                            let mut res = ActionResult::ok(format!(
+                                                "Observed {} — \"{}\" ({} elements, hash {})",
+                                                obs.url,
+                                                obs.title,
+                                                obs.elements.len(),
+                                                obs.content_hash.chars().take(8).collect::<String>()
+                                            ));
+                                            res.data = json!({
+                                                "observation_id": obs.id,
+                                                "tab_id": tab_id,
+                                                "content_hash": obs.content_hash,
+                                                "elements": obs.elements.len(),
+                                                "url": obs.url
+                                            });
+                                            obs_cache.insert(tab_id, obs);
+                                            ExecOutcome::Success(res)
+                                        }
+                                        Err(e) => ExecOutcome::Failure(e),
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.computer
+                            .set_allow_outside(world.permissions.allow_outside_workspace);
+                        match self.computer.execute(&action).await {
+                            Ok(res) if res.ok => ExecOutcome::Success(res),
+                            Ok(res) => ExecOutcome::Failure(res.summary),
+                            Err(e) => ExecOutcome::Failure(e.to_string()),
+                        }
+                    };
+
+                    let result = match outcome {
+                        ExecOutcome::Failure(err_text) => {
+                            world::record_failure(&mut world, Some(&action), &err_text, cycle);
+                            let fb = format!("{tool} failed: {err_text}");
+                            world.push_feedback(fb.clone());
+                            notes.push(fb);
+                            recent_actions.push(ActionRecord {
+                                action: action.clone(),
+                                summary: format!("FAILED: {err_text}"),
+                                cycle,
+                                at: Utc::now(),
+                            });
+                            trim_recent(&mut recent_actions);
+                            self.push_timeline(
+                                cycle,
+                                "action_failed",
+                                format!("Action failed: {tool}"),
+                                err_text.clone(),
+                                json!({ "tool": tool, "error": err_text }),
+                            );
+                            let eval = tracker.record(
+                                &world,
+                                cycle,
+                                Some(&sig),
+                                false,
+                                None,
+                                capabilities.len(),
+                            );
+                            progress_eval = Some(eval.clone());
+                            self.set_progress(Some(eval.clone()));
+                            self.sync_world(&world, cycle);
+                            run_recovery!(
+                                self, eval, world, cycle, notes, tracker, recovery_attempts,
+                                obs_cache, terminal, error_msg
+                            );
+                        }
+                        ExecOutcome::Success(res) => res,
+                    };
+
+                    world::record_action(&mut world, &action, &result.summary, cycle);
+                    world::record_success(&mut world);
+                    world.permissions.total_actions = world.permissions.total_actions.saturating_add(1);
+                    if is_publication {
+                        world.permissions.publications_used =
+                            world.permissions.publications_used.saturating_add(1);
+                    }
+                    recent_actions.push(ActionRecord {
+                        action: action.clone(),
+                        summary: result.summary.clone(),
+                        cycle,
+                        at: Utc::now(),
+                    });
+                    trim_recent(&mut recent_actions);
+                    self.push_timeline(
+                        cycle,
+                        "action",
+                        format!("{tool}: {}", truncate_chars(&result.summary, 120)),
+                        format!("{} | purpose: {}", result.summary, purpose_owned),
+                        json!({
+                            "tool": tool,
+                            "ok": true,
+                            "mutated": result.mutated,
+                            "navigated": result.navigated,
+                            "is_publication": is_publication
+                        }),
+                    );
+
+                    if let Some(artifact) = &result.artifact {
+                        world::link_artifact_to_deliverable(&mut world, artifact);
+                        let rel = self.files.relative_display(Path::new(&artifact.path));
+                        self.push_timeline(
+                            cycle,
+                            "artifact",
+                            format!("Artifact: {}", artifact.name),
+                            format!(
+                                "{} artifact, {} bytes, saved at {}",
+                                artifact.kind, artifact.bytes, rel
+                            ),
+                            json!({
+                                "artifact_id": artifact.id,
+                                "name": artifact.name,
+                                "kind": artifact.kind,
+                                "path": rel
+                            }),
+                        );
+                        if let Ok(shots_dir) = self.files.screenshots_dir() {
+                            if Path::new(&artifact.path).starts_with(&shots_dir) {
+                                self.note_screenshot(&artifact.path);
+                            }
+                        }
+                    }
+
+                    extract_host_notes(&action, &result, &mut notes);
+
+                    // Action-specific environment updates.
+                    let mut opened_obs: Option<Observation> = None;
+                    let mut needs_sync = false;
+                    match &action {
+                        ComputerAction::OpenTab { .. } => {
+                            needs_sync = true;
+                            if let Some(tab_value) = result.data.get("tab").cloned() {
+                                if let Ok(mut info) = serde_json::from_value::<TabInfo>(tab_value) {
+                                    if is_brain_tab_info(&info, &self.options) {
+                                        info.is_brain_tab = true;
+                                    }
+                                    world::note_tab_created(&mut world, &info, None);
+                                    if info.is_brain_tab {
+                                        if let Some(p) = world.permissions.tab_mut(&info.id) {
+                                            p.authorized = false;
+                                            p.is_brain_tab = true;
+                                        }
+                                        if let Some(t) = world.environment.tab_mut(&info.id) {
+                                            t.authorized = false;
+                                            t.is_brain_tab = true;
+                                        }
+                                    }
+                                    world.environment.active_tab_id = Some(info.id.clone());
+                                    self.push_timeline(
+                                        cycle,
+                                        "tab_opened",
+                                        "Opened tab",
+                                        format!(
+                                            "{} — {}",
+                                            info.url,
+                                            if info.title.is_empty() { info.url.clone() } else { info.title.clone() }
+                                        ),
+                                        json!({ "tab_id": info.id, "url": info.url }),
+                                    );
+                                    opened_tab_id = Some(info.id.clone());
+                                    if !info.is_brain_tab {
+                                        match self
+                                            .observe_tab(&mut world, &info.id, cycle, &mut notes)
+                                            .await
+                                        {
+                                            Ok(obs) => {
+                                                obs_cache.insert(info.id.clone(), obs.clone());
+                                                opened_obs = Some(obs);
+                                            }
+                                            Err(e) => notes.push(format!(
+                                                "Opened tab {} but could not observe it: {e}",
+                                                info.id
+                                            )),
+                                        }
+                                    }
+                                } else {
+                                    notes.push(
+                                        "open_tab succeeded but the result did not include tab metadata."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        ComputerAction::CloseTab { tab_id } => {
+                            needs_sync = true;
+                            let closed = tab_id.clone();
+                            world::note_tab_closed(&mut world, &closed);
+                            obs_cache.remove(&closed);
+                            if world.environment.active_tab_id.is_none() {
+                                world.environment.active_tab_id = world
+                                    .permissions
+                                    .tabs
+                                    .iter()
+                                    .find(|p| p.authorized && !p.is_brain_tab)
+                                    .map(|p| p.tab_id.clone());
+                            }
+                            self.push_timeline(
+                                cycle,
+                                "tab_closed",
+                                "Closed tab",
+                                closed,
+                                json!({}),
+                            );
+                        }
+                        ComputerAction::Navigate { tab_id, url } => {
+                            let final_url = result
+                                .data
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| result.data.get("final_url").and_then(|v| v.as_str()))
+                                .unwrap_or(url)
+                                .to_string();
+                            world::authorize_origin(&mut world, tab_id, &final_url);
+                            if let Some(env_tab) = world.environment.tab_mut(tab_id) {
+                                env_tab.url = final_url.clone();
+                                let origin = origin_of(&final_url);
+                                if !origin.is_empty() {
+                                    env_tab.origin = origin;
+                                }
+                            }
+                            world.environment.active_tab_id = Some(tab_id.clone());
+                            needs_sync = true;
+                        }
+                        ComputerAction::Click { .. }
+                        | ComputerAction::Press { .. }
+                        | ComputerAction::Download { .. } => {
+                            needs_sync = true;
+                        }
+                        _ => {}
+                    }
+                    if needs_sync {
+                        match self.computer.list_tabs().await {
+                            Ok(tabs) => {
+                                let before = world.environment.active_tab_id.clone();
+                                sync_tabs(&mut world, &tabs, &self.options, false);
+                                if let Some(active) = &before {
+                                    if world.is_authorized_tab(active) {
+                                        world.environment.active_tab_id = Some(active.clone());
+                                    }
+                                }
+                                let live: Vec<String> =
+                                    tabs.iter().map(|t| t.id.clone()).collect();
+                                obs_cache.retain(|k, _| live.contains(k));
+                            }
+                            Err(e) => notes.push(format!("Tab sync after {tool} failed: {e}")),
+                        }
+                    }
+
+                    // Post-action observation so the next decision sees real results.
+                    let post_tab: Option<Option<String>> = match &action {
+                        ComputerAction::Navigate { tab_id, .. }
+                        | ComputerAction::Click { tab_id, .. }
+                        | ComputerAction::Press { tab_id, .. }
+                        | ComputerAction::SelectOption { tab_id, .. }
+                        | ComputerAction::UploadFile { tab_id, .. }
+                        | ComputerAction::Download { tab_id, .. }
+                        | ComputerAction::TypeText { tab_id, .. }
+                        | ComputerAction::Scroll { tab_id, .. } => Some(Some(tab_id.clone())),
+                        ComputerAction::Wait { tab_id, .. } => {
+                            Some(tab_id.clone().or_else(|| world.active_or_first_tab()))
+                        }
+                        _ => None,
+                    };
+                    let mut post_obs: Option<Observation> = opened_obs.clone();
+                    if let Some(Some(tab_id)) = post_tab {
+                        if world.is_authorized_tab(&tab_id) {
+                            match self
+                                .observe_tab(&mut world, &tab_id, cycle, &mut notes)
+                                .await
+                            {
+                                Ok(obs) => {
+                                    obs_cache.insert(tab_id, obs.clone());
+                                    post_obs = Some(obs);
+                                }
+                                Err(e) => notes.push(format!(
+                                    "Post-action observation of {tab_id} failed: {e}"
+                                )),
+                            }
+                        }
+                    }
+                    let _ = &post_obs;
+
+                    // Expected-outcome verification.
+                    let mut this_verification: Option<VerificationResult> = None;
+                    let mut this_verification_failed = false;
+                    if let Some(expected) = &decision.expected_outcome {
+                        if !matches!(
+                            &action,
+                            ComputerAction::Observe { .. }
+                                | ComputerAction::ListTabs
+                                | ComputerAction::AskUser { .. }
+                                | ComputerAction::Finish { .. }
+                        ) {
+                            let is_open = matches!(&action, ComputerAction::OpenTab { .. });
+                            let verify_tab = if is_open {
+                                opened_tab_id.clone()
+                            } else {
+                                action
+                                    .tab_id()
+                                    .map(str::to_string)
+                                    .or_else(|| world.active_or_first_tab())
+                            };
+                            let prev_for_verify: Option<Observation> =
+                                if is_open { None } else { prev_obs.clone() };
+                            let cur_for_verify: Option<Observation> = verify_tab
+                                .as_ref()
+                                .and_then(|t| obs_cache.get(t))
+                                .cloned();
+                            let mut verification = progress::evaluate_expectation(
+                                expected,
+                                &result,
+                                prev_for_verify.as_ref(),
+                                cur_for_verify.as_ref(),
+                            );
+                            if verification.reached {
+                                let mut ev = Evidence::new(
+                                    format!(
+                                        "Verified outcome: {} — {}",
+                                        expected.description, verification.observation
+                                    ),
+                                    format!("verification:{tool}"),
+                                    true,
+                                );
+                                ev.observation_id =
+                                    cur_for_verify.as_ref().map(|o| o.id.clone());
+                                ev.artifact_id = result.artifact.as_ref().map(|a| a.id.clone());
+                                let ev_id = ev.id.clone();
+                                world.add_evidence(ev);
+                                verification.evidence_ids = vec![ev_id];
+                            } else {
+                                this_verification_failed = true;
+                                let warning = format!(
+                                    "Expected outcome not reached for {tool}: {}",
+                                    verification
+                                        .discrepancy
+                                        .clone()
+                                        .unwrap_or_else(|| expected.description.clone())
+                                );
+                                notes.push(warning.clone());
+                                world.push_feedback(warning);
+                            }
+                            let title = if verification.reached {
+                                format!(
+                                    "Expected outcome reached ({:.0}%)",
+                                    verification.confidence * 100.0
+                                )
+                            } else {
+                                "Expected outcome not reached".to_string()
+                            };
+                            let detail = if verification.reached {
+                                format!("{} — {}", expected.description, verification.observation)
+                            } else {
+                                verification
+                                    .discrepancy
+                                    .clone()
+                                    .unwrap_or_else(|| expected.description.clone())
+                            };
+                            self.push_timeline(
+                                cycle,
+                                "verification",
+                                title,
+                                detail,
+                                json!({
+                                    "reached": verification.reached,
+                                    "confidence": verification.confidence,
+                                    "expected": expected.description,
+                                    "kind": expected.kind,
+                                    "evidence_ids": verification.evidence_ids
+                                }),
+                            );
+                            last_verification = Some(verification.clone());
+                            self.set_verification(Some(verification.clone()));
+                            this_verification = Some(verification);
+                        }
+                    }
+
+                    let consequential = permissions::action_is_mutating(&action);
+                    let should_track = consequential || this_verification_failed;
+                    self.sync_world(&world, cycle);
+                    if should_track {
+                        let eval = tracker.record(
+                            &world,
+                            cycle,
+                            Some(&sig),
+                            true,
+                            this_verification.as_ref(),
+                            capabilities.len(),
+                        );
+                        progress_eval = Some(eval.clone());
+                        self.set_progress(Some(eval.clone()));
+                        run_recovery!(
+                            self, eval, world, cycle, notes, tracker, recovery_attempts, obs_cache,
+                            terminal, error_msg
+                        );
+                    } else {
+                        // Successful read-only action: no stagnation accounting.
+                        if self.options.cycle_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(
+                                self.options.cycle_delay_ms,
+                            ))
+                            .await;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let phase = terminal.unwrap_or(EnginePhase::Failed);
+        if phase == EnginePhase::Failed && error_msg.is_none() {
+            error_msg = Some("the engine stopped before the task was verified complete".into());
+        }
+        self.finalize_run(
+            world,
+            phase,
+            final_message,
+            error_msg,
+            completion_report,
+            last_verification,
+            progress_eval,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn trim_recent(recent: &mut Vec<ActionRecord>) {
+    const KEEP: usize = 14;
+    if recent.len() > KEEP {
+        let overflow = recent.len() - KEEP;
+        recent.drain(0..overflow);
+    }
+}
+
+fn push_question(questions: &mut Vec<String>, question: &str) {
+    let q = question.trim();
+    if q.is_empty() {
+        return;
+    }
+    let key = q.to_lowercase();
+    if questions
+        .iter()
+        .any(|existing| existing.to_lowercase().contains(&key) || key.contains(&existing.to_lowercase()))
+    {
+        return;
+    }
+    questions.push(q.to_string());
+}
+
+fn decision_detail_text(decision: &BrainDecision, summary: &WorldUpdateSummary) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !decision.state_assessment.trim().is_empty() {
+        parts.push(decision.state_assessment.trim().to_string());
+    }
+    if !decision.purpose.trim().is_empty() {
+        parts.push(format!("Purpose: {}", decision.purpose.trim()));
+    }
+    let mut changes: Vec<String> = Vec::new();
+    if summary.new_facts > 0 {
+        changes.push(format!("{} new fact(s)", summary.new_facts));
+    }
+    if summary.updated_facts > 0 {
+        changes.push(format!("{} updated fact(s)", summary.updated_facts));
+    }
+    if summary.requirement_changes > 0 {
+        changes.push(format!("{} requirement change(s)", summary.requirement_changes));
+    }
+    if summary.deliverable_changes > 0 {
+        changes.push(format!("{} deliverable change(s)", summary.deliverable_changes));
+    }
+    if !summary.completed_steps.is_empty() {
+        changes.push(format!("completed steps: {}", summary.completed_steps.join(", ")));
+    }
+    if summary.plan_replaced {
+        changes.push("plan replaced".to_string());
+    }
+    if !summary.resolved_blockers.is_empty() {
+        changes.push(format!("resolved blockers: {}", summary.resolved_blockers.len()));
+    }
+    if let Some(b) = &summary.blocker_added {
+        changes.push(format!("blocker added: {b}"));
+    }
+    if !changes.is_empty() {
+        parts.push(format!("Updates: {}", changes.join("; ")));
+    }
+    if let Some(note) = decision.note.as_ref().filter(|n| !n.trim().is_empty()) {
+        parts.push(format!("Note: {}", note.trim()));
+    }
+    if parts.is_empty() {
+        "State updated.".to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mut Vec<String>) {
+    let data = &result.data;
+    let clip = |text: &str, max: usize| -> String {
+        let t = text.trim();
+        if t.chars().count() <= max {
+            t.to_string()
+        } else {
+            let mut out: String = t.chars().take(max).collect();
+            out.push_str("… [truncated]");
+            out
+        }
+    };
+    match action {
+        ComputerAction::ReadFile { path } => {
+            if let Some(content) = data.get("content").and_then(|v| v.as_str()) {
+                notes.push(format!(
+                    "Content of {path} ({} chars):\n{}",
+                    content.chars().count(),
+                    clip(content, 6_000)
+                ));
+            }
+        }
+        ComputerAction::ExtractText { .. } => {
+            if let Some(text) = data.get("text").and_then(|v| v.as_str()) {
+                notes.push(format!(
+                    "Extracted text ({} chars):\n{}",
+                    text.chars().count(),
+                    clip(text, 5_000)
+                ));
+            }
+        }
+        ComputerAction::ListTabs => {
+            if let Some(tabs) = data.get("tabs").and_then(|v| v.as_array()) {
+                let lines: Vec<String> = tabs
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "- [{}] {} — {}",
+                            t.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                            t.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                            t.get("url").and_then(|v| v.as_str()).unwrap_or("")
+                        )
+                    })
+                    .collect();
+                notes.push(format!("Open browser tabs:\n{}", lines.join("\n")));
+            }
+        }
+        ComputerAction::ListFiles { .. } => {
+            if let Some(files) = data.get("files").and_then(|v| v.as_array()) {
+                let lines: Vec<String> = files
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "- {} ({} bytes{})",
+                            f.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
+                            f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                            if f.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                ", dir"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect();
+                let shown = if lines.len() > 80 {
+                    format!("{}\n… and {} more", lines[..80].join("\n"), lines.len() - 80)
+                } else {
+                    lines.join("\n")
+                };
+                notes.push(format!("Workspace files:\n{shown}"));
+            }
+        }
+        ComputerAction::TerminalExec { .. } | ComputerAction::TerminalRead { .. } => {
+            let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-");
+            let exit = data
+                .get("exit_code")
+                .and_then(|v| v.as_i64())
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "running".to_string());
+            let stdout = data.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+            let stderr = data.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+            let running = data.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut text = format!(
+                "Terminal job {job_id} (exit: {exit}{}):\n",
+                if running { ", running" } else { "" }
+            );
+            if !stdout.trim().is_empty() {
+                text.push_str(&format!("stdout:\n{}\n", clip(stdout, 4_000)));
+            }
+            if !stderr.trim().is_empty() {
+                text.push_str(&format!("stderr:\n{}\n", clip(stderr, 2_000)));
+            }
+            notes.push(text);
+        }
+        ComputerAction::TerminalSpawn { .. } => {
+            if let Some(job_id) = data.get("job_id").and_then(|v| v.as_str()) {
+                notes.push(format!("Started background terminal job {job_id}."));
+            }
+        }
+        ComputerAction::TerminalListJobs => {
+            if let Some(jobs) = data.get("jobs").and_then(|v| v.as_array()) {
+                let lines: Vec<String> = jobs
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "- {} [{}] exit={} $ {}",
+                            j.get("job_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                            if j.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                "running"
+                            } else {
+                                "done"
+                            },
+                            j.get("exit_code")
+                                .and_then(|v| v.as_i64())
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            clip(j.get("command").and_then(|v| v.as_str()).unwrap_or(""), 120)
+                        )
+                    })
+                    .collect();
+                notes.push(format!("Terminal jobs:\n{}", lines.join("\n")));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn human_blocker_message(blocker: &Blocker) -> String {
+    match blocker.kind {
+        BlockerKind::Authentication => format!(
+            "I need you to sign in before I can continue.\n\n{}\n\nPlease complete the sign-in in the browser (I never handle passwords or one-time codes), then confirm here — or tell me how you would like to proceed.",
+            blocker.description
+        ),
+        BlockerKind::Captcha => format!(
+            "A CAPTCHA / human-verification challenge is blocking me.\n\n{}\n\nPlease solve it yourself in the browser, then confirm here so I can re-observe the page and continue.",
+            blocker.description
+        ),
+        BlockerKind::Permission => format!(
+            "I need your permission or access to continue.\n\n{}\n\nPlease grant access in the browser or application, then confirm here.",
+            blocker.description
+        ),
+        BlockerKind::MissingInformation => format!(
+            "I need some information from you to continue.\n\n{}\n\nPlease reply with the details.",
+            blocker.description
+        ),
+        BlockerKind::MissingApplication => format!(
+            "Something I need is not available in the current environment.\n\n{}\n\nPlease open it or tell me how to proceed.",
+            blocker.description
+        ),
+        _ => format!(
+            "I need your help to continue.\n\n{}\n\nPlease resolve this and confirm here, or tell me how to proceed.",
+            blocker.description
+        ),
+    }
+}
+
+fn ask_reason_key(reason: AskReason) -> &'static str {
+    match reason {
+        AskReason::Login => "login",
+        AskReason::Captcha => "captcha",
+        AskReason::Permission => "permission",
+        AskReason::MissingTab => "missing_tab",
+        AskReason::UserChoice => "user_choice",
+        AskReason::UiNavigation => "ui_navigation",
+    }
+}
+
+fn resolve_blockers_for_ask(world: &mut WorldState, reason: AskReason) -> Vec<String> {
+    let kinds: &[BlockerKind] = match reason {
+        AskReason::Login => &[BlockerKind::Authentication],
+        AskReason::Captcha => &[BlockerKind::Captcha],
+        AskReason::Permission => &[BlockerKind::Permission],
+        AskReason::MissingTab => &[BlockerKind::MissingApplication],
+        AskReason::UserChoice => &[BlockerKind::MissingInformation, BlockerKind::Other],
+        AskReason::UiNavigation => &[BlockerKind::UnexpectedDialog, BlockerKind::Other],
+    };
+    let ids: Vec<String> = world
+        .open_blockers()
+        .into_iter()
+        .filter(|b| {
+            kinds.contains(&b.kind)
+                || (matches!(reason, AskReason::UserChoice | AskReason::UiNavigation)
+                    && b.requires_user)
+        })
+        .map(|b| b.id.clone())
+        .collect();
+    for id in &ids {
+        world.resolve_blocker(id);
+    }
+    ids
+}
+
+fn is_brain_tab_info(info: &TabInfo, options: &EngineOptions) -> bool {
+    if info.is_brain_tab {
+        return true;
+    }
+    if let Some(brain_id) = &options.brain_tab_id {
+        if brain_id == &info.id {
+            return true;
+        }
+    }
+    let url = info.url.to_lowercase();
+    options
+        .brain_url_markers
+        .iter()
+        .filter(|m| !m.trim().is_empty())
+        .any(|marker| url.contains(&marker.trim().to_lowercase()))
+}
+
+fn sync_tabs(
+    world: &mut WorldState,
+    tabs: &[TabInfo],
+    options: &EngineOptions,
+    authorize_untracked: bool,
+) {
+    let live: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
+    let removed: Vec<String> = world
+        .permissions
+        .tabs
+        .iter()
+        .map(|p| p.tab_id.clone())
+        .filter(|id| !live.contains(id))
+        .collect();
+    for id in removed {
+        world::note_tab_closed(world, &id);
+    }
+
+    for info in tabs {
+        let is_brain = is_brain_tab_info(info, options);
+        if let Some(p) = world.permissions.tab_mut(&info.id) {
+            p.is_brain_tab = is_brain;
+            if is_brain {
+                p.authorized = false;
+            }
+            let authorized = p.authorized;
+            if !info.title.trim().is_empty() {
+                p.name = info.title.clone();
+            }
+            if let Some(t) = world.environment.tab_mut(&info.id) {
+                t.is_brain_tab = is_brain;
+                t.authorized = authorized;
+            }
+        } else {
+            let origin = origin_of(&info.url);
+            let authorized = authorize_untracked && !is_brain;
+            world.permissions.tabs.push(TabPermission {
+                tab_id: info.id.clone(),
+                name: info.title.clone(),
+                origins: if origin.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![origin.clone()]
+                },
+                authorized,
+                is_brain_tab: is_brain,
+            });
+            world.environment.tabs.push(TabState {
+                id: info.id.clone(),
+                name: info.title.clone(),
+                url: info.url.clone(),
+                origin,
+                authorized,
+                is_brain_tab: is_brain,
+                last_observation_id: None,
+                last_content_hash: None,
+                last_screenshot_path: None,
+                last_seen_at: None,
+            });
+        }
+        if let Some(t) = world.environment.tab_mut(&info.id) {
+            if !info.url.is_empty() && t.url != info.url {
+                t.url = info.url.clone();
+                let origin = origin_of(&info.url);
+                if !origin.is_empty() && !t.origin.eq_ignore_ascii_case(&origin) {
+                    // Navigation to a new origin requires re-authorization.
+                    if let Some(p) = world.permissions.tab_mut(&info.id) {
+                        if !p.origins.contains(&origin) {
+                            t.authorized = false;
+                            if !p.is_brain_tab {
+                                p.authorized = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !info.title.trim().is_empty() {
+                t.name = info.title.clone();
+            }
+        }
+    }
+
+    if let Some(active) = world.environment.active_tab_id.clone() {
+        if !world.is_authorized_tab(&active) {
+            world.environment.active_tab_id = world
+                .permissions
+                .tabs
+                .iter()
+                .find(|p| p.authorized && !p.is_brain_tab)
+                .map(|p| p.tab_id.clone());
+        }
+    }
+}

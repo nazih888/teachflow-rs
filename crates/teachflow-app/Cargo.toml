@@ -1,0 +1,32 @@
+[package]
+name = "teachflow-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "teachflow"
+path = "src/main.rs"
+
+[dependencies]
+teachflow-core = { path = "../teachflow-core" }
+teachflow-computer = { path = "../teachflow-computer" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

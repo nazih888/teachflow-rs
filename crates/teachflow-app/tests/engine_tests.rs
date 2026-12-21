@@ -1,0 +1,781 @@
+//! End-to-end engine tests using ScriptedBrain + MockComputer.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use teachflow_app::engine::{load_checkpoint, Engine, EngineOptions, EnginePhase, EngineSnapshot};
+use teachflow_computer::{simple_observation, FileAdapter, MockComputer};
+use teachflow_core::computer::AgentComputer;
+use teachflow_core::intervention::{PendingApproval, UserPrompt};
+use teachflow_core::provider::{decision, mock_analysis, BrainProvider, ScriptedBrain};
+use teachflow_core::types::*;
+
+fn base_options(goal: &str) -> EngineOptions {
+    EngineOptions {
+        goal: goal.to_string(),
+        approval_mode: ApprovalMode::Automatic,
+        publication_budget: 1,
+        max_actions: 50,
+        max_cycles: 30,
+        ..Default::default()
+    }
+}
+
+fn spawn_engine(
+    workspace: &std::path::Path,
+    options: EngineOptions,
+    brain: Arc<dyn BrainProvider>,
+    configure: impl FnOnce(&MockComputer),
+) -> (Arc<Engine>, Arc<MockComputer>) {
+    let files = FileAdapter::new(workspace).expect("file adapter");
+    let mock = Arc::new(MockComputer::new(workspace).expect("mock computer"));
+    configure(&mock);
+    let computer: Arc<dyn AgentComputer> = mock.clone();
+    let engine = Arc::new(Engine::new(options, brain, computer, files));
+    let runner = engine.clone();
+    tokio::spawn(async move {
+        runner.run().await;
+    });
+    (engine, mock)
+}
+
+fn timeline_dump(snap: &EngineSnapshot) -> String {
+    snap.timeline
+        .iter()
+        .map(|e| format!("#{} [{}] {} — {}", e.cycle, e.kind, e.title, e.detail))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn wait_until(
+    engine: &Arc<Engine>,
+    what: &str,
+    cond: impl Fn(&EngineSnapshot) -> bool,
+) -> EngineSnapshot {
+    let start = Instant::now();
+    loop {
+        let snap = engine.snapshot();
+        if cond(&snap) {
+            return snap;
+        }
+        if snap.phase.is_terminal() && start.elapsed() > Duration::from_millis(200) {
+            panic!(
+                "engine reached terminal phase {:?} while waiting for {what}.\nTimeline:\n{}",
+                snap.phase,
+                timeline_dump(&snap)
+            );
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!(
+                "timeout waiting for {what}; phase {:?}.\nTimeline:\n{}",
+                snap.phase,
+                timeline_dump(&snap)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn wait_terminal(engine: &Arc<Engine>) -> EngineSnapshot {
+    wait_until(engine, "terminal phase", |s| s.phase.is_terminal()).await
+}
+
+async fn wait_approval(engine: &Arc<Engine>) -> (EngineSnapshot, PendingApproval) {
+    let snap = wait_until(engine, "pending approval", |s| {
+        s.phase == EnginePhase::WaitingForApproval && s.pending_approval.is_some()
+    })
+    .await;
+    let pending = snap.pending_approval.clone().unwrap();
+    (snap, pending)
+}
+
+async fn wait_prompt(engine: &Arc<Engine>) -> (EngineSnapshot, UserPrompt) {
+    let snap = wait_until(engine, "pending prompt", |s| {
+        s.phase == EnginePhase::WaitingForUser && s.pending_prompt.is_some()
+    })
+    .await;
+    let prompt = snap.pending_prompt.clone().unwrap();
+    (snap, prompt)
+}
+
+fn finish_decision(analysis: &GoalAnalysis, message: &str) -> BrainDecision {
+    let spec = &analysis.task_spec;
+    let plan = GoalGraph::from_drafts(&spec.objective, analysis.initial_plan.clone());
+    let complete: Vec<String> = plan.steps.iter().map(|s| s.id.clone()).collect();
+    let evidence =
+        "Verified against the observed page: Monitor A ($249), Monitor B ($279), Monitor C ($299).";
+    BrainDecision {
+        turn: "finish".into(),
+        state_assessment: "All requirements were verified with evidence.".into(),
+        plan_update: Some(PlanUpdate {
+            complete,
+            note: Some("All steps finished".into()),
+            ..Default::default()
+        }),
+        facts: vec![FactDraft {
+            statement: "Monitor A is the best value under $300.".into(),
+            status: Some(FactStatus::Confirmed),
+            source: Some("shop.example".into()),
+            evidence: Some(evidence.into()),
+        }],
+        requirement_updates: spec
+            .all_requirements()
+            .map(|r| RequirementUpdate {
+                id: r.id.clone(),
+                satisfied: Some(true),
+                removed: None,
+                evidence: Some(format!("Verified: {}", r.description)),
+            })
+            .collect(),
+        deliverable_updates: spec
+            .deliverables
+            .iter()
+            .map(|d| DeliverableUpdate {
+                id: d.id.clone(),
+                completed: Some(true),
+                evidence: Some(format!("Produced: {}", d.description)),
+            })
+            .collect(),
+        action: Some(ComputerAction::Finish {
+            message: message.to_string(),
+        }),
+        purpose: "Deliver the verified result".into(),
+        confidence: 0.95,
+        ..Default::default()
+    }
+}
+
+fn element(
+    id: &str,
+    role: &str,
+    tag: &str,
+    label: &str,
+    input_type: Option<&str>,
+    secret: bool,
+) -> UIElement {
+    UIElement {
+        id: id.into(),
+        role: role.into(),
+        label: label.into(),
+        text: label.into(),
+        value: None,
+        placeholder: Some(label.into()),
+        href: None,
+        src: None,
+        tag: tag.into(),
+        input_type: input_type.map(str::to_string),
+        bounds: Bounds {
+            x: 20.0,
+            y: 20.0,
+            width: 160.0,
+            height: 36.0,
+        },
+        visible: true,
+        enabled: true,
+        checked: None,
+        selected: None,
+        expanded: None,
+        readonly: false,
+        secret,
+        region: Some("main-content".into()),
+        context: None,
+        sources: vec!["test".into()],
+        confidence: 0.95,
+        spatial: SpatialRelations::default(),
+    }
+}
+
+fn kinds(snap: &EngineSnapshot) -> Vec<&str> {
+    snap.timeline.iter().map(|e| e.kind.as_str()).collect()
+}
+
+const GOAL: &str = "Compare monitors under $300 and recommend the best one";
+
+// ---------------------------------------------------------------------------
+// 1. Happy path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn happy_path_finishes_with_verified_completion() {
+    let analysis = mock_analysis(GOAL);
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![finish_decision(&analysis, "Monitor A is the best value under $300.")],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(
+        snap.phase,
+        EnginePhase::Completed,
+        "timeline:\n{}",
+        timeline_dump(&snap)
+    );
+    let completion = snap.completion.as_ref().expect("completion report");
+    assert!(completion.can_finish);
+    assert_eq!(completion.status, teachflow_core::completion::CompletionStatus::VerifiedComplete);
+    assert!(snap.final_message.as_deref().unwrap().contains("Monitor A"));
+    let ks = kinds(&snap);
+    assert!(ks.contains(&"completion_check"));
+    assert!(ks.contains(&"finished"));
+    assert!(ks.contains(&"plan"));
+    let checkpoint = dir.path().join(".teachflow").join("checkpoints").join("latest.json");
+    assert!(checkpoint.exists(), "checkpoint should be written on completion");
+    let loaded = load_checkpoint(&checkpoint).expect("checkpoint loads");
+    assert_eq!(loaded.goal, GOAL);
+    assert_eq!(loaded.world.cycle, snap.cycle);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Premature finish is rejected, then accepted after verification
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn premature_finish_is_rejected_then_completed() {
+    let analysis = mock_analysis(GOAL);
+    let premature = BrainDecision {
+        action: Some(ComputerAction::Finish {
+            message: "Done.".into(),
+        }),
+        purpose: "Finish early".into(),
+        ..Default::default()
+    };
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![
+            premature,
+            finish_decision(&analysis, "Monitor A is the best value under $300."),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let ks = kinds(&snap);
+    assert!(ks.contains(&"completion_rejected"), "timeline:\n{}", timeline_dump(&snap));
+    assert!(ks.contains(&"completion_check"));
+    let rejected = snap
+        .timeline
+        .iter()
+        .find(|e| e.kind == "completion_rejected")
+        .unwrap();
+    assert!(rejected.title.contains("Finish rejected"));
+    assert!(
+        rejected.detail.contains("Unsatisfied requirements"),
+        "detail: {}",
+        rejected.detail
+    );
+    assert!(
+        snap.world
+            .as_ref()
+            .unwrap()
+            .feedback
+            .iter()
+            .any(|f| f.contains("Finish rejected")),
+        "completion feedback should be recorded in the world state"
+    );
+    assert_eq!(snap.cycle, 2, "second decision turn should complete the task");
+}
+
+// ---------------------------------------------------------------------------
+// 3. Review-mode approval granted
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn review_mode_waits_for_approval_and_runs_when_granted() {
+    let analysis = mock_analysis(GOAL);
+    let click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![
+            click,
+            finish_decision(&analysis, "Monitor A is the best value under $300."),
+        ],
+    );
+    let mut options = base_options(GOAL);
+    options.approval_mode = ApprovalMode::Review;
+    options.authorize_existing_tabs = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
+        mock.add_tab("tab-1", "https://shop.example/", "Shop");
+    });
+
+    let (snap, pending) = wait_approval(&engine).await;
+    assert!(
+        matches!(pending.action, ComputerAction::Click { .. }),
+        "unexpected pending action: {:?}",
+        pending.action
+    );
+    assert!(pending.reason.contains("review mode"), "reason: {}", pending.reason);
+    let nonce = snap.turn_nonce.clone().expect("approval turn nonce");
+
+    // A stale nonce must be rejected before the real approval is accepted.
+    let stale = engine.resolve_approval(&pending.id, true, "stale", Some("n-wrong"));
+    assert!(stale.is_err(), "stale nonce must be rejected");
+    engine
+        .resolve_approval(&pending.id, true, "go ahead", Some(&nonce))
+        .expect("approval accepted");
+
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let ks = kinds(&snap);
+    assert!(ks.contains(&"approval_requested"));
+    assert!(ks.contains(&"approval_granted"));
+    assert!(ks.contains(&"action"));
+    let world = snap.world.as_ref().unwrap();
+    assert_eq!(world.permissions.total_actions, 1);
+    let granted = snap.timeline.iter().find(|e| e.kind == "approval_granted").unwrap();
+    assert!(granted.detail.contains("go ahead"));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Denied approval blocks the action
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn denied_approval_blocks_the_action() {
+    let analysis = mock_analysis(GOAL);
+    let click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    // The brain retries after the denial, so the engine waits at a second
+    // approval request; we stop it there and verify nothing was executed.
+    let brain = ScriptedBrain::new(Some(analysis.clone()), vec![click.clone(), click]);
+    let mut options = base_options(GOAL);
+    options.approval_mode = ApprovalMode::Review;
+    options.authorize_existing_tabs = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
+        mock.add_tab("tab-1", "https://shop.example/", "Shop");
+    });
+
+    let (snap, pending) = wait_approval(&engine).await;
+    engine
+        .resolve_approval(
+            &pending.id,
+            false,
+            "not now",
+            snap.turn_nonce.as_deref(),
+        )
+        .expect("denial accepted");
+
+    let snap = wait_until(&engine, "second approval request", |s| {
+        s.phase == EnginePhase::WaitingForApproval
+            && s.timeline
+                .iter()
+                .filter(|e| e.kind == "approval_requested")
+                .count()
+                >= 2
+    })
+    .await;
+    let denied = snap.timeline.iter().find(|e| e.kind == "approval_denied").unwrap();
+    assert!(denied.detail.contains("not now"));
+    assert!(
+        !snap.timeline.iter().any(|e| e.kind == "approval_granted"),
+        "no approval was granted"
+    );
+    let world = snap.world.as_ref().unwrap();
+    assert_eq!(world.permissions.total_actions, 0, "denied action must not execute");
+    assert!(!snap.timeline.iter().any(|e| e.kind == "action"));
+
+    engine.request_stop();
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Stopped, "timeline:\n{}", timeline_dump(&snap));
+    let world = snap.world.as_ref().unwrap();
+    assert_eq!(world.permissions.total_actions, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Human handoff: blocker + AskUser pause and resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn blocker_and_ask_user_handoffs_pause_and_resume() {
+    let analysis = mock_analysis(GOAL);
+    let blocker_decision = BrainDecision {
+        state_assessment: "The shop requires signing in.".into(),
+        blocker: Some(BlockerReport {
+            description: "Sign in to shop.example to view prices".into(),
+            kind: Some(BlockerKind::Authentication),
+            requires_user: true,
+        }),
+        note: Some("Waiting for the user to sign in".into()),
+        ..Default::default()
+    };
+    let ask_decision = BrainDecision {
+        action: Some(ComputerAction::AskUser {
+            message: "Which monitor matters more: price or panel size?".into(),
+            reason: AskReason::UserChoice,
+        }),
+        purpose: "Ask the user for a preference".into(),
+        ..Default::default()
+    };
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![
+            blocker_decision,
+            ask_decision,
+            finish_decision(&analysis, "Monitor A is the best value under $300."),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+
+    // Handoff 1: the authentication blocker produces a prompt.
+    let (snap, prompt) = wait_prompt(&engine).await;
+    assert_eq!(prompt.reason, "blocker:authentication", "message: {}", prompt.message);
+    assert!(prompt.message.contains("sign in"));
+    engine
+        .answer_prompt(&prompt.id, "I signed in", snap.turn_nonce.as_deref())
+        .expect("handoff answer accepted");
+
+    // Handoff 2: the brain asks a question (wait for the *new* prompt, not the
+    // stale snapshot from the first handoff).
+    let snap = wait_until(&engine, "ask_user prompt", |s| {
+        s.phase == EnginePhase::WaitingForUser
+            && s.pending_prompt
+                .as_ref()
+                .map(|p| p.reason == "ask_user:user_choice")
+                .unwrap_or(false)
+    })
+    .await;
+    let prompt = snap.pending_prompt.clone().unwrap();
+    assert_eq!(prompt.reason, "ask_user:user_choice");
+    assert!(prompt.message.contains("price or panel size"));
+    // Wrong prompt id is rejected.
+    assert!(engine.answer_prompt("q-wrong", "x", snap.turn_nonce.as_deref()).is_err());
+    engine
+        .answer_prompt(&prompt.id, "Price matters most", snap.turn_nonce.as_deref())
+        .expect("ask_user answer accepted");
+
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let ks = kinds(&snap);
+    assert!(ks.contains(&"handoff"));
+    assert!(ks.contains(&"blocker_resolved"));
+    assert!(ks.contains(&"ask_user"));
+    assert!(ks.contains(&"user_reply"));
+    let world = snap.world.as_ref().unwrap();
+    assert!(world.open_blockers().is_empty(), "blocker should be resolved");
+    assert!(world
+        .spec
+        .preferences
+        .iter()
+        .any(|p| p.contains("Price matters most")));
+    assert!(world
+        .feedback
+        .iter()
+        .any(|f| f.contains("I signed in")));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Loop recovery -> AskUser escalation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn repeated_failing_action_escalates_to_ask_user() {
+    let analysis = mock_analysis(GOAL);
+    let mut failing_click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    failing_click.expected_outcome = Some(ExpectedOutcome {
+        kind: OutcomeKind::UrlContains,
+        description: "The URL contains never-here".into(),
+        target: Some("never-here".into()),
+        evidence_keywords: vec![],
+    });
+    let mut decisions = vec![failing_click; 6];
+    decisions.push(finish_decision(
+        &analysis,
+        "Monitor A is the best value under $300.",
+    ));
+    let brain = ScriptedBrain::new(Some(analysis.clone()), decisions);
+    let mut options = base_options(GOAL);
+    options.authorize_existing_tabs = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
+        mock.add_tab("tab-1", "https://shop.example/", "Shop");
+    });
+
+    let (snap, prompt) = wait_prompt(&engine).await;
+    assert_eq!(prompt.reason, "recovery:ask_user", "message: {}", prompt.message);
+    assert!(prompt.message.contains("guidance"));
+    let before = kinds(&snap);
+    assert!(before.contains(&"recovery"), "timeline:\n{}", timeline_dump(&snap));
+    assert!(before.contains(&"recovery_ask_user"));
+    let failed_verifications = snap
+        .timeline
+        .iter()
+        .filter(|e| e.kind == "verification" && e.data["reached"] == false)
+        .count();
+    assert!(failed_verifications >= 3, "expected repeated failed verifications");
+    let actions_before = snap.timeline.iter().filter(|e| e.kind == "action").count();
+    assert_eq!(actions_before, 6, "six clicks should have been attempted before escalation");
+
+    engine
+        .answer_prompt(&prompt.id, "Stop clicking; the URL will not change", snap.turn_nonce.as_deref())
+        .expect("guidance accepted");
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let actions_after = snap.timeline.iter().filter(|e| e.kind == "action").count();
+    assert_eq!(actions_after, 6, "no extra click after escalation");
+    assert!(snap
+        .world
+        .as_ref()
+        .unwrap()
+        .spec
+        .preferences
+        .iter()
+        .any(|p| p.contains("Stop clicking")));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Checkpoint save + resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn checkpoint_is_saved_and_resumed_to_completion() {
+    let analysis = mock_analysis(GOAL);
+    let dir = tempfile::tempdir().unwrap();
+
+    // First run: one click, then the brain runs out of decisions -> Failed,
+    // and the engine writes a checkpoint of the world state.
+    let click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    let brain1 = ScriptedBrain::new(Some(analysis.clone()), vec![click]);
+    let mut options = base_options(GOAL);
+    options.authorize_existing_tabs = true;
+    let (engine1, _mock1) = spawn_engine(dir.path(), options, Arc::new(brain1), |mock| {
+        mock.add_tab("tab-1", "https://shop.example/", "Shop");
+    });
+    let snap1 = wait_terminal(&engine1).await;
+    assert_eq!(snap1.phase, EnginePhase::Failed, "timeline:\n{}", timeline_dump(&snap1));
+    assert!(snap1.error.as_deref().unwrap_or("").contains("ran out of steps"));
+    let checkpoint_path = dir.path().join(".teachflow").join("checkpoints").join("latest.json");
+    assert!(checkpoint_path.exists());
+    let loaded = load_checkpoint(&checkpoint_path).expect("checkpoint parses");
+    assert_eq!(loaded.world.permissions.total_actions, 1);
+    let cycle_before = loaded.world.cycle;
+    let task_id = loaded.task_id.clone();
+
+    // Second run: resume from the checkpoint in the same workspace with a new mock.
+    let brain2 = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![finish_decision(&analysis, "Monitor A is the best value under $300.")],
+    );
+    let mut options2 = base_options(GOAL);
+    options2.goal = String::new(); // goal comes from the checkpoint
+    options2.resume_from = Some(checkpoint_path.clone());
+    let (engine2, _mock2) = spawn_engine(dir.path(), options2, Arc::new(brain2), |mock| {
+        mock.add_tab("tab-1", "https://shop.example/", "Shop");
+    });
+    let snap2 = wait_terminal(&engine2).await;
+    assert_eq!(snap2.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap2));
+    assert_eq!(snap2.task_id, task_id, "resume keeps the task id");
+    assert_eq!(snap2.goal, GOAL);
+    let ks = kinds(&snap2);
+    assert!(ks.contains(&"resumed"), "timeline:\n{}", timeline_dump(&snap2));
+    let world2 = snap2.world.as_ref().unwrap();
+    assert_eq!(world2.permissions.total_actions, 1, "action count survives resume");
+    assert!(snap2.cycle > cycle_before, "resume continues from the saved cycle");
+    assert_eq!(world2.knowledge.facts.len(), 1, "saved facts are kept and new ones added");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Secret fields and the brain tab are always denied
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn secret_field_and_brain_tab_are_denied_by_policy() {
+    let analysis = mock_analysis(GOAL);
+    let type_password = BrainDecision {
+        action: Some(ComputerAction::TypeText {
+            tab_id: "tab-1".into(),
+            ref_id: "e1".into(),
+            text: "hunter2".into(),
+        }),
+        purpose: "Type the password".into(),
+        expected_outcome: Some(ExpectedOutcome {
+            kind: OutcomeKind::StateChanged,
+            description: "The password field is filled".into(),
+            target: Some("e1".into()),
+            evidence_keywords: vec![],
+        }),
+        ..Default::default()
+    };
+    let touch_brain_tab = BrainDecision {
+        action: Some(ComputerAction::TypeText {
+            tab_id: "brain-tab".into(),
+            ref_id: "e1".into(),
+            text: "hello".into(),
+        }),
+        purpose: "Type in the chat tab".into(),
+        ..Default::default()
+    };
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![
+            type_password,
+            touch_brain_tab,
+            finish_decision(&analysis, "Monitor A is the best value under $300."),
+        ],
+    );
+    let mut options = base_options(GOAL);
+    options.authorize_existing_tabs = true;
+    options.brain_tab_id = Some("brain-tab".into());
+    options.brain_url_markers = vec!["chatgpt.com".into()];
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
+        mock.add_tab("brain-tab", "https://chatgpt.com/c/123", "ChatGPT");
+        mock.add_tab("tab-1", "https://shop.example/login", "Sign in");
+        let obs = simple_observation(
+            "tab-1",
+            "https://shop.example/login",
+            "Sign in",
+            vec![
+                element("e1", "textbox", "input", "Password", Some("password"), true),
+                element("e2", "button", "button", "Sign in", None, false),
+            ],
+        );
+        mock.set_observation(obs);
+    });
+
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let denials: Vec<&str> = snap
+        .timeline
+        .iter()
+        .filter(|e| e.kind == "policy_denied")
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(denials.len(), 2, "both actions must be denied:\n{}", timeline_dump(&snap));
+    assert!(
+        denials[0].contains("secret/OTP field"),
+        "secret field denial missing: {}",
+        denials[0]
+    );
+    assert!(
+        denials[1].contains("brain") && denials[1].contains("off-limits"),
+        "brain tab denial missing: {}",
+        denials[1]
+    );
+    assert!(!snap.timeline.iter().any(|e| e.kind == "action"));
+    let world = snap.world.as_ref().unwrap();
+    assert_eq!(world.permissions.total_actions, 0);
+    let brain_tab = world.permissions.tab("brain-tab").unwrap();
+    assert!(brain_tab.is_brain_tab && !brain_tab.authorized);
+    // The chat tab must never become the active tab.
+    assert_eq!(world.environment.active_tab_id.as_deref(), Some("tab-1"));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Publication approval + publication budget exhaustion
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_requires_approval_and_budget_is_enforced() {
+    let analysis = mock_analysis(GOAL);
+    let publish_once = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e1".into(),
+        },
+        "Publish the announcement",
+    );
+    let publish_twice = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e1".into(),
+        },
+        "Publish the announcement again",
+    );
+    let brain = ScriptedBrain::new(
+        Some(analysis.clone()),
+        vec![
+            publish_once,
+            publish_twice,
+            finish_decision(&analysis, "Published once; the second publication was blocked."),
+        ],
+    );
+    let mut options = base_options(GOAL);
+    options.approval_mode = ApprovalMode::Automatic;
+    options.publication_budget = 1;
+    options.authorize_existing_tabs = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
+        mock.add_tab("tab-1", "https://social.example/compose", "Compose");
+        let obs = simple_observation(
+            "tab-1",
+            "https://social.example/compose",
+            "Compose",
+            vec![
+                element("e1", "button", "button", "Publish", None, false),
+                element("e2", "textbox", "textarea", "Post text", None, false),
+            ],
+        );
+        mock.set_observation(obs);
+    });
+
+    // Even in automatic mode a publication-like action requires explicit approval.
+    let (snap, pending) = wait_approval(&engine).await;
+    assert!(
+        pending.reason.contains("publication-like action"),
+        "unexpected reason: {}",
+        pending.reason
+    );
+    assert!(
+        pending.reason.contains("publication budget remaining: 1"),
+        "unexpected reason: {}",
+        pending.reason
+    );
+    engine
+        .resolve_approval(&pending.id, true, "", snap.turn_nonce.as_deref())
+        .expect("publication approved");
+
+    // Second publication attempt must be denied by the exhausted budget.
+    let snap = wait_until(&engine, "publication budget denial", |s| {
+        s.timeline
+            .iter()
+            .any(|e| e.kind == "policy_denied" && e.detail.contains("publication budget is exhausted"))
+    })
+    .await;
+    let denied = snap
+        .timeline
+        .iter()
+        .find(|e| e.kind == "policy_denied")
+        .unwrap();
+    assert!(
+        denied.detail.contains("1/1"),
+        "budget detail should mention 1/1: {}",
+        denied.detail
+    );
+    assert_eq!(
+        snap.timeline.iter().filter(|e| e.kind == "action").count(),
+        1,
+        "only the approved publication may execute"
+    );
+
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let world = snap.world.as_ref().unwrap();
+    assert_eq!(world.permissions.publications_used, 1);
+    assert_eq!(world.permissions.total_actions, 1);
+}
