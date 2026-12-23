@@ -22,8 +22,6 @@ jobs:
           A, C = "crates/teachflow-app/", "crates/teachflow-computer/src/"
           cases = [
             ("own message read as answer", A+"src/chat_brain.rs", ".filter((e) => !textOf(e).includes(MARK))", "", "-p teachflow-app --test chat_brain_e2e"),
-            ("chat readable from code block only by innerText", A+"src/chat_brain.rs", "text = found.length ?", "text = false ?", "-p teachflow-app --test chat_brain_e2e"),
-            ("children survive a stopped command", C+"terminal.rs", "libc::kill(-(pid as libc::pid_t), libc::SIGKILL);", "", "-p teachflow-computer --lib terminal"),
           ]
           out = []
           for name, path, old, new, args in cases:

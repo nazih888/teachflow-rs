@@ -52,7 +52,7 @@ const CHAT_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Test Chat
     $('log').append(mine);
     // At first the chat only thinks: the message is there, and nothing shows
     // that an answer is coming.
-    if (document.querySelectorAll('.markdown').length < 4) await sleep(2600);
+    if (document.querySelectorAll('.markdown').length < 4) await sleep(4500);
     $('stop').style.display = 'inline';
     const reply = await (await fetch('/reply', { method: 'POST', body: text })).text();
     const answer = document.createElement('div');
