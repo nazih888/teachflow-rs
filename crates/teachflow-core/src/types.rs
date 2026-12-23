@@ -913,6 +913,13 @@ pub struct PermissionState {
     pub max_actions: u32,
     #[serde(default)]
     pub allow_outside_workspace: bool,
+    /// Sites the user named (in the goal or as a start URL). Every other site
+    /// needs approval the first time it is opened.
+    #[serde(default)]
+    pub trusted_origins: Vec<String>,
+    /// Off by default: every terminal command is shown to the user first.
+    #[serde(default)]
+    pub auto_approve_terminal: bool,
 }
 
 fn default_publication_budget() -> u32 {
@@ -932,6 +939,8 @@ impl Default for PermissionState {
             total_actions: 0,
             max_actions: default_max_actions(),
             allow_outside_workspace: false,
+            trusted_origins: Vec::new(),
+            auto_approve_terminal: false,
         }
     }
 }
@@ -945,6 +954,14 @@ impl PermissionState {
     }
     pub fn publications_remaining(&self) -> u32 {
         self.publication_budget.saturating_sub(self.publications_used)
+    }
+    /// True when the user already agreed to this site for this task.
+    pub fn knows_origin(&self, origin: &str) -> bool {
+        self.trusted_origins.iter().any(|o| o == origin)
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.authorized && !t.is_brain_tab && t.origins.iter().any(|o| o == origin))
     }
 }
 
@@ -1427,6 +1444,9 @@ impl WorldState {
     }
 
     /// Insert or refresh a fact. Exact duplicates update status and timestamp.
+    /// Record a fact. The evidence attached to a draft is a claim, so it is
+    /// stored as unverified; see [`crate::world::ObservedLog`] for how a claim
+    /// is checked against what the engine really saw.
     pub fn add_fact(&mut self, draft: FactDraft, default_source: &str) -> Fact {
         let statement = draft.statement.trim().to_string();
         let key = statement.to_lowercase();
@@ -1436,7 +1456,7 @@ impl WorldState {
             .as_ref()
             .filter(|e| !e.trim().is_empty())
             .map(|description| {
-                let ev = Evidence::new(description.clone(), default_source.to_string(), status == FactStatus::Confirmed);
+                let ev = Evidence::new(description.clone(), default_source.to_string(), false);
                 let id = ev.id.clone();
                 self.knowledge.evidence.push(ev);
                 id
@@ -1641,6 +1661,43 @@ pub fn origin_of(url: &str) -> String {
         .and_then(|u| u.origin().ascii_serialization().into())
         .filter(|o| o != "null")
         .unwrap_or_default()
+}
+
+/// Does `url` belong to the site named by `marker`?
+///
+/// A marker is either an origin (`https://chatgpt.com`, compared exactly) or a
+/// host name (`chatgpt.com`, which also covers its subdomains). The rest of the
+/// URL is never searched: a page that merely mentions the site is not the site.
+pub fn url_matches_marker(url: &str, marker: &str) -> bool {
+    let marker = marker.trim().to_lowercase();
+    if marker.is_empty() {
+        return false;
+    }
+    if marker.contains("://") {
+        let origin = origin_of(url);
+        return !origin.is_empty() && origin == origin_of(&marker);
+    }
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .map(|host| host == marker || host.ends_with(&format!(".{marker}")))
+        .unwrap_or(false)
+}
+
+/// Origins of every http(s) link written in a piece of text.
+pub fn origins_in_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '(' | ')' | '،')) {
+        let lower = word.to_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        let origin = origin_of(word.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | '!' | '?')));
+        if !origin.is_empty() && !out.contains(&origin) {
+            out.push(origin);
+        }
+    }
+    out
 }
 
 pub fn default_true() -> bool {

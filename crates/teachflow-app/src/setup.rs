@@ -1,7 +1,8 @@
 //! Runtime assembly: wires a brain provider, a computer adapter (real Chrome
 //! via raw CDP, or the deterministic in-memory mock) and the engine together.
 
-use crate::brain::{ChatBrain, DemoBrain, HttpBrain};
+use crate::brain::{DemoBrain, HttpBrain};
+use crate::chat_brain::{brain_markers_for_url, ChatBrain};
 use crate::engine::{Engine, EngineOptions};
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
@@ -76,7 +77,7 @@ impl Default for BrainSettings {
             temperature: 0.1,
             max_tokens: 2400,
             chat_url: DEFAULT_CHAT_URL.to_string(),
-            chat_timeout_secs: 180,
+            chat_timeout_secs: 300,
         }
     }
 }
@@ -147,27 +148,11 @@ fn build_http_brain(settings: &BrainSettings) -> anyhow::Result<Arc<dyn BrainPro
     Ok(Arc::new(brain))
 }
 
-fn is_known_chat_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    if !lower.starts_with("http") {
-        return false;
-    }
-    [
-        "chatgpt.com",
-        "chat.openai.com",
-        "gemini.google.com",
-        "claude.ai",
-        "chat.deepseek.com",
-    ]
-    .iter()
-    .any(|host| lower.contains(host))
-}
-
 /// Build a ready-to-run [`Runtime`].
 ///
 /// * `mock` or the `demo` provider → `MockComputer` + `DemoBrain` (offline).
 /// * `http` → real Chrome + any OpenAI-compatible endpoint.
-/// * `chat` → real Chrome + experimental web-chat brain (no API key).
+/// * `chat` → real Chrome + a signed-in web chat as the brain (no API key).
 pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
     let workspace = req.workspace.clone();
     std::fs::create_dir_all(&workspace)
@@ -186,6 +171,10 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
             BrainProviderKind::Http => build_http_brain(&req.brain)?,
             _ => Arc::new(DemoBrain::new()),
         };
+        if !matches!(req.brain.kind, BrainProviderKind::Http) {
+            // The demo's shop does not exist; there is nothing to approve.
+            options.trusted_origins.push(DemoBrain::SHOP_ORIGIN.to_string());
+        }
         let engine = Arc::new(Engine::new(
             options,
             brain.clone(),
@@ -222,47 +211,16 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
             } else {
                 req.brain.chat_url.trim()
             };
-            let tabs = browser
-                .list_tabs()
-                .await
-                .map_err(|e| anyhow!("cannot list browser tabs: {e}"))?;
-            let wanted_host = url::Url::parse(chat_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()));
-            let existing = tabs.iter().find(|t| {
-                let lower = t.url.to_lowercase();
-                lower.starts_with("http")
-                    && (wanted_host
-                        .as_deref()
-                        .map(|h| lower.contains(h))
-                        .unwrap_or(false)
-                        || is_known_chat_url(&lower))
-            });
-            let tab = match existing {
-                Some(tab) => tab.clone(),
-                None => browser
-                    .open_tab(chat_url, Some("Teachflow Brain"))
-                    .await
-                    .map_err(|e| anyhow!("cannot open the chat page {chat_url}: {e}"))?,
+            let timeout = Duration::from_secs(req.brain.chat_timeout_secs.max(30));
+            let brain = match ChatBrain::open(browser.clone(), chat_url, timeout).await {
+                Ok(brain) => brain,
+                Err(e) => {
+                    browser.shutdown().await;
+                    return Err(anyhow!("{e}"));
+                }
             };
-            browser.set_brain_tab(Some(tab.id.clone()));
-            let host_marker = url::Url::parse(&tab.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-                .unwrap_or_default();
-            let markers: Vec<String> = if host_marker.is_empty() {
-                Vec::new()
-            } else {
-                vec![host_marker]
-            };
-            options.brain_tab_id = Some(tab.id.clone());
-            options.brain_url_markers = markers;
-            let brain = ChatBrain::new(
-                browser.clone(),
-                tab.id.clone(),
-                &tab.url,
-                Duration::from_secs(req.brain.chat_timeout_secs.max(30)),
-            );
+            options.brain_tab_id = Some(brain.tab_id().to_string());
+            options.brain_url_markers = brain_markers_for_url(chat_url);
             Arc::new(brain)
         }
     };

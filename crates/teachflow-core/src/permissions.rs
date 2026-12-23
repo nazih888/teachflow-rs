@@ -15,6 +15,11 @@
 //!    user-handoff points; the agent never fills or solves them.
 //!  - Prohibited actions from the task specification are enforced here.
 //!  - Publication actions are bounded by a per-task budget and require approval.
+//!  - Every terminal command is shown to the user first, unless they turned
+//!    that off. The deny list below is a seat belt, not a sandbox: a shell has
+//!    endless ways to spell the same command.
+//!  - `.teachflow` inside the workspace holds the browser profile (and so the
+//!    signed-in brain session); the agent cannot touch it.
 
 use crate::types::*;
 use std::ffi::OsString;
@@ -181,6 +186,16 @@ pub fn is_inside_workspace(workspace: &Path, raw: &str) -> bool {
     )
 }
 
+/// Teachflow's own state inside the workspace: browser profile, checkpoints.
+pub const STATE_DIR: &str = ".teachflow";
+
+/// True for paths inside Teachflow's state folder, except the screenshots,
+/// which are results the user and the agent may look at.
+pub fn is_private_state(workspace: &Path, resolved: &Path) -> bool {
+    let state = canonical_workspace(workspace).join(STATE_DIR);
+    resolved.starts_with(&state) && !resolved.starts_with(state.join("screenshots"))
+}
+
 // ---------------------------------------------------------------------------
 // Text classification
 // ---------------------------------------------------------------------------
@@ -216,6 +231,10 @@ const PUBLICATION_TOKENS: &[&str] = &[
     "ارسال",
     "أرسل",
     "إرسال",
+    "publier",
+    "envoyer",
+    "partager",
+    "commenter",
 ];
 
 const SEND_COMPANIONS: &[&str] = &[
@@ -247,18 +266,90 @@ fn is_publication_tokens(toks: &[String]) -> Option<String> {
 const FINANCE_TOKENS: &[&str] = &[
     "buy", "buying", "purchase", "purchasing", "checkout", "pay", "payment", "paying",
     "paypal", "stripe", "billing", "اشتر", "اشتري", "شراء", "ادفع", "الدفع", "دفع",
+    "acheter", "achat", "payer", "paiement", "commander", "donate",
 ];
 
 const DESTRUCTIVE_TOKENS: &[&str] = &[
     "delete", "deleting", "remove", "removing", "trash", "erase", "destroy", "deactivate",
     "unsubscribe", "reset", "archive", "احذف", "حذف", "امسح", "مسح", "إزالة", "ازالة",
-    "إلغاء", "الغاء", "إيقاف", "ايقاف",
+    "إلغاء", "الغاء", "إيقاف", "ايقاف", "supprimer", "effacer",
 ];
 
 const ACCOUNT_TOKENS: &[&str] = &[
     "invite", "grant", "revoke", "transfer", "withdraw", "permission", "permissions", "role",
     "دعوة", "تحويل", "سحب", "صلاحية", "صلاحيات",
 ];
+
+/// Words on a control that commit the user to something. They are matched on the
+/// control itself, never on the brain's description of what it is doing.
+const COMMIT_TOKENS: &[&str] = &[
+    "subscribe", "confirm", "enroll", "enrol", "authorize", "authorise", "submit", "register",
+    "upgrade", "اشترك", "اشتراك", "تأكيد", "أكد", "تاكيد", "اطلب", "احجز", "تبرع", "تسجيل",
+    "أوافق", "اوافق", "موافقة", "confirmer", "valider", "réserver", "abonner", "inscrire",
+];
+
+/// The same idea for words that are harmless alone ("order" in "Sort order").
+const COMMIT_PHRASES: &[&str] = &[
+    "place order", "place your order", "place my order", "complete order", "complete your order",
+    "order now", "book now", "reserve now", "apply now", "sign up", "start trial",
+    "start free trial", "i agree", "i accept", "accept and", "agree and",
+];
+
+/// Labels of forms that only look something up.
+const LOOKUP_TOKENS: &[&str] = &[
+    "search", "find", "filter", "filters", "sort", "lookup", "بحث", "ابحث", "البحث",
+    "تصفية", "فلترة", "ترتيب", "rechercher", "recherche", "chercher", "filtrer", "trier",
+];
+
+/// Added to an element's context by the page snapshot when clicking the
+/// element submits a form that is not a search form.
+pub const SUBMITS_FORM_MARK: &str = "submits a form";
+
+fn commit_reason(control_text: &str) -> Option<String> {
+    let toks = tokens(control_text);
+    if let Some(hit) = toks.iter().find(|t| COMMIT_TOKENS.contains(&t.as_str())) {
+        return Some(format!("control that commits you to something (\"{hit}\")"));
+    }
+    let joined = format!(" {} ", toks.join(" "));
+    COMMIT_PHRASES
+        .iter()
+        .find(|p| joined.contains(&format!(" {p} ")))
+        .map(|p| format!("control that commits you to something (\"{p}\")"))
+}
+
+fn is_lookup_control(element: &UIElement) -> bool {
+    element.role == "searchbox"
+        || element.input_type.as_deref() == Some("search")
+        || has_token(
+            &tokens(&format!(
+                "{} {} {}",
+                element.label,
+                element.text,
+                element.placeholder.as_deref().unwrap_or("")
+            )),
+            LOOKUP_TOKENS,
+        )
+}
+
+/// Is this key press able to send a form or activate the focused control?
+fn is_activation_key(key: &str) -> bool {
+    let last = key.rsplit('+').next().unwrap_or("").trim().to_lowercase();
+    matches!(last.as_str(), "" | "enter" | "return" | "space" | "spacebar")
+}
+
+/// The field or control the agent used last in this tab, which is the one a
+/// key press goes to.
+fn focused_element<'a>(world: &'a WorldState, tab_id: &str) -> Option<&'a UIElement> {
+    let last = &world.execution.last_action.as_ref()?.action;
+    if last.tab_id() != Some(tab_id) {
+        return None;
+    }
+    let observation = world.last_observation.as_ref()?;
+    if observation.tab_id != tab_id {
+        return None;
+    }
+    observation.element(last.ref_id()?)
+}
 
 /// Text of the UI control targeted by an action (never includes typed text).
 fn element_text_for_policy(action: &ComputerAction, world: &WorldState) -> String {
@@ -341,6 +432,7 @@ pub fn publication_reason(
     match action {
         ComputerAction::Click { .. }
         | ComputerAction::Press { .. }
+        | ComputerAction::Download { .. }
         | ComputerAction::SelectOption { .. } => {}
         _ => return None,
     }
@@ -525,6 +617,9 @@ fn terminal_policy(command: &str, allow_outside_requested: bool, permissions: &P
             b.needs_approval(format!("terminal command needs approval: {why}"));
         }
     }
+    if !permissions.auto_approve_terminal {
+        b.needs_approval("runs a terminal command on your computer");
+    }
     if allow_outside_requested {
         if permissions.allow_outside_workspace {
             b.needs_approval("running a terminal command outside the workspace");
@@ -619,6 +714,19 @@ fn check_ref_target(
     Some(element.clone())
 }
 
+/// A form nobody recognised may still send, order or sign something.
+fn gate_form_submit(element: Option<&UIElement>, b: &mut PolicyBuilder) {
+    let Some(element) = element else { return };
+    let submits = element
+        .context
+        .as_deref()
+        .map(|c| c.contains(SUBMITS_FORM_MARK))
+        .unwrap_or(false);
+    if submits && !is_lookup_control(element) {
+        b.needs_approval(format!("\"{}\" submits a form", element.display_name()));
+    }
+}
+
 pub fn is_secret_field(element: &UIElement) -> bool {
     if element.secret {
         return true;
@@ -677,6 +785,21 @@ fn is_challenge_element(element: &UIElement) -> bool {
         || hay.contains("g-recaptcha")
         || hay.contains("h-captcha")
         || hay.contains("challenges.cloudflare.com")
+}
+
+/// Resolve a path for a file action, refusing Teachflow's own state folder.
+fn resolve_for_agent(
+    workspace: &Path,
+    path: &str,
+    allow_outside: bool,
+) -> Result<WorkspacePath, String> {
+    let resolved = resolve_workspace_path(workspace, path, allow_outside).map_err(|e| e.to_string())?;
+    if is_private_state(workspace, resolved.path()) {
+        return Err(format!(
+            "{STATE_DIR} holds Teachflow's own data, including the signed-in browser profile"
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Main entry point: check an action against the permission policy.
@@ -768,7 +891,8 @@ pub fn check_action(
                     let allowed = permissions
                         .tab(tab_id)
                         .map(|t| t.origins.iter().any(|o| o == &origin))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || permissions.knows_origin(&origin);
                     if !allowed {
                         b.needs_approval(format!("navigating to a new origin ({origin})"));
                     }
@@ -780,7 +904,12 @@ pub fn check_action(
         }
         ComputerAction::OpenTab { url, .. } => {
             match url::Url::parse(url) {
-                Ok(u) if matches!(u.scheme(), "http" | "https") => {}
+                Ok(u) if matches!(u.scheme(), "http" | "https") => {
+                    let origin = u.origin().ascii_serialization();
+                    if !permissions.knows_origin(&origin) {
+                        b.needs_approval(format!("opening a new site ({origin})"));
+                    }
+                }
                 Ok(u) if u.as_str() == "about:blank" => {}
                 _ => b.deny(format!(
                     "new tabs may only open http(s) URLs or about:blank: {url}"
@@ -794,7 +923,8 @@ pub fn check_action(
         }
 
         ComputerAction::Click { .. } => {
-            check_ref_target(action, world, &mut b);
+            let element = check_ref_target(action, world, &mut b);
+            gate_form_submit(element.as_ref(), &mut b);
         }
         ComputerAction::TypeText { tab_id, .. } => {
             if let Some(reason) = tab_denial(permissions, tab_id) {
@@ -802,9 +932,21 @@ pub fn check_action(
             }
             check_ref_target(action, world, &mut b);
         }
-        ComputerAction::Press { tab_id, .. } => {
+        ComputerAction::Press { tab_id, key } => {
             if let Some(reason) = tab_denial(permissions, tab_id) {
                 b.deny(reason);
+            }
+            if is_activation_key(key) {
+                match focused_element(world, tab_id) {
+                    Some(element) if is_lookup_control(element) => {}
+                    Some(element) => b.needs_approval(format!(
+                        "pressing {key} may submit \"{}\"",
+                        element.display_name()
+                    )),
+                    None => b.needs_approval(format!(
+                        "pressing {key} activates whatever is focused, and that is not known"
+                    )),
+                }
             }
         }
         ComputerAction::Scroll { tab_id, .. } => {
@@ -826,7 +968,7 @@ pub fn check_action(
         }
         ComputerAction::UploadFile { path, .. } => {
             check_ref_target(action, world, &mut b);
-            match resolve_workspace_path(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
                 Ok(WorkspacePath::Inside(real)) => {
                     if !real.is_file() {
                         b.deny(format!("upload file does not exist: {}", real.display()));
@@ -846,6 +988,8 @@ pub fn check_action(
             }
         }
         ComputerAction::Download { filename, .. } => {
+            let element = check_ref_target(action, world, &mut b);
+            gate_form_submit(element.as_ref(), &mut b);
             if let Some(name) = filename {
                 let n = name.trim();
                 if n.is_empty()
@@ -860,7 +1004,7 @@ pub fn check_action(
         }
 
         ComputerAction::ReadFile { path } => {
-            match resolve_workspace_path(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
                     b.needs_approval(format!("reading a file outside the workspace ({})", real.display()));
@@ -869,7 +1013,7 @@ pub fn check_action(
             }
         }
         ComputerAction::WriteFile { path, .. } => {
-            match resolve_workspace_path(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
                     b.needs_approval(format!("writing a file outside the workspace ({})", real.display()));
@@ -893,9 +1037,11 @@ pub fn check_action(
                 &mut b,
             );
         }
-        ComputerAction::TerminalWrite { .. }
-        | ComputerAction::TerminalRead { .. }
-        | ComputerAction::TerminalKill { .. } => {}
+        // Input to a running shell is a command by another name.
+        ComputerAction::TerminalWrite { text, .. } => {
+            terminal_policy(text, false, permissions, &mut b);
+        }
+        ComputerAction::TerminalRead { .. } | ComputerAction::TerminalKill { .. } => {}
     }
 
     // Risky UI controls require approval unless already denied.
@@ -904,6 +1050,7 @@ pub fn check_action(
             action,
             ComputerAction::Click { .. }
                 | ComputerAction::Press { .. }
+                | ComputerAction::Download { .. }
                 | ComputerAction::SelectOption { .. }
         );
         if is_ui_action {
@@ -911,6 +1058,9 @@ pub fn check_action(
             // Be conservative near sensitive controls: an unnecessary approval
             // is cheap, an unintended purchase or deletion is not.
             if let Some(why) = risky_reason(&text) {
+                b.needs_approval(why);
+            }
+            if let Some(why) = commit_reason(&element_text_for_policy(action, world)) {
                 b.needs_approval(why);
             }
         }
@@ -952,7 +1102,7 @@ pub fn discover_capabilities(
     caps.push(Capability {
         id: "terminal.workspace".into(),
         name: "Workspace terminal".into(),
-        description: "Run workspace-scoped commands with timeouts; dangerous commands are denied or need approval.".into(),
+        description: "Run commands in the workspace with a timeout. The user approves each command unless they turned that off.".into(),
         category: "terminal".into(),
         risk: RiskLevel::Sensitive,
         target_ref: None,
@@ -1229,14 +1379,112 @@ mod tests {
         let sudo = ComputerAction::TerminalExec { command: "sudo rm -rf /".into(), timeout_ms: None, allow_outside_workspace: None, background: None };
         assert!(check_action(&sudo, &world.permissions, &world, &ws, "").is_deny());
         let build = ComputerAction::TerminalExec { command: "cargo test".into(), timeout_ms: None, allow_outside_workspace: None, background: None };
-        assert!(check_action(&build, &world.permissions, &world, &ws, "").is_allow());
+        assert!(matches!(
+            check_action(&build, &world.permissions, &world, &ws, ""),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        let mut trusting = world.clone();
+        trusting.permissions.auto_approve_terminal = true;
+        assert!(check_action(&build, &trusting.permissions, &trusting, &ws, "").is_allow());
+        assert!(check_action(&sudo, &trusting.permissions, &trusting, &ws, "").is_deny());
+        // Text sent to a running shell follows the same rules.
+        let typed = ComputerAction::TerminalWrite { job_id: "job-1".into(), text: "sudo reboot\n".into() };
+        assert!(check_action(&typed, &trusting.permissions, &trusting, &ws, "").is_deny());
+        let typed = ComputerAction::TerminalWrite { job_id: "job-1".into(), text: "ls\n".into() };
+        assert!(!check_action(&typed, &world.permissions, &world, &ws, "").is_allow());
         let install = ComputerAction::TerminalExec { command: "npm install left-pad".into(), timeout_ms: None, allow_outside_workspace: None, background: None };
         assert!(matches!(
-            check_action(&install, &world.permissions, &world, &ws, ""),
+            check_action(&install, &trusting.permissions, &trusting, &ws, ""),
             PolicyDecision::RequireApproval { .. }
         ));
         let outside = ComputerAction::TerminalExec { command: "ls".into(), timeout_ms: None, allow_outside_workspace: Some(true), background: None };
         assert!(check_action(&outside, &world.permissions, &world, &ws, "").is_deny());
+    }
+
+    fn needs_approval(decision: PolicyDecision) -> bool {
+        matches!(decision, PolicyDecision::RequireApproval { .. })
+    }
+
+    #[test]
+    fn opening_an_unknown_site_needs_approval_once() {
+        let (mut world, ws) = setup("Research");
+        let open = |url: &str| ComputerAction::OpenTab { url: url.into(), name: None };
+        assert!(needs_approval(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "")));
+        // The site of an authorized tab, or one the user named, is known.
+        assert!(check_action(&open("https://shop.example/b"), &world.permissions, &world, &ws, "").is_allow());
+        world.permissions.trusted_origins.push("https://other.example".into());
+        assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
+        // The brain's tab does not make its site a known one.
+        assert!(needs_approval(check_action(&open("https://chat.example/"), &world.permissions, &world, &ws, "")));
+    }
+
+    #[test]
+    fn committing_controls_need_approval_in_any_wording() {
+        let labels = [
+            "Place order", "Subscribe", "Confirm", "Order now", "تأكيد الطلب", "اشترك الآن", "Commander", "Valider",
+        ];
+        let elements: Vec<UIElement> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| el(&format!("e{i}"), "button", label, false))
+            .collect();
+        let (world, ws) = with_obs("Find a laptop", elements);
+        for (i, label) in labels.iter().enumerate() {
+            let click = ComputerAction::Click { tab_id: "tab1".into(), ref_id: format!("e{i}") };
+            assert!(needs_approval(check_action(&click, &world.permissions, &world, &ws, "Continue")), "click {label}");
+            let download = ComputerAction::Download { tab_id: "tab1".into(), ref_id: format!("e{i}"), filename: None };
+            assert!(needs_approval(check_action(&download, &world.permissions, &world, &ws, "Continue")), "download {label}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_form_submits_need_approval_but_searches_do_not() {
+        let mut send = el("e1", "button", "Continue", false);
+        send.context = Some(SUBMITS_FORM_MARK.into());
+        let mut search = el("e2", "button", "Search", false);
+        search.context = Some(SUBMITS_FORM_MARK.into());
+        let (world, ws) = with_obs("Find a laptop", vec![send, search, el("e3", "button", "Next page", false)]);
+        let click = |id: &str| ComputerAction::Click { tab_id: "tab1".into(), ref_id: id.into() };
+        assert!(needs_approval(check_action(&click("e1"), &world.permissions, &world, &ws, "Go on")));
+        assert!(check_action(&click("e2"), &world.permissions, &world, &ws, "Go on").is_allow());
+        assert!(check_action(&click("e3"), &world.permissions, &world, &ws, "Go on").is_allow());
+    }
+
+    #[test]
+    fn enter_needs_approval_unless_it_runs_a_search() {
+        let (mut world, ws) = with_obs(
+            "Find a laptop",
+            vec![el("e1", "searchbox", "Products", false), el("e2", "textbox", "Your message", false)],
+        );
+        let press = |key: &str| ComputerAction::Press { tab_id: "tab1".into(), key: key.into() };
+        assert!(needs_approval(check_action(&press("Enter"), &world.permissions, &world, &ws, "")));
+        assert!(check_action(&press("PageDown"), &world.permissions, &world, &ws, "").is_allow());
+        let typed = |id: &str| ComputerAction::TypeText { tab_id: "tab1".into(), ref_id: id.into(), text: "x".into() };
+        crate::world::record_action(&mut world, &typed("e1"), "typed", 1);
+        assert!(check_action(&press("Enter"), &world.permissions, &world, &ws, "").is_allow());
+        crate::world::record_action(&mut world, &typed("e2"), "typed", 2);
+        assert!(needs_approval(check_action(&press("Control+Enter"), &world.permissions, &world, &ws, "")));
+    }
+
+    #[test]
+    fn teachflow_state_is_off_limits_to_file_actions() {
+        let (world, ws) = setup("Tidy up");
+        let profile = ws.join(".teachflow/chrome-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("Cookies"), "session").unwrap();
+        let read = ComputerAction::ReadFile { path: ".teachflow/chrome-profile/Cookies".into() };
+        assert!(check_action(&read, &world.permissions, &world, &ws, "").is_deny());
+        let sneaky = ComputerAction::ReadFile { path: "notes/../.teachflow/chrome-profile/Cookies".into() };
+        assert!(check_action(&sneaky, &world.permissions, &world, &ws, "").is_deny());
+        let write = ComputerAction::WriteFile { path: ".teachflow/x.txt".into(), content: "x".into() };
+        assert!(check_action(&write, &world.permissions, &world, &ws, "").is_deny());
+        let upload = ComputerAction::UploadFile {
+            tab_id: "tab1".into(),
+            ref_id: "e1".into(),
+            path: ".teachflow/chrome-profile/Cookies".into(),
+        };
+        assert!(check_action(&upload, &world.permissions, &world, &ws, "").is_deny());
+        assert!(!is_private_state(&ws, &canonical_workspace(&ws).join(".teachflow/screenshots/a.png")));
     }
 
     #[test]

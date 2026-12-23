@@ -6,7 +6,10 @@ use teachflow_app::engine::{load_checkpoint, Engine, EngineOptions, EnginePhase,
 use teachflow_computer::{simple_observation, FileAdapter, MockComputer};
 use teachflow_core::computer::AgentComputer;
 use teachflow_core::intervention::{PendingApproval, UserPrompt};
-use teachflow_core::provider::{decision, mock_analysis, BrainProvider, ScriptedBrain};
+use teachflow_core::provider::{
+    decision, mock_analysis, BrainError, BrainHandoff, BrainHandoffKind, BrainProvider,
+    BrainReadiness, ScriptedBrain,
+};
 use teachflow_core::types::*;
 
 fn base_options(goal: &str) -> EngineOptions {
@@ -16,6 +19,7 @@ fn base_options(goal: &str) -> EngineOptions {
         publication_budget: 1,
         max_actions: 50,
         max_cycles: 30,
+        authorize_existing_tabs: true,
         ..Default::default()
     }
 }
@@ -101,8 +105,7 @@ fn finish_decision(analysis: &GoalAnalysis, message: &str) -> BrainDecision {
     let spec = &analysis.task_spec;
     let plan = GoalGraph::from_drafts(&spec.objective, analysis.initial_plan.clone());
     let complete: Vec<String> = plan.steps.iter().map(|s| s.id.clone()).collect();
-    let evidence =
-        "Verified against the observed page: Monitor A ($249), Monitor B ($279), Monitor C ($299).";
+    let evidence = format!("The observed page shows «{SEEN}».");
     BrainDecision {
         turn: "finish".into(),
         state_assessment: "All requirements were verified with evidence.".into(),
@@ -115,7 +118,7 @@ fn finish_decision(analysis: &GoalAnalysis, message: &str) -> BrainDecision {
             statement: "Monitor A is the best value under $300.".into(),
             status: Some(FactStatus::Confirmed),
             source: Some("shop.example".into()),
-            evidence: Some(evidence.into()),
+            evidence: Some(evidence.clone()),
         }],
         requirement_updates: spec
             .all_requirements()
@@ -123,7 +126,7 @@ fn finish_decision(analysis: &GoalAnalysis, message: &str) -> BrainDecision {
                 id: r.id.clone(),
                 satisfied: Some(true),
                 removed: None,
-                evidence: Some(format!("Verified: {}", r.description)),
+                evidence: Some(evidence.clone()),
             })
             .collect(),
         deliverable_updates: spec
@@ -190,6 +193,18 @@ fn kinds(snap: &EngineSnapshot) -> Vec<&str> {
 
 const GOAL: &str = "Compare monitors under $300 and recommend the best one";
 
+/// Shown in the title of every test page, so that evidence can quote it.
+const SEEN: &str = "Monitor A $249";
+
+fn page_title(name: &str) -> String {
+    format!("{name}: {SEEN}")
+}
+
+/// A shop tab the agent may use from the start.
+fn shop_tab(mock: &MockComputer) {
+    mock.add_tab("tab-1", "https://shop.example/", &page_title("Shop"));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Happy path
 // ---------------------------------------------------------------------------
@@ -202,7 +217,7 @@ async fn happy_path_finishes_with_verified_completion() {
         vec![finish_decision(&analysis, "Monitor A is the best value under $300.")],
     );
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
     let snap = wait_terminal(&engine).await;
     assert_eq!(
         snap.phase,
@@ -247,7 +262,7 @@ async fn premature_finish_is_rejected_then_completed() {
         ],
     );
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
     let snap = wait_terminal(&engine).await;
     assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
     let ks = kinds(&snap);
@@ -299,11 +314,8 @@ async fn review_mode_waits_for_approval_and_runs_when_granted() {
     );
     let mut options = base_options(GOAL);
     options.approval_mode = ApprovalMode::Review;
-    options.authorize_existing_tabs = true;
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
-        mock.add_tab("tab-1", "https://shop.example/", "Shop");
-    });
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), shop_tab);
 
     let (snap, pending) = wait_approval(&engine).await;
     assert!(
@@ -352,11 +364,8 @@ async fn denied_approval_blocks_the_action() {
     let brain = ScriptedBrain::new(Some(analysis.clone()), vec![click.clone(), click]);
     let mut options = base_options(GOAL);
     options.approval_mode = ApprovalMode::Review;
-    options.authorize_existing_tabs = true;
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
-        mock.add_tab("tab-1", "https://shop.example/", "Shop");
-    });
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), shop_tab);
 
     let (snap, pending) = wait_approval(&engine).await;
     engine
@@ -428,7 +437,7 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
         ],
     );
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
 
     // Handoff 1: the authentication blocker produces a prompt.
     let (snap, prompt) = wait_prompt(&engine).await;
@@ -503,12 +512,8 @@ async fn repeated_failing_action_escalates_to_ask_user() {
         "Monitor A is the best value under $300.",
     ));
     let brain = ScriptedBrain::new(Some(analysis.clone()), decisions);
-    let mut options = base_options(GOAL);
-    options.authorize_existing_tabs = true;
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
-        mock.add_tab("tab-1", "https://shop.example/", "Shop");
-    });
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
 
     let (snap, prompt) = wait_prompt(&engine).await;
     assert_eq!(prompt.reason, "recovery:ask_user", "message: {}", prompt.message);
@@ -561,11 +566,7 @@ async fn checkpoint_is_saved_and_resumed_to_completion() {
         "Click the search button",
     );
     let brain1 = ScriptedBrain::new(Some(analysis.clone()), vec![click]);
-    let mut options = base_options(GOAL);
-    options.authorize_existing_tabs = true;
-    let (engine1, _mock1) = spawn_engine(dir.path(), options, Arc::new(brain1), |mock| {
-        mock.add_tab("tab-1", "https://shop.example/", "Shop");
-    });
+    let (engine1, _mock1) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain1), shop_tab);
     let snap1 = wait_terminal(&engine1).await;
     assert_eq!(snap1.phase, EnginePhase::Failed, "timeline:\n{}", timeline_dump(&snap1));
     assert!(snap1.error.as_deref().unwrap_or("").contains("ran out of steps"));
@@ -584,9 +585,7 @@ async fn checkpoint_is_saved_and_resumed_to_completion() {
     let mut options2 = base_options(GOAL);
     options2.goal = String::new(); // goal comes from the checkpoint
     options2.resume_from = Some(checkpoint_path.clone());
-    let (engine2, _mock2) = spawn_engine(dir.path(), options2, Arc::new(brain2), |mock| {
-        mock.add_tab("tab-1", "https://shop.example/", "Shop");
-    });
+    let (engine2, _mock2) = spawn_engine(dir.path(), options2, Arc::new(brain2), shop_tab);
     let snap2 = wait_terminal(&engine2).await;
     assert_eq!(snap2.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap2));
     assert_eq!(snap2.task_id, task_id, "resume keeps the task id");
@@ -639,17 +638,16 @@ async fn secret_field_and_brain_tab_are_denied_by_policy() {
         ],
     );
     let mut options = base_options(GOAL);
-    options.authorize_existing_tabs = true;
     options.brain_tab_id = Some("brain-tab".into());
     options.brain_url_markers = vec!["chatgpt.com".into()];
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
         mock.add_tab("brain-tab", "https://chatgpt.com/c/123", "ChatGPT");
-        mock.add_tab("tab-1", "https://shop.example/login", "Sign in");
+        mock.add_tab("tab-1", "https://shop.example/login", &page_title("Sign in"));
         let obs = simple_observation(
             "tab-1",
             "https://shop.example/login",
-            "Sign in",
+            &page_title("Sign in"),
             vec![
                 element("e1", "textbox", "input", "Password", Some("password"), true),
                 element("e2", "button", "button", "Sign in", None, false),
@@ -718,14 +716,13 @@ async fn publication_requires_approval_and_budget_is_enforced() {
     let mut options = base_options(GOAL);
     options.approval_mode = ApprovalMode::Automatic;
     options.publication_budget = 1;
-    options.authorize_existing_tabs = true;
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(brain), |mock| {
-        mock.add_tab("tab-1", "https://social.example/compose", "Compose");
+        mock.add_tab("tab-1", "https://social.example/compose", &page_title("Compose"));
         let obs = simple_observation(
             "tab-1",
             "https://social.example/compose",
-            "Compose",
+            &page_title("Compose"),
             vec![
                 element("e1", "button", "button", "Publish", None, false),
                 element("e2", "textbox", "textarea", "Post text", None, false),
@@ -778,4 +775,262 @@ async fn publication_requires_approval_and_budget_is_enforced() {
     let world = snap.world.as_ref().unwrap();
     assert_eq!(world.permissions.publications_used, 1);
     assert_eq!(world.permissions.total_actions, 1);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Evidence: what the brain says is not proof
+// ---------------------------------------------------------------------------
+
+/// The same finish, but every piece of evidence is just an assertion.
+fn finish_on_words_alone(analysis: &GoalAnalysis) -> BrainDecision {
+    let mut decision = finish_decision(analysis, "Monitor A is the best value under $300.");
+    let claim = Some("I checked everything carefully and it is all correct.".to_string());
+    for fact in &mut decision.facts {
+        fact.evidence = claim.clone();
+    }
+    for update in &mut decision.requirement_updates {
+        update.evidence = claim.clone();
+    }
+    for update in &mut decision.deliverable_updates {
+        update.evidence = claim.clone();
+    }
+    decision
+}
+
+#[tokio::test]
+async fn claims_without_any_observation_never_finish_a_task() {
+    let analysis = mock_analysis(GOAL);
+    let claim = finish_on_words_alone(&analysis);
+    let brain = ScriptedBrain::new(Some(analysis), vec![claim.clone(), claim]);
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), |_| {});
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Failed, "timeline:\n{}", timeline_dump(&snap));
+    assert!(kinds(&snap).contains(&"completion_rejected"));
+}
+
+#[tokio::test]
+async fn unconfirmed_claims_are_challenged_once_and_then_labelled() {
+    let analysis = mock_analysis(GOAL);
+    let click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    let claim = finish_on_words_alone(&analysis);
+    let brain = ScriptedBrain::new(Some(analysis), vec![click, claim.clone(), claim]);
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let rejected: Vec<_> = snap
+        .timeline
+        .iter()
+        .filter(|e| e.kind == "completion_rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].detail.contains("guillemets"), "{}", rejected[0].detail);
+    let report = snap.completion.as_ref().unwrap();
+    assert_eq!(
+        report.status,
+        teachflow_core::completion::CompletionStatus::CompleteOnClaims
+    );
+    assert!(!report.claimed_only.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 11. The brain asks for the user before it can work
+// ---------------------------------------------------------------------------
+
+/// A brain that is not signed in until the test says so.
+struct SignInBrain {
+    inner: ScriptedBrain,
+    signed_in: std::sync::atomic::AtomicBool,
+    accepted: std::sync::atomic::AtomicBool,
+    optional: bool,
+}
+
+impl SignInBrain {
+    fn new(optional: bool) -> Arc<Self> {
+        let analysis = mock_analysis(GOAL);
+        let finish = finish_decision(&analysis, "Monitor A is the best value under $300.");
+        Arc::new(Self {
+            inner: ScriptedBrain::new(Some(analysis), vec![finish]),
+            signed_in: false.into(),
+            accepted: false.into(),
+            optional,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl BrainProvider for SignInBrain {
+    fn name(&self) -> &str {
+        "sign-in-test"
+    }
+    async fn analyze(
+        &self,
+        raw_goal: &str,
+        baseline: &TaskSpec,
+        prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        self.inner.analyze(raw_goal, baseline, prompt).await
+    }
+    async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
+        self.inner.decide(prompt, world).await
+    }
+    async fn readiness(&self) -> Result<BrainReadiness, BrainError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.signed_in.load(SeqCst) || self.accepted.load(SeqCst) {
+            return Ok(BrainReadiness::Ready);
+        }
+        Ok(BrainReadiness::NeedsUser(BrainHandoff {
+            kind: BrainHandoffKind::SignIn,
+            message: "Sign in to the chat".into(),
+            optional: self.optional,
+        }))
+    }
+    fn accept_as_is(&self) {
+        self.accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn the_task_continues_by_itself_after_the_sign_in() {
+    let brain = SignInBrain::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), brain.clone(), shop_tab);
+    let (snap, prompt) = wait_prompt(&engine).await;
+    assert_eq!(prompt.reason, "brain:sign_in");
+    assert!(snap.world.is_none(), "nothing may start before the brain is ready");
+
+    // Saying "done" without being signed in only brings the question back.
+    engine.answer_prompt(&prompt.id, "", snap.turn_nonce.as_deref()).unwrap();
+    let snap = wait_until(&engine, "the question again", |s| {
+        s.pending_prompt.as_ref().map(|p| p.id != prompt.id).unwrap_or(false)
+    })
+    .await;
+    assert_eq!(snap.phase, EnginePhase::WaitingForUser);
+
+    brain.signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    assert!(kinds(&snap).contains(&"brain_ready"));
+}
+
+#[tokio::test]
+async fn an_optional_sign_in_can_be_skipped_and_waiting_can_be_stopped() {
+    let brain = SignInBrain::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), brain, shop_tab);
+    let (snap, prompt) = wait_prompt(&engine).await;
+    assert_eq!(prompt.reason, "brain:sign_in_optional");
+    engine.answer_prompt(&prompt.id, "", snap.turn_nonce.as_deref()).unwrap();
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), SignInBrain::new(false), shop_tab);
+    wait_prompt(&engine).await;
+    engine.request_stop();
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Stopped);
+    assert!(snap.pending_prompt.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 12. Checkpoints, nonces and tool output
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn progress_is_saved_while_the_task_is_still_running() {
+    let analysis = mock_analysis(GOAL);
+    let click = decision(
+        ComputerAction::Click {
+            tab_id: "tab-1".into(),
+            ref_id: "e2".into(),
+        },
+        "Click the search button",
+    );
+    let command = decision(
+        ComputerAction::TerminalExec {
+            command: "echo hello".into(),
+            timeout_ms: None,
+            allow_outside_workspace: None,
+            background: None,
+        },
+        "Say hello",
+    );
+    let brain = ScriptedBrain::new(Some(analysis), vec![click, command]);
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
+    // Terminal commands wait for the user even in automatic mode.
+    let (snap, pending) = wait_approval(&engine).await;
+    assert!(matches!(pending.action, ComputerAction::TerminalExec { .. }));
+    let saved = load_checkpoint(&dir.path().join(".teachflow/checkpoints/latest.json")).unwrap();
+    assert_eq!(saved.world.permissions.total_actions, 1, "the click before this is on disk");
+
+    // An answer has to prove that it belongs to the request on screen.
+    assert!(engine.resolve_approval(&pending.id, true, "", None).is_err());
+    engine
+        .resolve_approval(&pending.id, false, "", snap.turn_nonce.as_deref())
+        .unwrap();
+    wait_terminal(&engine).await;
+}
+
+/// Records every prompt it gets.
+struct RecordingBrain {
+    inner: ScriptedBrain,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl BrainProvider for RecordingBrain {
+    fn name(&self) -> &str {
+        "recording"
+    }
+    async fn analyze(
+        &self,
+        raw_goal: &str,
+        baseline: &TaskSpec,
+        prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        self.inner.analyze(raw_goal, baseline, prompt).await
+    }
+    async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        self.inner.decide(prompt, world).await
+    }
+}
+
+#[tokio::test]
+async fn files_and_failed_commands_reach_the_brain_unabridged() {
+    let analysis = mock_analysis(GOAL);
+    let dir = tempfile::tempdir().unwrap();
+    let notes: String = (0..200).map(|i| format!("row {i}: value\n")).collect();
+    std::fs::write(dir.path().join("notes.txt"), &notes).unwrap();
+    let read = decision(ComputerAction::ReadFile { path: "notes.txt".into() }, "Read the notes");
+    let failing = decision(
+        ComputerAction::TerminalExec {
+            command: "echo step one; echo 'the real reason' >&2; exit 1".into(),
+            timeout_ms: None,
+            allow_outside_workspace: None,
+            background: None,
+        },
+        "Build",
+    );
+    let brain = Arc::new(RecordingBrain {
+        inner: ScriptedBrain::new(Some(analysis), vec![read, failing]),
+        prompts: Default::default(),
+    });
+    let mut options = base_options(GOAL);
+    options.auto_approve_terminal = true;
+    let (engine, _mock) = spawn_engine(dir.path(), options, brain.clone(), shop_tab);
+    wait_terminal(&engine).await;
+    let prompts = brain.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3, "read, build, and the turn after them");
+    assert!(prompts[1].contains(notes.trim_end()), "the file arrived cut or flattened");
+    assert!(prompts[2].contains("stderr:\nthe real reason"), "the error output is missing");
 }

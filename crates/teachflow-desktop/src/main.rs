@@ -35,7 +35,7 @@ struct Cli {
     /// Workspace directory (default: $TEACHFLOW_WORKSPACE or ~/Teachflow).
     #[arg(long)]
     workspace: Option<PathBuf>,
-    /// Brain provider: demo | http | chat.
+    /// Brain provider: chat (default, a signed-in web chat) | http | demo.
     #[arg(long)]
     provider: Option<String>,
     /// OpenAI-compatible base URL (for the http provider).
@@ -47,7 +47,7 @@ struct Cli {
     /// Model name for the http provider.
     #[arg(long)]
     model: Option<String>,
-    /// Chat page URL for the experimental chat provider.
+    /// Address of the web chat used as the brain (default: ChatGPT).
     #[arg(long)]
     chat_url: Option<String>,
     /// Chrome/Chromium executable path.
@@ -80,6 +80,9 @@ struct Cli {
     /// Allow file/terminal access outside the workspace.
     #[arg(long)]
     allow_outside_workspace: bool,
+    /// Run terminal commands without asking first (not recommended).
+    #[arg(long)]
+    auto_approve_terminal: bool,
     /// Delay between decision cycles in milliseconds.
     #[arg(long)]
     cycle_delay_ms: Option<u64>,
@@ -133,9 +136,9 @@ fn resolve(cli: &Cli) -> anyhow::Result<Resolved> {
         .provider
         .clone()
         .or_else(|| env_first(&["TEACHFLOW_PROVIDER"]))
-        .unwrap_or_else(|| "demo".to_string());
+        .unwrap_or_else(|| "chat".to_string());
     let kind = BrainProviderKind::parse(&provider_text)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider_text}' (use demo, http or chat)"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider_text}' (use chat, http or demo)"))?;
 
     let mut brain = BrainSettings::default();
     brain.kind = kind;
@@ -187,6 +190,7 @@ fn resolve(cli: &Cli) -> anyhow::Result<Resolved> {
         options.context_budget = v.max(2_000);
     }
     options.allow_outside_workspace = cli.allow_outside_workspace;
+    options.auto_approve_terminal = cli.auto_approve_terminal;
     if let Some(v) = cli.cycle_delay_ms {
         options.cycle_delay_ms = v;
     }
@@ -202,7 +206,8 @@ fn resolve(cli: &Cli) -> anyhow::Result<Resolved> {
     })
 }
 
-fn init_tracing() {    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("warn,teachflow_app=info,teachflow_computer=info,teachflow_core=warn")
     });
     let _ = tracing_subscriber::fmt()
@@ -310,6 +315,8 @@ fn run() -> anyhow::Result<()> {
     let local_addr = listener
         .local_addr()
         .map_err(|e| anyhow::anyhow!("cannot read local address: {e}"))?;
+    let base_url = format!("http://127.0.0.1:{}", local_addr.port());
+    let ui_url = state.ui_url(&base_url);
     let app = router(state);
     tokio_rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -317,8 +324,6 @@ fn run() -> anyhow::Result<()> {
         }
     });
 
-    let base_url = format!("http://127.0.0.1:{}", local_addr.port());
-    let ui_url = format!("{base_url}/");
     eprintln!(
         "Teachflow desktop: {ui_url}\nWorkspace: {}\nDefault brain: {} | mock: {} | browser headless: {}",
         resolved.workspace.display(),
@@ -338,7 +343,9 @@ fn run() -> anyhow::Result<()> {
         .build(&event_loop)
         .map_err(|e| anyhow::anyhow!("cannot create application window: {e}"))?;
 
-    let nav_base = base_url.clone();
+    // With the slash: "http://127.0.0.1:41" is also how "http://127.0.0.1:4173"
+    // and "http://127.0.0.1:41@other.site" begin.
+    let nav_base = format!("{base_url}/");
     let smoke_test = cli.smoke_test;
     let mut builder = WebViewBuilder::new()
         .with_url(&ui_url)

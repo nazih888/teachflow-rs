@@ -2,17 +2,23 @@
 //!
 //! Commands run in the workspace directory (unless outside execution was
 //! explicitly approved), with hard timeouts and bounded output buffers.
-//! Dangerous commands are blocked earlier by the permission engine; this
-//! adapter adds timeouts, output caps and process-group cleanup.
+//! The permission engine decides earlier which commands may run at all.
+//!
+//! What this adapter guarantees for a command that does run:
+//!  - it does not inherit API keys or other secrets from the environment;
+//!  - when it is stopped, everything it started is stopped with it;
+//!  - on Linux with bubblewrap installed, it can write only inside the
+//!    workspace and sees neither the user's key folders nor the browser profile.
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use teachflow_core::computer::{ComputerError, ComputerResult};
+use teachflow_core::permissions::STATE_DIR;
 use teachflow_core::types::{short_id, ActionResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -34,9 +40,64 @@ struct Job {
     running: bool,
 }
 
+/// Folders in the user's home that commands never need and must not read.
+const HIDDEN_HOME_DIRS: &[&str] = &[
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".password-store", ".mozilla",
+    ".config/gcloud", ".config/gh", ".config/google-chrome", ".config/chromium",
+    ".config/BraveSoftware", ".local/share/keyrings",
+];
+
+/// Does this environment variable look like it holds a secret?
+fn is_secret_env(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    upper == "SSH_AUTH_SOCK"
+        || ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "COOKIE"]
+            .iter()
+            .any(|word| upper.contains(word))
+}
+
+/// Path of a working `bwrap`. Some systems install it but forbid the user
+/// namespaces it needs, so it is tried once instead of only looked up.
+fn find_sandbox() -> Option<PathBuf> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            if !cfg!(target_os = "linux") {
+                return None;
+            }
+            let path = std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("bwrap"))
+                .find(|p| p.is_file())?;
+            let works = std::process::Command::new(&path)
+                .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            works.then_some(path)
+        })
+        .clone()
+}
+
+/// Stop a command together with everything it started.
+async fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // The child leads its own process group (see `base_command`).
+        // SAFETY: kill() takes plain integers and touches no memory.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+}
+
 #[derive(Clone)]
 pub struct TerminalManager {
     workspace: PathBuf,
+    sandbox: Option<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
     order: Arc<Mutex<Vec<String>>>,
 }
@@ -67,6 +128,7 @@ impl TerminalManager {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            sandbox: find_sandbox(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             order: Arc::new(Mutex::new(Vec::new())),
         }
@@ -76,14 +138,62 @@ impl TerminalManager {
         &self.workspace
     }
 
-    fn base_command(&self, command: &str, allow_outside: bool) -> Command {
-        let mut cmd = Command::new("bash");
-        cmd.arg("-c").arg(command);
-        if allow_outside {
-            cmd.current_dir("/");
-        } else {
-            cmd.current_dir(&self.workspace);
+    /// Are commands confined to the workspace on this machine?
+    pub fn is_sandboxed(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    fn sandbox_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        let mut push = |parts: &[&std::ffi::OsStr]| args.extend(parts.iter().map(|p| p.to_os_string()));
+        push(&["--die-with-parent".as_ref(), "--ro-bind".as_ref(), "/".as_ref(), "/".as_ref()]);
+        push(&["--dev".as_ref(), "/dev".as_ref(), "--proc".as_ref(), "/proc".as_ref()]);
+        push(&["--unshare-pid".as_ref(), "--tmpfs".as_ref(), "/tmp".as_ref()]);
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for dir in HIDDEN_HOME_DIRS {
+                let path = home.join(dir);
+                if path.is_dir() {
+                    push(&["--tmpfs".as_ref(), path.as_os_str()]);
+                }
+            }
         }
+        let workspace = self.workspace.as_os_str();
+        push(&["--bind".as_ref(), workspace, workspace]);
+        let state = self.workspace.join(STATE_DIR);
+        if state.is_dir() {
+            push(&["--tmpfs".as_ref(), state.as_os_str()]);
+        }
+        push(&["--chdir".as_ref(), workspace, "bash".as_ref(), "-c".as_ref()]);
+        args
+    }
+
+    fn base_command(&self, command: &str, allow_outside: bool) -> Command {
+        let mut cmd = match &self.sandbox {
+            Some(bwrap) if !allow_outside => {
+                let mut cmd = std::process::Command::new(bwrap);
+                cmd.args(self.sandbox_args());
+                cmd
+            }
+            _ => {
+                let mut cmd = std::process::Command::new("bash");
+                cmd.arg("-c");
+                cmd
+            }
+        };
+        cmd.arg(command);
+        let dir: &Path = if allow_outside { Path::new("/") } else { &self.workspace };
+        cmd.current_dir(dir);
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().map(is_secret_env).unwrap_or(true) {
+                cmd.env_remove(&name);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut cmd = Command::from(cmd);
         cmd.env("TEACHFLOW_WORKSPACE", &self.workspace);
         cmd.env("TERM", "dumb");
         cmd.env("PAGER", "cat");
@@ -158,16 +268,15 @@ impl TerminalManager {
         }
 
         let status = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => status,
+            Ok(Ok(status)) => Some(status),
             Ok(Err(e)) => {
                 return Err(ComputerError::Terminal(format!("wait failed: {e}")));
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_tree(&mut child).await;
                 // Give readers a moment to flush the partial output.
                 tokio::time::sleep(Duration::from_millis(80)).await;
-                return Err(ComputerError::Timeout(timeout.as_millis() as u64));
+                None
             }
         };
         // Let reader tasks flush.
@@ -175,11 +284,19 @@ impl TerminalManager {
 
         let (stdout, stdout_truncated) = truncate_output(&stdout_buf.lock().await, 20_000);
         let (stderr, stderr_truncated) = truncate_output(&stderr_buf.lock().await, 12_000);
-        let exit_code = status.code().unwrap_or(-1);
-        let ok = status.success();
+        let timed_out = status.is_none();
+        let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+        let ok = status.map(|s| s.success()).unwrap_or(false);
         let duration_ms = started.elapsed().as_millis() as u64;
 
-        let mut summary = format!("$ {command} → exit {exit_code}");
+        let mut summary = if timed_out {
+            format!(
+                "$ {command} → stopped after {} ms (time limit; use background for long jobs)",
+                timeout.as_millis()
+            )
+        } else {
+            format!("$ {command} → exit {exit_code}")
+        };
         let first_out = first_line(&stdout, 160);
         let first_err = first_line(&stderr, 200);
         if !first_out.is_empty() {
@@ -198,6 +315,7 @@ impl TerminalManager {
                 "stdout": stdout,
                 "stderr": stderr,
                 "duration_ms": duration_ms,
+                "timed_out": timed_out,
                 "truncated": stdout_truncated || stderr_truncated,
             }),
             mutated: true,
@@ -362,7 +480,7 @@ impl TerminalManager {
             .get_mut(job_id)
             .ok_or_else(|| ComputerError::Terminal(format!("unknown job id: {job_id}")))?;
         if job.running {
-            let _ = job.child.kill().await;
+            kill_tree(&mut job.child).await;
             let status = job.child.wait().await.ok();
             job.exit_code = status.and_then(|s| s.code());
             job.running = false;
@@ -378,8 +496,7 @@ impl TerminalManager {
         let mut jobs = self.jobs.lock().await;
         for job in jobs.values_mut() {
             if job.running {
-                let _ = job.child.kill().await;
-                let _ = job.child.wait().await;
+                kill_tree(&mut job.child).await;
                 job.running = false;
             }
         }
@@ -409,8 +526,80 @@ mod tests {
     async fn timeout_is_enforced() {
         let dir = tempfile::tempdir().unwrap();
         let terminal = TerminalManager::new(dir.path());
-        let err = terminal.exec("sleep 5", Some(150), false, false).await.unwrap_err();
-        assert!(matches!(err, ComputerError::Timeout(_)));
+        let result = terminal
+            .exec("echo started; sleep 5", Some(700), false, false)
+            .await
+            .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.data["timed_out"], true);
+        assert!(result.summary.contains("time limit"), "{}", result.summary);
+        assert!(result.data["stdout"].as_str().unwrap().contains("started"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_command_stops_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = TerminalManager::new(dir.path());
+        let marker = dir.path().join("late.txt");
+        // The shell ends at its limit, but its background child would go on.
+        terminal
+            .exec("(sleep 2; echo late > late.txt) & wait", Some(400), false, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2_300)).await;
+        assert!(!marker.exists(), "a child process outlived the command");
+    }
+
+    #[test]
+    fn secret_variables_are_recognised() {
+        for name in ["OPENAI_API_KEY", "TEACHFLOW_API_KEY", "GITHUB_TOKEN", "db_password", "SSH_AUTH_SOCK"] {
+            assert!(is_secret_env(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "LANG", "CARGO_HOME", "TEACHFLOW_WORKSPACE"] {
+            assert!(!is_secret_env(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_do_not_see_secret_variables() {
+        std::env::set_var("TEACHFLOW_TEST_API_KEY", "sk-should-not-leak");
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = TerminalManager::new(dir.path());
+        let result = terminal.exec("env", None, false, false).await.unwrap();
+        let stdout = result.data["stdout"].as_str().unwrap();
+        assert!(stdout.contains("TEACHFLOW_WORKSPACE="));
+        assert!(!stdout.contains("sk-should-not-leak"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_confines_writes_and_hides_the_browser_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        std::fs::create_dir_all(ws.join(".teachflow/chrome-profile")).unwrap();
+        std::fs::write(ws.join(".teachflow/chrome-profile/Cookies"), "session").unwrap();
+        let terminal = TerminalManager::new(ws.canonicalize().unwrap());
+        if !terminal.is_sandboxed() {
+            assert!(
+                std::env::var_os("TEACHFLOW_REQUIRE_SANDBOX").is_none(),
+                "bubblewrap is expected to work on this machine"
+            );
+            return;
+        }
+        let inside = terminal.exec("echo hi > in.txt && cat in.txt", None, false, false).await.unwrap();
+        assert!(inside.ok, "{}", inside.summary);
+        assert!(ws.join("in.txt").exists());
+
+        let outside = std::env::current_dir().unwrap().join("teachflow-escape.txt");
+        let escape = terminal
+            .exec(&format!("echo no > '{}'", outside.display()), None, false, false)
+            .await
+            .unwrap();
+        assert!(!escape.ok, "a write outside the workspace went through");
+        assert!(!outside.exists());
+
+        let profile = terminal.exec("cat .teachflow/chrome-profile/Cookies", None, false, false).await.unwrap();
+        assert!(!profile.ok, "the browser profile is readable from the terminal");
     }
 
     #[tokio::test]

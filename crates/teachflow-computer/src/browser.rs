@@ -33,7 +33,7 @@ pub struct BrowserConfig {
     pub window_height: u32,
     pub profile_dir: PathBuf,
     pub downloads_dir: PathBuf,
-    /// Extra URL fragments used to recognize the brain's chat tab.
+    /// Sites (origins or host names) reserved for the brain's chat.
     pub brain_url_markers: Vec<String>,
 }
 
@@ -104,7 +104,6 @@ impl BrowserAdapter {
 
         let mut cmd = Command::new(&chrome);
         cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-allow-origins=*")
             .arg(format!("--user-data-dir={}", cfg.profile_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
@@ -112,6 +111,11 @@ impl BrowserAdapter {
             .arg("--disable-component-update")
             .arg("--disable-sync")
             .arg("--disable-features=Translate,MediaRouter,OptimizationHints")
+            // The chat and the work page are open side by side, and the one
+            // behind must keep rendering or its content never arrives.
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
             .arg(format!("--window-size={},{}", cfg.window_width, cfg.window_height))
             .arg("--window-position=40,40");
         if cfg.headless {
@@ -183,12 +187,16 @@ impl BrowserAdapter {
         if self.brain_tab_id().as_deref() == Some(tab_id) {
             return true;
         }
-        let url_lower = url.to_lowercase();
         self.cfg
             .brain_url_markers
             .iter()
-            .filter(|m| !m.is_empty())
-            .any(|marker| url_lower.contains(&marker.to_lowercase()))
+            .any(|marker| url_matches_marker(url, marker))
+    }
+
+    /// Can the user see and use this browser? False only for a headless Chrome
+    /// that Teachflow started itself.
+    pub fn is_visible(&self) -> bool {
+        self.attached || !self.cfg.headless
     }
 
     #[allow(unused_assignments)]
@@ -380,6 +388,51 @@ impl BrowserAdapter {
             is_brain_tab: false,
             authorized: false,
         })
+    }
+
+    /// Send one command to the browser itself rather than to a page.
+    async fn call_browser(&self, method: &str, params: Value) -> ComputerResult<Value> {
+        let version = self.version().await?;
+        let ws = version
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ComputerError::Browser("Chrome did not report a browser endpoint".into()))?;
+        let mut client = CdpClient::connect(ws).await.map_err(ComputerError::Cdp)?;
+        let result = client.call(method, params).await;
+        client.close().await;
+        result.map_err(ComputerError::Cdp)
+    }
+
+    /// Open `url` in its own small window. Unlike a background tab, a window
+    /// keeps rendering while the agent works somewhere else. Falls back to a
+    /// normal tab when the browser cannot create windows.
+    pub async fn open_window(&self, url: &str, width: u32, height: u32) -> ComputerResult<TabInfo> {
+        let created = self
+            .call_browser(
+                "Target.createTarget",
+                json!({ "url": url, "newWindow": true, "width": width, "height": height }),
+            )
+            .await;
+        let id = match created
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("targetId"))
+            .and_then(|v| v.as_str())
+        {
+            Some(id) => id.to_string(),
+            None => return self.open_tab(url, None).await,
+        };
+        let _ = self.wait_ready(&id, Duration::from_secs(12)).await;
+        self.list_tabs()
+            .await?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or(ComputerError::TabNotFound(id))
+    }
+
+    /// Put a tab in front of the user, for the moments when they have to act.
+    pub async fn bring_to_front(&self, tab_id: &str) {
+        let _ = self.call_cdp(tab_id, "Page.bringToFront", json!({})).await;
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> ComputerResult<()> {
@@ -1157,6 +1210,20 @@ impl BrowserAdapter {
         }
         let child = self.child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = child {
+            // Ask first: Chrome writes cookies to disk only now and then, and a
+            // killed Chrome forgets a sign-in from a minute ago.
+            let asked = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.call_browser("Browser.close", json!({})),
+            )
+            .await;
+            if asked.is_ok()
+                && tokio::time::timeout(Duration::from_secs(6), child.wait())
+                    .await
+                    .is_ok()
+            {
+                return;
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }

@@ -1,7 +1,7 @@
 //! `teachflow` command-line interface.
 
 use clap::{Args, Parser, Subcommand};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use teachflow_app::setup::{
     DEFAULT_BASE_URL, DEFAULT_CHAT_URL, DEFAULT_MODEL,
 };
 use teachflow_core::types::ApprovalMode;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -46,7 +47,7 @@ struct SharedArgs {
     /// Workspace directory (default: current directory, or TEACHFLOW_WORKSPACE).
     #[arg(long)]
     workspace: Option<PathBuf>,
-    /// Brain provider: demo | http | chat.
+    /// Brain provider: chat (default, a signed-in web chat) | http | demo.
     #[arg(long)]
     provider: Option<String>,
     /// OpenAI-compatible base URL (for the http provider).
@@ -58,7 +59,7 @@ struct SharedArgs {
     /// Model name for the http provider.
     #[arg(long)]
     model: Option<String>,
-    /// Chat page URL for the experimental chat provider.
+    /// Address of the web chat used as the brain (default: ChatGPT).
     #[arg(long)]
     chat_url: Option<String>,
     /// Chrome/Chromium executable path.
@@ -76,7 +77,7 @@ struct SharedArgs {
     /// Approval mode: automatic | review.
     #[arg(long, value_parser = ["automatic", "review"])]
     approval_mode: Option<String>,
-    /// Maximum number of publications (mutating public posts) per task.
+    /// Maximum number of publications (posts, messages, orders) per task.
     #[arg(long)]
     publication_budget: Option<u32>,
     /// Maximum number of executed actions per task.
@@ -91,6 +92,9 @@ struct SharedArgs {
     /// Allow file/terminal access outside the workspace.
     #[arg(long)]
     allow_outside_workspace: bool,
+    /// Run terminal commands without asking first (not recommended).
+    #[arg(long)]
+    auto_approve_terminal: bool,
     /// Delay between decision cycles in milliseconds.
     #[arg(long)]
     cycle_delay_ms: Option<u64>,
@@ -173,6 +177,8 @@ struct Resolved {
     brain: BrainSettings,
     browser: BrowserSettings,
     mock: bool,
+    /// The user named a provider, so it is not ours to change.
+    provider_chosen: bool,
     options: teachflow_app::engine::EngineOptions,
 }
 
@@ -195,13 +201,15 @@ fn resolve(shared: &SharedArgs) -> anyhow::Result<Resolved> {
         .or_else(|| env_first(&["TEACHFLOW_WORKSPACE"]).map(PathBuf::from))
         .unwrap_or(std::env::current_dir()?);
 
-    let provider_text = shared
+    let chosen = shared
         .provider
         .clone()
-        .or_else(|| env_first(&["TEACHFLOW_PROVIDER"]))
-        .unwrap_or_else(|| "demo".to_string());
+        .or_else(|| env_first(&["TEACHFLOW_PROVIDER"]));
+    let provider_chosen = chosen.is_some();
+    let fallback = if shared.mock { "demo" } else { "chat" };
+    let provider_text = chosen.unwrap_or_else(|| fallback.to_string());
     let kind = BrainProviderKind::parse(&provider_text)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider_text}' (use demo, http or chat)"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider_text}' (use chat, http or demo)"))?;
 
     let mut brain = BrainSettings::default();
     brain.kind = kind;
@@ -253,6 +261,7 @@ fn resolve(shared: &SharedArgs) -> anyhow::Result<Resolved> {
         options.context_budget = v.max(2_000);
     }
     options.allow_outside_workspace = shared.allow_outside_workspace;
+    options.auto_approve_terminal = shared.auto_approve_terminal;
     if let Some(v) = shared.cycle_delay_ms {
         options.cycle_delay_ms = v;
     }
@@ -264,6 +273,7 @@ fn resolve(shared: &SharedArgs) -> anyhow::Result<Resolved> {
         brain,
         browser,
         mock,
+        provider_chosen,
         options,
     })
 }
@@ -283,18 +293,48 @@ fn init_tracing() {
 // Interactive driver for `run`, `resume`, `demo`
 // ---------------------------------------------------------------------------
 
-async fn read_stdin_line() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(0) => None,
-            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
-            Err(_) => None,
+/// Lines typed by the user. Reading happens on its own thread, because a
+/// question can settle itself (a sign-in is noticed) while nobody types.
+fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            match line {
+                Ok(line) if tx.send(line).is_ok() => {}
+                _ => break,
+            }
         }
-    })
-    .await
-    .ok()
-    .flatten()
+    });
+    rx
+}
+
+enum Reply {
+    Line(String),
+    /// There is no keyboard to answer with.
+    Closed,
+    /// The question went away before it was answered.
+    Moot,
+}
+
+async fn reply_to(
+    lines: &mut mpsc::UnboundedReceiver<String>,
+    engine: &Engine,
+    still_open: impl Fn(&EngineSnapshot) -> bool,
+) -> Reply {
+    if std::io::stdin().is_terminal() {
+        // Something typed earlier was not meant as the answer to this.
+        while lines.try_recv().is_ok() {}
+    }
+    loop {
+        tokio::select! {
+            line = lines.recv() => return line.map_or(Reply::Closed, Reply::Line),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if !still_open(&engine.snapshot()) {
+                    return Reply::Moot;
+                }
+            }
+        }
+    }
 }
 
 fn parse_approval_line(line: &str) -> (bool, &str) {
@@ -365,6 +405,7 @@ fn print_human_result(snap: &EngineSnapshot) {
 async fn drive(engine: Arc<Engine>, json_out: bool) -> i32 {
     let mut last_approval: Option<String> = None;
     let mut last_prompt: Option<String> = None;
+    let mut lines = stdin_lines();
     let code;
     loop {
         let snap = engine.snapshot();
@@ -392,12 +433,16 @@ async fn drive(engine: Arc<Engine>, json_out: bool) -> i32 {
                     eprintln!("Reason: {}", pending.reason);
                     eprintln!("Approve? [y/N] — you may add a note, e.g. \"y keep the tone formal\":");
                     let _ = std::io::stderr().flush();
-                    match read_stdin_line().await {
-                        None => {
+                    let open = |s: &EngineSnapshot| {
+                        s.pending_approval.as_ref().map(|p| &p.id) == Some(&pending.id)
+                    };
+                    match reply_to(&mut lines, &engine, open).await {
+                        Reply::Moot => {}
+                        Reply::Closed => {
                             eprintln!("(stdin closed — stopping the task)");
                             engine.request_stop();
                         }
-                        Some(line) => {
+                        Reply::Line(line) => {
                             let (approved, note) = parse_approval_line(&line);
                             if let Err(e) = engine.resolve_approval(
                                 &pending.id,
@@ -419,12 +464,19 @@ async fn drive(engine: Arc<Engine>, json_out: bool) -> i32 {
                     eprintln!("{}", pending.message);
                     eprintln!("Your reply (empty line = confirm / no extra details):");
                     let _ = std::io::stderr().flush();
-                    match read_stdin_line().await {
-                        None => {
+                    let open = |s: &EngineSnapshot| {
+                        s.pending_prompt.as_ref().map(|p| &p.id) == Some(&pending.id)
+                    };
+                    match reply_to(&mut lines, &engine, open).await {
+                        Reply::Moot => eprintln!("(done, continuing)"),
+                        Reply::Closed if pending.reason.starts_with("brain:") => {
+                            eprintln!("(no keyboard here; waiting for the chat window)");
+                        }
+                        Reply::Closed => {
                             eprintln!("(stdin closed — stopping the task)");
                             engine.request_stop();
                         }
-                        Some(line) => {
+                        Reply::Line(line) => {
                             if let Err(e) = engine.answer_prompt(
                                 &pending.id,
                                 &line,
@@ -497,7 +549,8 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<i32> {
         mock: resolved.mock,
     };
     let state = AppState::new(resolved.workspace.clone(), defaults);
-    println!("Teachflow UI:  http://{addr}");
+    println!("Teachflow UI:  {}", state.ui_url(&format!("http://{addr}")));
+    println!("               (the link contains your access token; do not share it)");
     println!("Workspace:     {}", resolved.workspace.display());
     println!(
         "Default brain: {} ({}) | mock computer: {} | headless: {}",
@@ -517,7 +570,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<i32> {
 async fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     let mut resolved = resolve(&args.shared)?;
     if args.no_browser {
-        if resolved.brain.kind == BrainProviderKind::Chat {
+        if resolved.provider_chosen && resolved.brain.kind == BrainProviderKind::Chat {
             anyhow::bail!("the chat provider needs a real browser; remove --no-browser");
         }
         resolved.mock = true;
@@ -541,7 +594,7 @@ async fn cmd_resume(args: ResumeArgs) -> anyhow::Result<i32> {
         .map_err(|e| anyhow::anyhow!("cannot load checkpoint: {e}"))?;
     let mut resolved = resolve(&args.shared)?;
     if args.no_browser {
-        if resolved.brain.kind == BrainProviderKind::Chat {
+        if resolved.provider_chosen && resolved.brain.kind == BrainProviderKind::Chat {
             anyhow::bail!("the chat provider needs a real browser; remove --no-browser");
         }
         resolved.mock = true;
@@ -639,6 +692,12 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
         }
     }
 
+    if teachflow_computer::TerminalManager::new(resolved.workspace.clone()).is_sandboxed() {
+        println!("[ok]   Terminal: commands are confined to the workspace (bubblewrap)");
+    } else {
+        println!("[--]   Terminal: not sandboxed. On Linux, install bubblewrap to confine commands.");
+    }
+
     // 3. Provider configuration
     match resolved.brain.kind {
         BrainProviderKind::Demo => {
@@ -667,12 +726,8 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
             }
         }
         BrainProviderKind::Chat => {
-            println!(
-                "[ok]   Brain provider: chat (experimental web UI via CDP) → {}",
-                resolved.brain.chat_url
-            );
-            println!("       The chat tab is reserved for the brain and excluded from agent actions.");
-            println!("       Sign-in / CAPTCHA on the chat page are user handoff points.");
+            println!("[ok]   Brain provider: chat, no API key → {}", resolved.brain.chat_url);
+            println!("       The chat opens in its own window; sign in there once and it is remembered.");
         }
     }
 

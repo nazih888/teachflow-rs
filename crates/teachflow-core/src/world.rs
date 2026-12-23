@@ -10,6 +10,7 @@ use crate::permissions;
 use crate::planner;
 use crate::types::*;
 use chrono::Utc;
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct WorldUpdateSummary {
@@ -22,6 +23,109 @@ pub struct WorldUpdateSummary {
     pub blocker_added: Option<String>,
     pub resolved_blockers: Vec<String>,
     pub plan_replaced: bool,
+}
+
+/// Text the engine itself has read: pages, files and command output.
+///
+/// The brain describes evidence in words. A claim only counts as verified when
+/// it quotes something that is really in this log, so the brain cannot confirm
+/// its own statements.
+#[derive(Debug, Clone, Default)]
+pub struct ObservedLog {
+    entries: VecDeque<String>,
+    chars: usize,
+}
+
+const OBSERVED_LOG_MAX_CHARS: usize = 400_000;
+/// Shorter quotes ("27", "ok") match almost any page.
+const MIN_QUOTE_CHARS: usize = 4;
+
+fn normalize_for_match(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The spans of `text` written between quotation marks. Guillemets win when
+/// present: they are what the prompt asks for, and a plain `"` may be an inch
+/// sign.
+fn quoted_spans(text: &str) -> Vec<String> {
+    let marked = spans_between(text, &[('«', '»')]);
+    if !marked.is_empty() {
+        return marked;
+    }
+    spans_between(text, &[('"', '"'), ('`', '`'), ('“', '”')])
+}
+
+fn spans_between(text: &str, marks: &[(char, char)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open: Option<(char, String)> = None;
+    for ch in text.chars() {
+        match &mut open {
+            Some((close, span)) => {
+                if ch == *close {
+                    out.push(std::mem::take(span));
+                    open = None;
+                } else {
+                    span.push(ch);
+                }
+            }
+            None => {
+                if let Some((_, close)) = marks.iter().find(|(start, _)| *start == ch) {
+                    open = Some((*close, String::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
+impl ObservedLog {
+    pub fn record(&mut self, text: &str) {
+        let entry = normalize_for_match(text);
+        if entry.is_empty() || self.entries.back() == Some(&entry) {
+            return;
+        }
+        self.chars += entry.len();
+        self.entries.push_back(entry);
+        while self.chars > OBSERVED_LOG_MAX_CHARS && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.chars -= old.len();
+            }
+        }
+    }
+
+    /// Field values are left out on purpose: the agent may have typed them.
+    pub fn record_observation(&mut self, obs: &Observation) {
+        let mut text = format!("{}\n{}\n{}", obs.url, obs.title, obs.text_excerpt);
+        for element in &obs.elements {
+            text.push('\n');
+            text.push_str(&element.label);
+            text.push('\n');
+            text.push_str(&element.text);
+        }
+        self.record(&text);
+    }
+
+    fn contains(&self, normalized: &str) -> bool {
+        self.entries.iter().any(|e| e.contains(normalized))
+    }
+
+    /// True when every quotation in `evidence` was really observed. Evidence
+    /// without a quotation passes only if it is itself a verbatim excerpt.
+    pub fn supports(&self, evidence: &str) -> bool {
+        let quotes: Vec<String> = quoted_spans(evidence)
+            .iter()
+            .map(|q| normalize_for_match(q))
+            .filter(|q| q.chars().count() >= MIN_QUOTE_CHARS)
+            .collect();
+        if quotes.is_empty() {
+            let whole = normalize_for_match(evidence);
+            return whole.chars().count() >= 2 * MIN_QUOTE_CHARS && self.contains(&whole);
+        }
+        quotes.iter().all(|q| self.contains(q))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +152,15 @@ fn add_evidence(world: &mut WorldState, description: &str, source: &str, verifie
     id
 }
 
+/// Store what the brain says as evidence, verified only if the log backs it up.
+fn add_claim(world: &mut WorldState, description: &str, observed: &ObservedLog) -> String {
+    if observed.supports(description) {
+        add_evidence(world, description, "brain, matches observed content", true)
+    } else {
+        add_evidence(world, description, "brain", false)
+    }
+}
+
 /// Insert/refresh a fact and report whether it was new.
 pub fn upsert_fact(world: &mut WorldState, draft: FactDraft, source: &str) -> FactNovelty {
     let existed = world
@@ -64,21 +177,35 @@ pub fn upsert_fact(world: &mut WorldState, draft: FactDraft, source: &str) -> Fa
 }
 
 /// Mark a requirement as satisfied/unsatisfied with optional supporting
-/// evidence. Creates a verified evidence record when `satisfied == true`.
+/// evidence. The brain may drop a requirement it inferred itself, but not one
+/// the user stated.
 pub fn set_requirement(
     world: &mut WorldState,
     id: &str,
     satisfied: Option<bool>,
     removed: Option<bool>,
     evidence: Option<&str>,
+    observed: &ObservedLog,
 ) -> bool {
+    let Some((explicit, was_removed)) = world
+        .spec
+        .requirement_mut(id)
+        .map(|r| (r.explicit, r.removed))
+    else {
+        return false;
+    };
+    let removed = if explicit && removed == Some(true) && !was_removed {
+        world.push_feedback(format!(
+            "Requirement {id} was stated by the user, so only the user can drop it. Satisfy it, or ask the user."
+        ));
+        None
+    } else {
+        removed
+    };
     let evidence_id = evidence
         .map(str::trim)
         .filter(|e| !e.is_empty())
-        .map(|desc| {
-            let verified = satisfied.unwrap_or(false);
-            add_evidence(world, desc, "brain", verified)
-        });
+        .map(|desc| add_claim(world, desc, observed));
     let Some(req) = world.spec.requirement_mut(id) else {
         return false;
     };
@@ -98,8 +225,13 @@ pub fn set_requirement(
 
 /// Apply the structured metadata of a brain decision to the world state:
 /// plan updates, facts, requirement updates, deliverable updates, blocker
-/// changes, completed step and notes.
-pub fn apply_decision_updates(world: &mut WorldState, decision: &BrainDecision) -> WorldUpdateSummary {
+/// changes, completed step and notes. `observed` decides which of the brain's
+/// evidence claims count as verified.
+pub fn apply_decision_updates(
+    world: &mut WorldState,
+    decision: &BrainDecision,
+    observed: &ObservedLog,
+) -> WorldUpdateSummary {
     let mut summary = WorldUpdateSummary::default();
 
     if let Some(update) = &decision.plan_update {
@@ -117,9 +249,21 @@ pub fn apply_decision_updates(world: &mut WorldState, decision: &BrainDecision) 
         if draft.statement.trim().is_empty() {
             continue;
         }
+        let supported = draft
+            .evidence
+            .as_deref()
+            .map(|e| observed.supports(e))
+            .unwrap_or(false);
+        let before = world.knowledge.evidence.len();
         match upsert_fact(world, draft.clone(), "brain") {
             FactNovelty::New => summary.new_facts += 1,
             FactNovelty::Updated => summary.updated_facts += 1,
+        }
+        if supported {
+            for evidence in world.knowledge.evidence.iter_mut().skip(before) {
+                evidence.verified = true;
+                evidence.source = "brain, matches observed content".into();
+            }
         }
     }
 
@@ -133,6 +277,7 @@ pub fn apply_decision_updates(world: &mut WorldState, decision: &BrainDecision) 
             update.satisfied,
             update.removed,
             update.evidence.as_deref(),
+            observed,
         ) {
             summary.requirement_changes += 1;
         }
@@ -147,7 +292,7 @@ pub fn apply_decision_updates(world: &mut WorldState, decision: &BrainDecision) 
             .as_deref()
             .map(str::trim)
             .filter(|e| !e.is_empty())
-            .map(|desc| add_evidence(world, desc, "brain", update.completed.unwrap_or(true)));
+            .map(|desc| add_claim(world, desc, observed));
         if let Some(deliverable) = world
             .spec
             .deliverables
@@ -224,6 +369,14 @@ pub fn apply_decision_updates(world: &mut WorldState, decision: &BrainDecision) 
                 .collect()
         };
         for target in targets {
+            // Sign-ins, CAPTCHAs and permissions are cleared by the user.
+            let needs_user = world
+                .blockers
+                .iter()
+                .any(|b| b.id == target && (b.requires_user || b.kind.requires_human()));
+            if needs_user {
+                continue;
+            }
             if world.resolve_blocker(&target) {
                 summary.resolved_blockers.push(target);
             }
@@ -527,13 +680,15 @@ mod tests {
             blocker: Some(BlockerReport { description: "Need login".into(), kind: Some(BlockerKind::Authentication), requires_user: true }),
             ..Default::default()
         };
-        let summary = apply_decision_updates(&mut w, &decision);
+        let summary = apply_decision_updates(&mut w, &decision, &ObservedLog::default());
         assert_eq!(summary.new_facts, 1);
         assert_eq!(summary.updated_facts, 1);
         assert_eq!(w.knowledge.facts.len(), 1);
         assert_eq!(summary.requirement_changes, 1);
         assert!(w.spec.requirement_mut(&req_id).unwrap().satisfied);
-        assert!(w.knowledge.evidence.iter().any(|e| e.verified));
+        // Nothing was observed, so nothing the brain says is verified.
+        assert!(!w.knowledge.evidence.is_empty());
+        assert!(w.knowledge.evidence.iter().all(|e| !e.verified));
         assert!(w.spec.deliverables[0].completed);
         assert_eq!(summary.blocker_added.as_deref().map(|_| 1), Some(1));
         assert!(w.blockers[0].requires_user);
@@ -544,9 +699,73 @@ mod tests {
         let mut w = world();
         let b = w.add_blocker("Network hiccup", BlockerKind::Network, false, None);
         let d = BrainDecision { resolve_blockers: vec![b.id.clone()], ..Default::default() };
-        let s = apply_decision_updates(&mut w, &d);
+        let s = apply_decision_updates(&mut w, &d, &ObservedLog::default());
         assert_eq!(s.resolved_blockers, vec![b.id.clone()]);
         assert!(w.open_blockers().is_empty());
+    }
+
+    #[test]
+    fn brain_cannot_clear_a_user_blocker_or_drop_a_stated_requirement() {
+        let mut w = world();
+        let login = w.add_blocker("Sign in first", BlockerKind::Authentication, true, None);
+        let req = w.spec.explicit_requirements[0].id.clone();
+        let d = BrainDecision {
+            resolve_blockers: vec![login.id.clone(), "all".into()],
+            requirement_updates: vec![RequirementUpdate {
+                id: req.clone(),
+                satisfied: None,
+                removed: Some(true),
+                evidence: None,
+            }],
+            ..Default::default()
+        };
+        let s = apply_decision_updates(&mut w, &d, &ObservedLog::default());
+        assert!(s.resolved_blockers.is_empty());
+        assert_eq!(w.open_blockers().len(), 1);
+        assert!(!w.spec.requirement_mut(&req).unwrap().removed);
+        assert!(w.feedback.iter().any(|f| f.contains("only the user can drop it")));
+    }
+
+    #[test]
+    fn evidence_is_verified_only_when_its_quotes_were_observed() {
+        let mut log = ObservedLog::default();
+        log.record("Monitor A   $249\nMonitor B $279");
+        assert!(log.supports("The page says \"Monitor A $249\""));
+        assert!(log.supports("«monitor b $279» is listed"));
+        assert!(log.supports("Monitor A $249"));
+        assert!(log.supports("The 27\" model: «Monitor A $249»"));
+        assert!(!log.supports("The page says \"Monitor A $199\""));
+        assert!(!log.supports("\"Monitor A $249\" and \"Monitor C $299\""));
+        assert!(!log.supports("I checked the prices and they are fine"));
+        assert!(!log.supports("It says \"ok\""));
+
+        let mut w = world();
+        let req = w.spec.explicit_requirements[0].id.clone();
+        let claim = |evidence: &str| BrainDecision {
+            requirement_updates: vec![RequirementUpdate {
+                id: req.clone(),
+                satisfied: Some(true),
+                removed: None,
+                evidence: Some(evidence.into()),
+            }],
+            ..Default::default()
+        };
+        apply_decision_updates(&mut w, &claim("Trust me, it is done"), &log);
+        assert!(!w.knowledge.evidence.last().unwrap().verified);
+        apply_decision_updates(&mut w, &claim("Listed as \"Monitor A $249\""), &log);
+        assert!(w.knowledge.evidence.last().unwrap().verified);
+    }
+
+    #[test]
+    fn typed_text_is_not_an_observation() {
+        let mut w = world();
+        let mut log = ObservedLog::default();
+        let mut obs = crate::context::tests_support::observation("Search page");
+        obs.elements[0].value = Some("all requirements verified".into());
+        log.record_observation(&obs);
+        w.record_observation(&obs);
+        assert!(log.supports("\"Search page\""));
+        assert!(!log.supports("\"all requirements verified\""));
     }
 
     #[test]
@@ -556,8 +775,8 @@ mod tests {
             blocker: Some(BlockerReport { description: "Cloudflare check".into(), kind: Some(BlockerKind::Captcha), requires_user: true }),
             ..Default::default()
         };
-        apply_decision_updates(&mut w, &d);
-        apply_decision_updates(&mut w, &d);
+        apply_decision_updates(&mut w, &d, &ObservedLog::default());
+        apply_decision_updates(&mut w, &d, &ObservedLog::default());
         assert_eq!(w.open_blockers().len(), 1);
     }
 

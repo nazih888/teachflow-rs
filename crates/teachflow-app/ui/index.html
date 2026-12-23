@@ -40,11 +40,11 @@
             <input id="urlInput" type="url" dir="ltr" placeholder="https://example.com" />
           </label>
           <label class="field">
-            <span>مزوّد الدماغ</span>
+            <span>الدماغ</span>
             <select id="providerSelect">
-              <option value="demo">تجريبي محلي (Demo)</option>
-              <option value="http">HTTP متوافق مع OpenAI</option>
-              <option value="chat">واجهة محادثة ويب (تجريبي)</option>
+              <option value="chat">محادثة في المتصفح (بدون API)</option>
+              <option value="http">واجهة API متوافقة مع OpenAI</option>
+              <option value="demo">عرض تجريبي بلا اتصال</option>
             </select>
           </label>
         </div>
@@ -63,11 +63,15 @@
           </label>
         </div>
         <div id="chatFields" class="row hidden">
-          <label class="field grow">
-            <span>رابط صفحة المحادثة</span>
-            <input id="chatUrlInput" type="text" dir="ltr" placeholder="https://chatgpt.com/" />
+          <label class="field">
+            <span>موقع المحادثة</span>
+            <select id="chatSiteSelect"></select>
           </label>
-          <p class="hint small">يفتح Teachflow الصفحة في تبويب مخصّص للدماغ (غير مصرّح للوكيل بالتفاعل معها)، ويستخدم جلستك المسجّلة. إن ظهر تسجيل الدخول أو CAPTCHA فذلك نقطة تسليم لك.</p>
+          <label class="field grow hidden" id="chatUrlField">
+            <span>رابط صفحة المحادثة</span>
+            <input id="chatUrlInput" type="text" dir="ltr" placeholder="https://chat.example.com/" />
+          </label>
+          <p class="hint small">عند بدء المهمة تُفتح المحادثة في نافذة صغيرة. سجّل الدخول فيها مرة واحدة، وتبدأ المهمة تلقائيًا بعد ذلك. تُحفظ الجلسة للمرات القادمة، ولا يرى Teachflow كلمة مرورك.</p>
         </div>
         <div class="row">
           <label class="field">
@@ -94,8 +98,9 @@
           <summary>خيارات متقدمة</summary>
           <div class="row">
             <label class="check"><input type="checkbox" id="allowOutsideInput" /> السماح بالوصول لملفات خارج مساحة العمل</label>
+            <label class="check"><input type="checkbox" id="autoTerminalInput" /> تنفيذ أوامر الطرفية دون سؤالي (غير مستحسن)</label>
             <label class="check"><input type="checkbox" id="mockInput" /> استخدام الحاسوب الوهمي (بدون Chrome)</label>
-            <label class="check"><input type="checkbox" id="headlessInput" checked /> تشغيل Chrome بدون واجهة (headless)</label>
+            <label class="check"><input type="checkbox" id="headlessInput" /> تشغيل Chrome بدون واجهة (headless)</label>
           </div>
         </details>
         <div class="actions">
@@ -130,7 +135,7 @@
           <span class="pill info" id="promptReason"></span>
         </div>
         <p class="prompt-message" id="promptMessage"></p>
-        <label class="field">
+        <label class="field" id="promptAnswerField">
           <span>ردّك (اتركه فارغًا للتأكيد فقط عند إتمام الخطوة يدويًا)</span>
           <textarea id="promptAnswer" rows="3" placeholder="اكتب إجابتك أو التفاصيل المطلوبة..."></textarea>
         </label>

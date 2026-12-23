@@ -4,13 +4,52 @@
 //! decide the next action from a bounded context. Providers can be:
 //!  - `ScriptedBrain` for deterministic tests and demos,
 //!  - `HttpBrain` (in the app crate) for any OpenAI-compatible endpoint,
-//!  - `ChatBrain` (experimental, in the app crate) driving a web chat UI via CDP.
+//!  - `ChatBrain` (in the app crate), a signed-in web chat in its own browser window.
 
 use crate::intent::{baseline_plan, baseline_spec};
 use crate::types::*;
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+
+/// Why a provider is waiting for the person at the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainHandoffKind {
+    /// The user has to sign in to the brain's page.
+    SignIn,
+    /// The brain's page shows a CAPTCHA or another human check.
+    Challenge,
+    /// The free plan ran out of messages, or the service asked to slow down.
+    UsageLimit,
+}
+
+impl BrainHandoffKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BrainHandoffKind::SignIn => "sign_in",
+            BrainHandoffKind::Challenge => "challenge",
+            BrainHandoffKind::UsageLimit => "usage_limit",
+        }
+    }
+    /// Can the provider notice by itself that the user is done?
+    pub fn resolves_itself(&self) -> bool {
+        !matches!(self, BrainHandoffKind::UsageLimit)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrainHandoff {
+    pub kind: BrainHandoffKind,
+    pub message: String,
+    /// The provider also works if the user decides not to do this.
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrainReadiness {
+    Ready,
+    NeedsUser(BrainHandoff),
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum BrainError {
@@ -24,6 +63,8 @@ pub enum BrainError {
     NotConfigured(String),
     #[error("brain provider stopped")]
     Stopped,
+    #[error("the brain is waiting for you: {}", .0.message)]
+    NeedsUser(BrainHandoff),
 }
 
 #[async_trait]
@@ -40,6 +81,15 @@ pub trait BrainProvider: Send + Sync {
 
     /// Decide the next step from the bounded context.
     async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError>;
+
+    /// Can the provider answer right now? The engine asks before the first
+    /// prompt and keeps asking while it waits for the user.
+    async fn readiness(&self) -> Result<BrainReadiness, BrainError> {
+        Ok(BrainReadiness::Ready)
+    }
+
+    /// The user chose to continue without completing an optional handoff.
+    fn accept_as_is(&self) {}
 }
 
 /// Deterministic provider used by tests, demos and offline smoke runs.

@@ -188,6 +188,18 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
       return false;
     };
 
+    // Would activating this control submit a form that is not a search?
+    const submitsForm = (el) => {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || (tag === 'button' ? 'submit' : '')).toLowerCase();
+      if (!((tag === 'button' && type === 'submit') || (tag === 'input' && (type === 'submit' || type === 'image')))) return false;
+      const form = el.form;
+      if (!form) return false;
+      if ((form.getAttribute('role') || '').toLowerCase() === 'search') return false;
+      if (form.closest && form.closest('[role="search"],search')) return false;
+      return !form.querySelector('input[type="search"],[role="searchbox"]');
+    };
+
     const contextOf = (el) => {
       const bits = [];
       const d = el.ownerDocument || doc;
@@ -314,6 +326,7 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
           const src = (tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'source') ? (el.currentSrc || el.src || null) : null;
           let ctx = contextOf(el);
           if (challenge) ctx = (ctx ? ctx + ' | ' : '') + 'CAPTCHA / ANTI-BOT CHALLENGE CONTROL';
+          if (submitsForm(el)) ctx = (ctx ? ctx + ' | ' : '') + 'submits a form';
           if (secret) ctx = (ctx ? ctx + ' | ' : '') + 'secret field (user must fill manually)';
           if (role === 'alert' || role === 'status') {
             const t = clean(el.innerText || el.textContent || '', 160);
@@ -367,7 +380,9 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
         if (src.indexOf('recaptcha') >= 0 || src.indexOf('hcaptcha') >= 0 || src.indexOf('turnstile') >= 0 || src.indexOf('challenges.cloudflare.com') >= 0) challengeFound = true;
       }
     } catch (e) {}
-    if (!challengeFound && CHALLENGE_MARKERS.some((m) => lowerPageText.indexOf(m) >= 0)) challengeFound = true;
+    // A challenge page is nearly empty. A long page that mentions Cloudflare or
+    // CAPTCHAs is an article, not a challenge.
+    if (!challengeFound && fullTextRaw.length < 1500 && CHALLENGE_MARKERS.some((m) => lowerPageText.indexOf(m) >= 0)) challengeFound = true;
 
     // Errors from the DOM even without alert roles.
     try {
@@ -968,8 +983,10 @@ pub fn build_observation(
         }
         state.notifications.truncate(8);
     }
-    let challenge_in_text = is_security_challenge_text(&raw.text_full)
-        || is_security_challenge_text(&raw.text_excerpt);
+    // Only a nearly empty page can be a challenge page as a whole.
+    let challenge_in_text = raw.document_text_length < 1_500
+        && (is_security_challenge_text(&raw.text_full)
+            || is_security_challenge_text(&raw.text_excerpt));
     let challenge_element = elements.iter().any(|e| {
         e.context
             .as_deref()
@@ -1167,6 +1184,20 @@ mod tests {
         let obs = build_observation("t", &raw, None, None, None);
         assert!(obs.state.auth_challenge);
         assert_eq!(obs.page_type, InterfaceType::Authentication);
+    }
+
+    #[test]
+    fn an_article_about_captchas_is_not_a_challenge() {
+        let mut raw = parse_raw_snapshot(&raw_value()).unwrap();
+        raw.text_full = format!("How Cloudflare and CAPTCHA work. {}", "Long article text. ".repeat(200));
+        raw.document_text_length = raw.text_full.len();
+        let obs = build_observation("t", &raw, None, None, None);
+        assert!(!obs.state.auth_challenge);
+    }
+
+    #[test]
+    fn snapshot_script_uses_the_mark_the_policy_looks_for() {
+        assert!(SNAPSHOT_JS.contains(&format!("'{}'", teachflow_core::permissions::SUBMITS_FORM_MARK)));
     }
 
     #[test]

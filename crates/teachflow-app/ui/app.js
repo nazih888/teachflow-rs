@@ -13,7 +13,7 @@
     waiting_for_user: "بانتظار المستخدم",
     paused: "متوقف مؤقتًا",
     user_control: "تحكم المستخدم",
-    completed: "مكتمل (موثّق)",
+    completed: "مكتمل",
     failed: "فشل",
     stopped: "متوقف",
   };
@@ -50,6 +50,7 @@
 
   const COMPLETION_LABELS = {
     verified_complete: "مكتمل وموثّق",
+    complete_on_claims: "مكتمل، وبعضه غير مؤكد",
     partially_complete: "مكتمل جزئيًا",
     needs_user_input: "يحتاج تدخّل المستخدم",
     blocked: "محجوب",
@@ -67,6 +68,30 @@
     "ask_user:ui_navigation": "مساعدة في التنقل",
     "recovery:ask_user": "إرشاد بعد التعثر",
     "recovery:pause": "تدخل مطلوب",
+    "brain:sign_in": "تسجيل الدخول إلى المحادثة",
+    "brain:sign_in_optional": "تسجيل الدخول إلى المحادثة",
+    "brain:challenge": "تحقق بشري في المحادثة",
+    "brain:usage_limit": "المحادثة متوقفة مؤقتًا",
+  };
+
+  // What the chat window needs, and the label of the button that goes with it.
+  const BRAIN_PROMPTS = {
+    "brain:sign_in": {
+      text: "سجّل الدخول في نافذة المحادثة التي فُتحت. تتابع المهمة تلقائيًا فور دخولك.",
+      button: "سجّلت الدخول",
+    },
+    "brain:sign_in_optional": {
+      text: "سجّل الدخول في نافذة المحادثة التي فُتحت، وتتابع المهمة تلقائيًا فور دخولك. يمكنك المتابعة دون تسجيل، لكن المحادثة قد تتوقف بعد بضع رسائل.",
+      button: "متابعة دون تسجيل الدخول",
+    },
+    "brain:challenge": {
+      text: "يطلب موقع المحادثة التحقق من أنك إنسان. أكمل التحقق في نافذة المحادثة، وتتابع المهمة تلقائيًا بعده.",
+      button: "أكملت التحقق",
+    },
+    "brain:usage_limit": {
+      text: "لا تجيب المحادثة الآن، وغالبًا بلغت حد الرسائل المجانية. انتظر حتى تقبل رسائل جديدة ثم تابع.",
+      button: "متابعة",
+    },
   };
 
   let snapshot = null;
@@ -132,15 +157,16 @@
     formInitialised = true;
     const p = config.provider || {};
     const o = config.options || {};
-    $("providerSelect").value = p.kind || "demo";
+    $("providerSelect").value = p.kind || "chat";
     $("baseUrlInput").value = p.base_url || "";
     $("modelInput").value = p.model || "";
-    $("chatUrlInput").value = p.chat_url || "";
+    fillChatSites(config.chat_sites || [], p.chat_url || "");
     $("approvalModeSelect").value = o.approval_mode || "automatic";
     $("pubBudgetInput").value = o.publication_budget != null ? o.publication_budget : 1;
     $("maxActionsInput").value = o.max_actions != null ? o.max_actions : 300;
     $("maxCyclesInput").value = o.max_cycles != null ? o.max_cycles : 80;
     $("allowOutsideInput").checked = !!o.allow_outside_workspace;
+    $("autoTerminalInput").checked = !!o.auto_approve_terminal;
     $("mockInput").checked = !!config.mock;
     $("headlessInput").checked = !!(config.browser && config.browser.headless);
     $("workspaceHint").textContent = "مساحة العمل: " + (config.workspace || "");
@@ -148,6 +174,25 @@
       $("apiKeyInput").placeholder = "مفتاح محفوظ في إعدادات الخادم (اتركه فارغًا للإبقاء عليه)";
     }
     toggleProviderFields();
+  }
+
+  function fillChatSites(sites, current) {
+    const select = $("chatSiteSelect");
+    select.textContent = "";
+    sites.concat([{ name: "موقع آخر", url: "" }]).forEach((site) => {
+      const option = document.createElement("option");
+      option.value = site.url;
+      option.textContent = site.name;
+      select.appendChild(option);
+    });
+    const known = sites.some((site) => site.url === current);
+    select.value = known ? current : "";
+    $("chatUrlInput").value = known ? "" : current;
+    toggleChatUrl();
+  }
+
+  function toggleChatUrl() {
+    $("chatUrlField").classList.toggle("hidden", $("chatSiteSelect").value !== "");
   }
 
   function toggleProviderFields() {
@@ -166,6 +211,7 @@
       max_actions: Number($("maxActionsInput").value) || 300,
       max_cycles: Number($("maxCyclesInput").value) || 80,
       allow_outside_workspace: $("allowOutsideInput").checked,
+      auto_approve_terminal: $("autoTerminalInput").checked,
       mock: $("mockInput").checked,
       headless: $("headlessInput").checked,
     };
@@ -178,7 +224,7 @@
       if (key) body.api_key = key;
     }
     if (provider === "chat") {
-      body.chat_url = $("chatUrlInput").value.trim();
+      body.chat_url = $("chatSiteSelect").value || $("chatUrlInput").value.trim();
     }
     return body;
   }
@@ -388,7 +434,10 @@
       $("promptError").textContent = "";
     }
     $("promptReason").textContent = REASON_LABELS[pending.reason] || pending.reason || "سؤال";
-    $("promptMessage").textContent = pending.message;
+    const brain = BRAIN_PROMPTS[pending.reason];
+    $("promptMessage").textContent = brain ? brain.text : pending.message;
+    $("promptAnswerField").classList.toggle("hidden", !!brain);
+    $("promptSendBtn").textContent = brain ? brain.button : "إرسال الرد";
   }
 
   function renderResult(s) {
@@ -404,7 +453,7 @@
       pill.textContent = COMPLETION_LABELS[comp.status] || comp.status;
       pill.className =
         "pill " +
-        (comp.can_finish ? "ok" : comp.status === "blocked" ? "bad" : "warn");
+        (comp.status === "verified_complete" ? "ok" : comp.status === "blocked" ? "bad" : "warn");
     } else {
       pill.textContent = PHASE_LABELS[s.phase] || s.phase;
       pill.className = "pill " + (s.phase === "completed" ? "ok" : "dim");
@@ -421,6 +470,9 @@
       const kv = [];
       if (comp.unsatisfied_requirements && comp.unsatisfied_requirements.length) {
         kv.push(["متطلبات غير مستوفاة", comp.unsatisfied_requirements.join("؛ ")]);
+      }
+      if (comp.claimed_only && comp.claimed_only.length) {
+        kv.push(["متطلبات بكلام النموذج فقط", comp.claimed_only.join("؛ ")]);
       }
       if (comp.missing_deliverables && comp.missing_deliverables.length) {
         kv.push(["مخرجات ناقصة", comp.missing_deliverables.join("؛ ")]);
@@ -735,6 +787,7 @@
     $("startBtn").addEventListener("click", startTask);
     $("stopBtn").addEventListener("click", stopTask);
     $("providerSelect").addEventListener("change", toggleProviderFields);
+    $("chatSiteSelect").addEventListener("change", toggleChatUrl);
     $("interveneBtn").addEventListener("click", sendIntervention);
     $("approveBtn").addEventListener("click", () => resolveApproval(true));
     $("denyBtn").addEventListener("click", () => resolveApproval(false));

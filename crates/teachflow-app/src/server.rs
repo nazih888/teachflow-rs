@@ -1,15 +1,24 @@
 //! Local HTTP server: JSON API + Server-Sent Events + embedded web UI.
 //!
-//! Security posture: binds to localhost by default, never echoes API keys back
-//! to clients, serves screenshots only from the workspace screenshot folder,
-//! and only serves workspace files (no path traversal).
+//! Whoever reaches this API can run commands as the user, so being on localhost
+//! is not enough: every website the user visits can also send requests there.
+//!  - The UI opens through a link with a random token, which becomes a cookie.
+//!    Every `/api` call needs that cookie or the `X-Teachflow-Token` header.
+//!  - Requests that come from another website (`Origin`) or that use another
+//!    host name (`Host`, DNS rebinding) are refused.
+//!  - API keys are never sent back to clients, and the saved key only ever goes
+//!    to the address it was saved for.
+//!  - Files are served from the workspace only, never from Teachflow's own
+//!    state, and pages the agent wrote cannot run scripts in this origin.
 
+use crate::chat_brain::CHAT_SITES;
 use crate::engine::{Engine, EngineOptions, EngineSnapshot};
 use crate::setup::{
     build_runtime, BrainProviderKind, BrainSettings, BrowserSettings, RuntimeRequest,
 };
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,7 +31,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use teachflow_computer::FileAdapter;
 use teachflow_core::intervention::InterventionKind;
-use teachflow_core::types::ApprovalMode;
+use teachflow_core::permissions::is_private_state;
+use teachflow_core::types::{origin_of, ApprovalMode};
 use tokio::sync::{broadcast, Mutex};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -48,7 +58,14 @@ pub struct AppState {
     pub defaults: ServerDefaults,
     pub current: Mutex<Option<Arc<Engine>>>,
     pub events: broadcast::Sender<ServerEvent>,
+    token: String,
+    /// Host names this server answers to; `None` when it is deliberately bound
+    /// to a network address and can have any name.
+    allowed_hosts: Option<Vec<&'static str>>,
 }
+
+const TOKEN_COOKIE: &str = "teachflow_token";
+const TOKEN_HEADER: &str = "x-teachflow-token";
 
 impl AppState {
     pub fn new(workspace: PathBuf, defaults: ServerDefaults) -> Arc<Self> {
@@ -58,7 +75,80 @@ impl AppState {
             defaults,
             current: Mutex::new(None),
             events,
+            token: std::env::var("TEACHFLOW_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
+            allowed_hosts: Some(vec!["127.0.0.1", "localhost", "[::1]"]),
         })
+    }
+
+    /// The same state for a server that listens on a network address.
+    pub fn reachable_from_network(self: Arc<Self>) -> Arc<Self> {
+        match Arc::try_unwrap(self) {
+            Ok(mut state) => {
+                state.allowed_hosts = None;
+                Arc::new(state)
+            }
+            Err(shared) => shared,
+        }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The link that opens the UI. It contains the token.
+    pub fn ui_url(&self, base: &str) -> String {
+        format!("{}/?token={}", base.trim_end_matches('/'), self.token)
+    }
+
+    fn host_allowed(&self, headers: &HeaderMap) -> bool {
+        let Some(allowed) = &self.allowed_hosts else {
+            return true;
+        };
+        let host = header_str(headers, header::HOST.as_str()).unwrap_or_default();
+        let name = match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => host,
+        };
+        allowed.contains(&name)
+    }
+
+    /// Browsers send `Origin` with every request that another site could have
+    /// made; it has to be this server itself.
+    fn origin_allowed(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = header_str(headers, header::ORIGIN.as_str()) else {
+            return true;
+        };
+        let host = header_str(headers, header::HOST.as_str()).unwrap_or_default();
+        origin
+            .split_once("://")
+            .map(|(_, rest)| rest == host)
+            .unwrap_or(false)
+    }
+
+    fn token_matches(&self, candidate: &str) -> bool {
+        // Compare every byte, so that the time taken says nothing about where
+        // the first difference is.
+        candidate.len() == self.token.len()
+            && candidate
+                .bytes()
+                .zip(self.token.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    }
+
+    fn authenticated(&self, headers: &HeaderMap) -> bool {
+        if let Some(token) = header_str(headers, TOKEN_HEADER) {
+            return self.token_matches(token);
+        }
+        header_str(headers, header::COOKIE.as_str())
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|part| part.trim().split_once('='))
+            .any(|(name, value)| name == TOKEN_COOKIE && self.token_matches(value))
     }
 
     fn config_view(&self) -> Value {
@@ -67,6 +157,10 @@ impl AppState {
             "workspace": self.workspace.display().to_string(),
             "provider": self.defaults.brain.public_view(),
             "mock": self.defaults.mock,
+            "chat_sites": CHAT_SITES
+                .iter()
+                .map(|s| json!({ "name": s.name, "url": s.url }))
+                .collect::<Vec<_>>(),
             "browser": {
                 "headless": self.defaults.browser.headless,
                 "attach_port": self.defaults.browser.attach_port,
@@ -78,9 +172,14 @@ impl AppState {
                 "max_cycles": o.max_cycles,
                 "allow_outside_workspace": o.allow_outside_workspace,
                 "context_budget": o.context_budget,
+                "auto_approve_terminal": o.auto_approve_terminal,
             }
         })
     }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -124,16 +223,72 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(api_events))
         .route("/api/screenshots/{name}", get(api_screenshot))
         .route("/api/files", get(api_file))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
-async fn index() -> Response {
+/// Runs before every handler.
+async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if !state.host_allowed(headers) || !state.origin_allowed(headers) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "this request did not come from the Teachflow window",
+        )
+        .into_response();
+    }
+    if request.uri().path().starts_with("/api/") && !state.authenticated(headers) {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "open Teachflow through the link it printed when it started",
+        )
+        .into_response();
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+const UI_POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+const LOCKED_HTML: &str = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\"><title>Teachflow</title><body style=\"font-family:sans-serif;max-width:36rem;margin:4rem auto;line-height:1.7\"><h1>Teachflow</h1><p>افتح Teachflow من الرابط الذي طبعه البرنامج عند التشغيل؛ فهو يحتوي على رمز الدخول.</p><p dir=\"ltr\">Open Teachflow through the link it printed when it started. That link contains the access token.</p></body></html>";
+
+async fn index(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(token) = query.get("token") {
+        if state.token_matches(token) {
+            // Swap the token in the address for a cookie, so that it does not
+            // stay in the history or in a screenshot.
+            let cookie = format!("{TOKEN_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict");
+            return (
+                StatusCode::SEE_OTHER,
+                [
+                    (header::SET_COOKIE, cookie),
+                    (header::LOCATION, "/".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+            )
+                .into_response();
+        }
+    }
+    let (status, html) = if state.authenticated(&headers) {
+        (StatusCode::OK, INDEX_HTML)
+    } else {
+        (StatusCode::UNAUTHORIZED, LOCKED_HTML)
+    };
     (
+        status,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, UI_POLICY),
         ],
-        INDEX_HTML,
+        html,
     )
         .into_response()
 }
@@ -196,6 +351,14 @@ async fn api_start_task(
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("unknown provider '{provider}'")))?;
     }
     if let Some(v) = body_str(&body, "base_url") {
+        // The saved key belongs to the saved address. Another address has to
+        // come with its own key.
+        let origin = origin_of(&v);
+        let same_address = v == brain.base_url
+            || (!origin.is_empty() && origin == origin_of(&brain.base_url));
+        if !same_address {
+            brain.api_key = None;
+        }
         brain.base_url = v;
     }
     if let Some(v) = body_str(&body, "api_key") {
@@ -247,6 +410,9 @@ async fn api_start_task(
     }
     if let Some(v) = body_bool(&body, "allow_outside_workspace") {
         options.allow_outside_workspace = v;
+    }
+    if let Some(v) = body_bool(&body, "auto_approve_terminal") {
+        options.auto_approve_terminal = v;
     }
     if let Some(v) = body_u32(&body, "context_budget") {
         options.context_budget = (v as usize).max(2_000);
@@ -522,6 +688,9 @@ async fn api_file(
         .resolve(&raw, false)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let path: &Path = resolved.path();
+    if is_private_state(&state.workspace, path) {
+        return Err(err(StatusCode::FORBIDDEN, "this file belongs to Teachflow itself"));
+    }
     let meta = std::fs::metadata(path)
         .map_err(|_| err(StatusCode::NOT_FOUND, "file not found"))?;
     if !meta.is_file() {
@@ -555,18 +724,29 @@ async fn api_file(
         _ => "application/octet-stream",
     };
     let mut response = Response::new(axum::body::Body::from(bytes));
-    if let Ok(value) = header::HeaderValue::from_str(content_type) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if matches!(ext.as_str(), "html" | "htm" | "svg" | "xml") {
+        // The agent wrote this page, possibly from text it found on the web. It
+        // may be shown, but not run scripts next to the API.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'",
+            ),
+        );
     }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
-    let _ = PathBuf::from(&raw);
     Ok(response)
 }
 
 /// Convenience helper for embedding/tests: bind and serve until shutdown.
 pub async fn serve(state: Arc<AppState>, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    let state = if addr.ip().is_loopback() {
+        state
+    } else {
+        state.reachable_from_network()
+    };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teachflow_computer::FileAdapter;
-use teachflow_core::completion::{self, CompletionReport};
+use teachflow_core::completion::{self, CompletionReport, CompletionStatus};
 use teachflow_core::computer::AgentComputer;
 use teachflow_core::context::{ContextManager, DecisionExtras};
 use teachflow_core::intent;
@@ -29,10 +29,10 @@ use teachflow_core::intervention::{
 use teachflow_core::permissions::{self, PolicyDecision};
 use teachflow_core::planner;
 use teachflow_core::progress::{self, ProgressEvaluation, ProgressTracker};
-use teachflow_core::provider::{BrainError, BrainProvider};
+use teachflow_core::provider::{BrainError, BrainHandoff, BrainProvider, BrainReadiness};
 use teachflow_core::recovery::{self, RecoveryAction, RecoveryContext};
 use teachflow_core::types::*;
-use teachflow_core::world::{self, WorldUpdateSummary};
+use teachflow_core::world::{self, ObservedLog, WorldUpdateSummary};
 use tokio::sync::broadcast;
 
 // ---------------------------------------------------------------------------
@@ -58,6 +58,10 @@ pub struct EngineOptions {
     pub checkpoint_dir: Option<PathBuf>,
     pub cycle_delay_ms: u64,
     pub model: Option<String>,
+    /// Sites that may be opened without asking.
+    pub trusted_origins: Vec<String>,
+    /// Run terminal commands without showing them to the user first.
+    pub auto_approve_terminal: bool,
 }
 
 impl Default for EngineOptions {
@@ -80,6 +84,8 @@ impl Default for EngineOptions {
             checkpoint_dir: None,
             cycle_delay_ms: 0,
             model: None,
+            trusted_origins: Vec::new(),
+            auto_approve_terminal: false,
         }
     }
 }
@@ -280,6 +286,8 @@ pub struct Engine {
     events: broadcast::Sender<EngineEvent>,
     seq: AtomicU64,
     running: AtomicBool,
+    /// Everything read from pages and tools; decides which evidence is real.
+    observed: Mutex<ObservedLog>,
 }
 
 impl Engine {
@@ -325,7 +333,12 @@ impl Engine {
             events,
             seq: AtomicU64::new(0),
             running: AtomicBool::new(false),
+            observed: Mutex::new(ObservedLog::default()),
         }
+    }
+
+    fn observed(&self) -> std::sync::MutexGuard<'_, ObservedLog> {
+        self.observed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -517,13 +530,10 @@ impl Engine {
                 "approval id '{approval_id}' does not match the pending approval"
             ));
         }
-        if let (Some(expected), Some(provided)) = (c.approval_nonce.as_deref(), nonce) {
-            if expected != provided {
-                return Err(
-                    "stale approval nonce: this approval request belongs to a different turn"
-                        .to_string(),
-                );
-            }
+        if c.approval_nonce.as_deref() != nonce {
+            return Err(
+                "missing or stale approval nonce: answer the request that is shown now".to_string(),
+            );
         }
         if c.approval_response.is_some() {
             return Err("an approval response was already submitted for this request".to_string());
@@ -554,12 +564,10 @@ impl Engine {
                 "prompt id '{prompt_id}' does not match the pending question"
             ));
         }
-        if let (Some(expected), Some(provided)) = (c.prompt_nonce.as_deref(), nonce) {
-            if expected != provided {
-                return Err(
-                    "stale prompt nonce: this question belongs to a different turn".to_string(),
-                );
-            }
+        if c.prompt_nonce.as_deref() != nonce {
+            return Err(
+                "missing or stale prompt nonce: answer the question that is shown now".to_string(),
+            );
         }
         if c.prompt_answer.is_some() {
             return Err("an answer was already submitted for this question".to_string());
@@ -674,6 +682,151 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop_requested
+    }
+
+    /// Run `work`, but give up on it as soon as the user presses stop. A chat
+    /// can take minutes to answer.
+    async fn until_stopped<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                output = &mut work => return Some(output),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    if self.stop_requested() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_prompt(&self, back_to: EnginePhase) {
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = None;
+            c.prompt_nonce = None;
+            c.prompt_answer = None;
+        }
+        self.with_state(|s| {
+            s.pending_prompt = None;
+            s.phase = back_to;
+        });
+        self.emit("prompt_resolved", None);
+    }
+
+    /// Make sure the brain can answer, asking the user for a sign-in if needed.
+    async fn ensure_brain_ready(&self, cycle: u32) -> Result<Gate, BrainError> {
+        match self.until_stopped(self.brain.readiness()).await {
+            None => Ok(Gate::Stop),
+            Some(Err(err)) => Err(err),
+            Some(Ok(BrainReadiness::Ready)) => Ok(Gate::Runnable),
+            Some(Ok(BrainReadiness::NeedsUser(handoff))) => self.brain_handoff(handoff, cycle).await,
+        }
+    }
+
+    /// Show what the brain needs and wait. A sign-in is noticed by itself, so
+    /// the user only has to do it; everything else waits for their answer.
+    async fn brain_handoff(&self, first: BrainHandoff, cycle: u32) -> Result<Gate, BrainError> {
+        let back_to = self.phase();
+        let mut handoff = first;
+        loop {
+            let nonce = self.new_turn_nonce();
+            let reason = format!(
+                "brain:{}{}",
+                handoff.kind.as_str(),
+                if handoff.optional { "_optional" } else { "" }
+            );
+            let prompt = UserPrompt::new(handoff.message.clone(), reason);
+            {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = Some(prompt.clone());
+                c.prompt_nonce = Some(nonce);
+                c.prompt_answer = None;
+            }
+            self.with_state(|s| {
+                s.pending_prompt = Some(prompt);
+                s.phase = EnginePhase::WaitingForUser;
+            });
+            self.push_timeline(
+                cycle,
+                "brain_handoff",
+                "The brain needs you",
+                handoff.message.clone(),
+                json!({ "kind": handoff.kind.as_str(), "optional": handoff.optional }),
+            );
+            self.emit("prompt_requested", None);
+
+            let mut polls: u32 = 0;
+            let next = loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if self.stop_requested() {
+                    self.clear_prompt(back_to);
+                    return Ok(Gate::Stop);
+                }
+                let answered = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .prompt_answer
+                    .take()
+                    .is_some();
+                if answered && handoff.optional {
+                    self.brain.accept_as_is();
+                }
+                if answered && !handoff.kind.resolves_itself() {
+                    break BrainReadiness::Ready;
+                }
+                polls += 1;
+                if !answered && !(handoff.kind.resolves_itself() && polls % 10 == 0) {
+                    continue;
+                }
+                match self.brain.readiness().await {
+                    Ok(BrainReadiness::Ready) => break BrainReadiness::Ready,
+                    // Ask again only if the user thought they were done, or if
+                    // the page now wants something else.
+                    Ok(BrainReadiness::NeedsUser(next)) if answered || next != handoff => {
+                        break BrainReadiness::NeedsUser(next);
+                    }
+                    Ok(BrainReadiness::NeedsUser(_)) => {}
+                    Err(err) => {
+                        self.clear_prompt(back_to);
+                        return Err(err);
+                    }
+                }
+            };
+            match next {
+                BrainReadiness::Ready => {
+                    self.clear_prompt(back_to);
+                    self.push_timeline(cycle, "brain_ready", "The brain is ready", "", json!({}));
+                    return Ok(Gate::Runnable);
+                }
+                BrainReadiness::NeedsUser(next) => handoff = next,
+            }
+        }
+    }
+
+    /// End a run that never got as far as having a world state.
+    fn end_before_start(&self, phase: EnginePhase, message: &str) {
+        self.with_state(|s| {
+            s.phase = phase;
+            s.pending_prompt = None;
+            s.error = (phase == EnginePhase::Failed).then(|| message.to_string());
+            s.finished_at = Some(Utc::now());
+        });
+        let (kind, title) = if phase == EnginePhase::Failed {
+            ("failed", "Task failed")
+        } else {
+            ("stopped", "Task stopped")
+        };
+        self.push_timeline(0, kind, title, message, json!({}));
+        self.emit("finished", None);
     }
 
     async fn gate(&self) -> Gate {
@@ -803,13 +956,102 @@ impl Engine {
                 }
             })
             .collect();
+        // Write next to the target and rename, so that a crash half-way leaves
+        // the previous checkpoint intact.
+        let write = |target: &Path| -> std::io::Result<()> {
+            let partial = target.with_extension("json.partial");
+            std::fs::write(&partial, &bytes)?;
+            std::fs::rename(&partial, target)
+        };
         let path = dir.join(format!("{safe_id}.json"));
-        if let Err(e) = std::fs::write(&path, &bytes) {
+        if let Err(e) = write(&path) {
             tracing::warn!("cannot write checkpoint {}: {e}", path.display());
             return None;
         }
-        let _ = std::fs::write(dir.join("latest.json"), &bytes);
+        let _ = write(&dir.join("latest.json"));
         Some(path)
+    }
+
+    /// Keep what a tool returned, both for the brain to read and as something
+    /// evidence can be checked against.
+    fn keep_tool_output(
+        &self,
+        action: &ComputerAction,
+        result: &ActionResult,
+        tool_output: &mut Vec<String>,
+    ) {
+        const KEEP: usize = 3;
+        let Some(text) = tool_output_text(action, result) else {
+            return;
+        };
+        self.observed().record(&text);
+        tool_output.push(text);
+        if tool_output.len() > KEEP {
+            tool_output.remove(0);
+        }
+    }
+
+    /// An authorized tab ended up on a site the user has not agreed to (a link,
+    /// a redirect). Ask, instead of leaving the agent with a dead tab.
+    async fn confirm_new_site(
+        &self,
+        world: &mut WorldState,
+        tab_id: &str,
+        cycle: u32,
+        notes: &mut Vec<String>,
+    ) -> Gate {
+        let Some((url, is_brain)) = world
+            .environment
+            .tab(tab_id)
+            .map(|t| (t.url.clone(), t.is_brain_tab))
+        else {
+            return Gate::Runnable;
+        };
+        let origin = origin_of(&url);
+        if is_brain || origin.is_empty() || world.is_authorized_tab(tab_id) {
+            return Gate::Runnable;
+        }
+        let allowed = if world.permissions.knows_origin(&origin) {
+            true
+        } else {
+            let reason = format!("the page moved to a new site ({origin}); allow Teachflow to work there?");
+            self.push_timeline(
+                cycle,
+                "approval_requested",
+                "Approval required: new site",
+                reason.clone(),
+                json!({ "origin": origin }),
+            );
+            let pending = PendingApproval::new(
+                ComputerAction::Navigate {
+                    tab_id: tab_id.to_string(),
+                    url: url.clone(),
+                },
+                "Continue on the page that just opened",
+                reason,
+                cycle,
+            );
+            let nonce = self.new_turn_nonce();
+            match self.wait_for_approval(pending, &nonce).await {
+                None => return Gate::Stop,
+                Some(response) => response.approved,
+            }
+        };
+        if allowed {
+            world::authorize_origin(world, tab_id, &url);
+            if let Some(p) = world.permissions.tab_mut(tab_id) {
+                p.authorized = true;
+            }
+            if let Some(t) = world.environment.tab_mut(tab_id) {
+                t.authorized = true;
+            }
+            world.environment.active_tab_id = Some(tab_id.to_string());
+        } else {
+            notes.push(format!(
+                "The user does not want you to work on {origin}. Tab {tab_id} is off-limits while it shows that site; use another tab."
+            ));
+        }
+        Gate::Runnable
     }
 
     // -- Observation, recovery and finalization helpers --------------------
@@ -824,6 +1066,7 @@ impl Engine {
         match self.computer.observe(Some(tab_id), ObserveMode::Compact).await {
             Ok(obs) => {
                 world.record_observation(&obs);
+                self.observed().record_observation(&obs);
                 let title = if obs.title.trim().is_empty() {
                     obs.url.clone()
                 } else {
@@ -1054,16 +1297,6 @@ impl Engine {
         }
     }
 
-    fn fail_immediately(&self, message: &str) {
-        self.with_state(|s| {
-            s.phase = EnginePhase::Failed;
-            s.error = Some(message.to_string());
-            s.finished_at = Some(Utc::now());
-        });
-        self.push_timeline(0, "failed", "Task failed", message, json!({}));
-        self.emit("finished", None);
-    }
-
     fn finalize_run(
         &self,
         world: WorldState,
@@ -1087,7 +1320,7 @@ impl Engine {
         let (kind, title, detail) = match phase {
             EnginePhase::Completed => (
                 "finished",
-                "Task completed (verified)".to_string(),
+                format!("Task finished: {}", report.status.label()),
                 final_message.clone().unwrap_or_else(|| report.summary.clone()),
             ),
             EnginePhase::Stopped => (
@@ -1152,6 +1385,10 @@ impl Engine {
         let mut final_message: Option<String> = None;
         let mut error_msg: Option<String> = None;
         let mut completion_report: Option<CompletionReport> = None;
+        // Results of the latest tools, for the brain to read in full.
+        let mut tool_output: Vec<String> = Vec::new();
+        // The brain was already asked once to back up its claims.
+        let mut claims_challenged = false;
         #[allow(unused_assignments)]
         let mut terminal: Option<EnginePhase> = None;
         #[allow(unused_assignments)]
@@ -1160,6 +1397,23 @@ impl Engine {
             self.options.context_budget,
             self.options.context_max_elements,
         );
+
+        if self.options.resume_from.is_none() && self.options.goal.trim().is_empty() {
+            self.end_before_start(EnginePhase::Failed, "no goal was provided");
+            return;
+        }
+        self.set_phase(EnginePhase::Analyzing);
+        match self.ensure_brain_ready(0).await {
+            Ok(Gate::Runnable) => {}
+            Ok(Gate::Stop) => {
+                self.end_before_start(EnginePhase::Stopped, "Stopped before the brain was ready.");
+                return;
+            }
+            Err(err) => {
+                self.end_before_start(EnginePhase::Failed, &err.to_string());
+                return;
+            }
+        }
 
         // ------------------------------------------------------------------
         // Initialization: resume from a checkpoint or start a fresh task.
@@ -1174,6 +1428,7 @@ impl Engine {
                     w.permissions.publication_budget = self.options.publication_budget;
                     w.permissions.max_actions = self.options.max_actions;
                     w.permissions.allow_outside_workspace = self.options.allow_outside_workspace;
+                    w.permissions.auto_approve_terminal = self.options.auto_approve_terminal;
                     self.computer
                         .set_allow_outside(self.options.allow_outside_workspace);
                     self.with_state(|s| {
@@ -1183,7 +1438,6 @@ impl Engine {
                         s.timeline = cp.timeline.clone();
                         s.screenshots = cp.screenshots.clone();
                         s.final_message = cp.final_message.clone();
-                        s.brain_name = cp.brain_name.clone();
                         s.phase = EnginePhase::Planning;
                         s.cycle = w.cycle;
                     });
@@ -1220,7 +1474,7 @@ impl Engine {
                     world = w;
                 }
                 Err(e) => {
-                    self.fail_immediately(&format!(
+                    self.end_before_start(EnginePhase::Failed, &format!(
                         "cannot resume checkpoint {}: {e}",
                         path.display()
                     ));
@@ -1229,11 +1483,6 @@ impl Engine {
             }
         } else {
             let raw_goal = self.options.goal.trim().to_string();
-            if raw_goal.is_empty() {
-                self.fail_immediately("no goal was provided");
-                return;
-            }
-            self.set_phase(EnginePhase::Analyzing);
             self.push_timeline(
                 0,
                 "analysis_started",
@@ -1243,8 +1492,31 @@ impl Engine {
             );
             let baseline = intent::baseline_spec(&raw_goal);
             let analysis_prompt = ctx.build_analysis_prompt(&raw_goal, &baseline);
-            let analysis = match self.brain.analyze(&raw_goal, &baseline, &analysis_prompt).await
-            {
+            let mut attempts = 0;
+            let analyzed = loop {
+                attempts += 1;
+                let work = self.brain.analyze(&raw_goal, &baseline, &analysis_prompt);
+                let gate = match self.until_stopped(work).await {
+                    None => Ok(Gate::Stop),
+                    Some(Err(BrainError::NeedsUser(handoff))) if attempts < 4 => {
+                        self.brain_handoff(handoff, 0).await
+                    }
+                    Some(result) => break result,
+                };
+                match gate {
+                    Ok(Gate::Runnable) => {}
+                    Ok(Gate::Stop) => {
+                        self.end_before_start(EnginePhase::Stopped, "Stopped while analyzing the goal.");
+                        return;
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
+            if let Err(err @ BrainError::NotConfigured(_)) = &analyzed {
+                self.end_before_start(EnginePhase::Failed, &err.to_string());
+                return;
+            }
+            let analysis = match analyzed {
                 Ok(analysis) => {
                     self.push_timeline(
                         0,
@@ -1305,6 +1577,19 @@ impl Engine {
             permissions.publication_budget = self.options.publication_budget;
             permissions.max_actions = self.options.max_actions;
             permissions.allow_outside_workspace = self.options.allow_outside_workspace;
+            permissions.auto_approve_terminal = self.options.auto_approve_terminal;
+            permissions.trusted_origins = self.options.trusted_origins.clone();
+            let named = self
+                .options
+                .initial_urls
+                .iter()
+                .map(|url| origin_of(url))
+                .chain(origins_in_text(&raw_goal));
+            for origin in named {
+                if !origin.is_empty() && !permissions.trusted_origins.contains(&origin) {
+                    permissions.trusted_origins.push(origin);
+                }
+            }
             self.computer
                 .set_allow_outside(self.options.allow_outside_workspace);
             let task_id = self.with_state(|s| s.task_id.clone());
@@ -1510,6 +1795,7 @@ impl Engine {
                 }
                 Gate::Runnable => {}
             }
+            let _ = self.save_checkpoint(&world, None);
 
             // Manual control returned: refresh tabs and re-observe before deciding.
             let stale = {
@@ -1784,14 +2070,38 @@ impl Engine {
                     recent_actions: &recent_actions,
                     capabilities: &capabilities,
                     notes: &notes,
+                    tool_output: &tool_output,
                     progress: progress_eval.as_ref(),
                 },
             );
             let _turn_nonce = self.new_turn_nonce();
-            let decision = match self.brain.decide(&prompt, &world).await {
+            let answer = match self.until_stopped(self.brain.decide(&prompt, &world)).await {
+                Some(answer) => answer,
+                None => {
+                    terminal = Some(EnginePhase::Stopped);
+                    break;
+                }
+            };
+            let decision = match answer {
                 Ok(decision) => {
                     brain_errors = 0;
                     decision
+                }
+                Err(BrainError::NeedsUser(handoff)) => {
+                    match self.brain_handoff(handoff, cycle).await {
+                        Ok(Gate::Runnable) => continue,
+                        Ok(Gate::Stop) => terminal = Some(EnginePhase::Stopped),
+                        Err(err) => {
+                            error_msg = Some(err.to_string());
+                            terminal = Some(EnginePhase::Failed);
+                        }
+                    }
+                    break;
+                }
+                Err(err @ BrainError::NotConfigured(_)) => {
+                    error_msg = Some(err.to_string());
+                    terminal = Some(EnginePhase::Failed);
+                    break;
                 }
                 Err(err) => match &err {
                     BrainError::Exhausted => {
@@ -1837,7 +2147,7 @@ impl Engine {
             };
 
             // Apply metadata updates (plan, facts, requirements, deliverables, blockers).
-            let summary = world::apply_decision_updates(&mut world, &decision);
+            let summary = world::apply_decision_updates(&mut world, &decision, &self.observed());
             world.plan.ensure_active_step();
             world.current_subgoal = world.plan.active_step().map(|s| s.id.clone());
             let tool_name = decision
@@ -1893,7 +2203,8 @@ impl Engine {
                         report.summary.clone(),
                         serde_json::to_value(&report).unwrap_or(Value::Null),
                     );
-                    if report.can_finish {
+                    let on_claims = report.status == CompletionStatus::CompleteOnClaims;
+                    if report.can_finish || (on_claims && claims_challenged) {
                         final_message = Some(message);
                         terminal = Some(EnginePhase::Completed);
                         break;
@@ -1909,6 +2220,13 @@ impl Engine {
                         detail.push_str(&format!(
                             "Missing deliverables: {}. ",
                             report.missing_deliverables.join("; ")
+                        ));
+                    }
+                    if on_claims {
+                        claims_challenged = true;
+                        detail.push_str(&format!(
+                            "Not confirmed by anything the host observed: {}. For each one, send a requirement_update whose evidence quotes the exact words from a page, file or command output between «guillemets»; look again if you must. If that is impossible, finish again and say so in the message. ",
+                            report.claimed_only.join("; ")
                         ));
                     }
                     if !report.open_blockers.is_empty() {
@@ -2178,6 +2496,10 @@ impl Engine {
                         .or_else(|| world.active_or_first_tab());
                     let prev_obs = target_tab.as_ref().and_then(|t| obs_cache.get(t)).cloned();
                     let mut opened_tab_id: Option<String> = None;
+                    let was_authorized = target_tab
+                        .as_deref()
+                        .map(|t| world.is_authorized_tab(t))
+                        .unwrap_or(false);
 
                     let outcome = if let ComputerAction::Observe { tab_id, .. } = &action {
                         let resolved = tab_id.clone().or_else(|| world.active_or_first_tab());
@@ -2223,7 +2545,11 @@ impl Engine {
                             .set_allow_outside(world.permissions.allow_outside_workspace);
                         match self.computer.execute(&action).await {
                             Ok(res) if res.ok => ExecOutcome::Success(res),
-                            Ok(res) => ExecOutcome::Failure(res.summary),
+                            Ok(res) => {
+                                // A failing build explains itself in its output.
+                                self.keep_tool_output(&action, &res, &mut tool_output);
+                                ExecOutcome::Failure(res.summary)
+                            }
                             Err(e) => ExecOutcome::Failure(e.to_string()),
                         }
                     };
@@ -2320,7 +2646,7 @@ impl Engine {
                         }
                     }
 
-                    extract_host_notes(&action, &result, &mut notes);
+                    self.keep_tool_output(&action, &result, &mut tool_output);
 
                     // Action-specific environment updates.
                     let mut opened_obs: Option<Observation> = None;
@@ -2442,6 +2768,14 @@ impl Engine {
                                 obs_cache.retain(|k, _| live.contains(k));
                             }
                             Err(e) => notes.push(format!("Tab sync after {tool} failed: {e}")),
+                        }
+                        if let Some(tab_id) = target_tab.as_deref().filter(|_| was_authorized) {
+                            if let Gate::Stop =
+                                self.confirm_new_site(&mut world, tab_id, cycle, &mut notes).await
+                            {
+                                terminal = Some(EnginePhase::Stopped);
+                                break;
+                            }
                         }
                     }
 
@@ -2706,7 +3040,10 @@ fn decision_detail_text(decision: &BrainDecision, summary: &WorldUpdateSummary) 
     }
 }
 
-fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mut Vec<String>) {
+/// The readable part of a tool result, if it has one. The context manager
+/// decides how much of it fits into the next prompt.
+fn tool_output_text(action: &ComputerAction, result: &ActionResult) -> Option<String> {
+    let mut notes: Vec<String> = Vec::new();
     let data = &result.data;
     let clip = |text: &str, max: usize| -> String {
         let t = text.trim();
@@ -2714,7 +3051,7 @@ fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mu
             t.to_string()
         } else {
             let mut out: String = t.chars().take(max).collect();
-            out.push_str("… [truncated]");
+            out.push_str("… [cut here; read the rest in parts, for example with sed -n]");
             out
         }
     };
@@ -2724,7 +3061,7 @@ fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mu
                 notes.push(format!(
                     "Content of {path} ({} chars):\n{}",
                     content.chars().count(),
-                    clip(content, 6_000)
+                    clip(content, 40_000)
                 ));
             }
         }
@@ -2733,7 +3070,7 @@ fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mu
                 notes.push(format!(
                     "Extracted text ({} chars):\n{}",
                     text.chars().count(),
-                    clip(text, 5_000)
+                    clip(text, 20_000)
                 ));
             }
         }
@@ -2793,10 +3130,10 @@ fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mu
                 if running { ", running" } else { "" }
             );
             if !stdout.trim().is_empty() {
-                text.push_str(&format!("stdout:\n{}\n", clip(stdout, 4_000)));
+                text.push_str(&format!("stdout:\n{}\n", clip(stdout, 20_000)));
             }
             if !stderr.trim().is_empty() {
-                text.push_str(&format!("stderr:\n{}\n", clip(stderr, 2_000)));
+                text.push_str(&format!("stderr:\n{}\n", clip(stderr, 12_000)));
             }
             notes.push(text);
         }
@@ -2831,6 +3168,7 @@ fn extract_host_notes(action: &ComputerAction, result: &ActionResult, notes: &mu
         }
         _ => {}
     }
+    notes.pop()
 }
 
 fn human_blocker_message(blocker: &Blocker) -> String {
@@ -2907,12 +3245,10 @@ fn is_brain_tab_info(info: &TabInfo, options: &EngineOptions) -> bool {
             return true;
         }
     }
-    let url = info.url.to_lowercase();
     options
         .brain_url_markers
         .iter()
-        .filter(|m| !m.trim().is_empty())
-        .any(|marker| url.contains(&marker.trim().to_lowercase()))
+        .any(|marker| url_matches_marker(&info.url, marker))
 }
 
 fn sync_tabs(
@@ -2950,7 +3286,8 @@ fn sync_tabs(
             }
         } else {
             let origin = origin_of(&info.url);
-            let authorized = authorize_untracked && !is_brain;
+            let named = options.initial_tab_ids.contains(&info.id);
+            let authorized = (authorize_untracked || named) && !is_brain;
             world.permissions.tabs.push(TabPermission {
                 tab_id: info.id.clone(),
                 name: info.title.clone(),

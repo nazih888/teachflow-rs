@@ -1,9 +1,7 @@
-//! Brain providers that talk to real models.
+//! Brain providers without a browser.
 //!
 //!  - [`HttpBrain`] — any OpenAI-compatible `/chat/completions` endpoint.
-//!  - [`ChatBrain`] — experimental: drives a web chat UI (ChatGPT, Gemini,
-//!    Claude, DeepSeek or a generic chat page) in an authorized Chrome tab
-//!    through raw CDP, without any API key.
+//!  - The web chat brain lives in [`crate::chat_brain`].
 //!  - [`DemoBrain`] — deterministic world-aware brain used by the offline demo
 //!    and mock mode; it inspects the world state on every turn so it works with
 //!    any goal and with the in-memory `MockComputer`.
@@ -11,9 +9,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use teachflow_computer::BrowserAdapter;
+use std::time::Duration;
 use teachflow_core::intent::baseline_plan;
 use teachflow_core::protocol;
 use teachflow_core::provider::{BrainError, BrainProvider};
@@ -254,357 +250,6 @@ impl BrainProvider for HttpBrain {
 }
 
 // ---------------------------------------------------------------------------
-// ChatBrain — experimental, drives a web chat UI through CDP
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatSelectors {
-    pub input: String,
-    pub response: String,
-    pub send: String,
-    pub busy: String,
-}
-
-/// Selectors mirror the legacy desktop app's `chat-bridge.ts`.
-pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-        .unwrap_or_default();
-    match host.as_str() {
-        "chatgpt.com" | "chat.openai.com" => ChatSelectors {
-            input: r#"[data-composer-markdown][contenteditable="true"],#prompt-textarea"#.into(),
-            response: r#"[data-content-search-unit-key$=":assistant"],[data-message-author-role="assistant"]"#.into(),
-            send: r#"form button[type="submit"][aria-label="Send"],[data-testid="send-button"],button[aria-label*="Send" i],button[aria-label*="Submit" i]"#.into(),
-            busy: r#"[data-testid="stop-button"],button[aria-label*="Stop"]"#.into(),
-        },
-        "gemini.google.com" => ChatSelectors {
-            input: r#"rich-textarea [contenteditable="true"]"#.into(),
-            response: "model-response .model-response-text".into(),
-            send: "button.send-button".into(),
-            busy: r#"button[aria-label="Stop response"]"#.into(),
-        },
-        "claude.ai" => ChatSelectors {
-            input: r#"[contenteditable="true"]"#.into(),
-            response: ".font-claude-message".into(),
-            send: r#"button[aria-label*="Send Message"]"#.into(),
-            busy: r#"button[aria-label*="Stop"]"#.into(),
-        },
-        "chat.deepseek.com" => ChatSelectors {
-            input: "textarea".into(),
-            response: ".ds-markdown:not(.ds-think-content .ds-markdown)".into(),
-            send: r#"button[type="submit"], [role="button"][aria-label*="Send" i]"#.into(),
-            busy: r#"[aria-label*="Stop" i], [aria-label*="停止"], [aria-label*="إيقاف"]"#.into(),
-        },
-        _ => ChatSelectors {
-            input: r#"textarea, [contenteditable]:not([contenteditable="false"])"#.into(),
-            response: r#"[data-message-author-role="assistant"],[data-role="assistant"],[data-author="assistant"],.assistant-message,.ds-markdown,.markdown,.prose"#.into(),
-            send: r#"button[aria-label*="Send" i], button[aria-label*="Submit" i], button[title*="Send" i]"#.into(),
-            busy: r#"button[aria-label*="Stop" i], button[title*="Stop" i]"#.into(),
-        },
-    }
-}
-
-fn looks_like_chat_problem(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    [
-        "too frequent",
-        "too many messages",
-        "too many requests",
-        "rate limit",
-        "rate-limit",
-        "try again later",
-        "stream error",
-        "network error",
-        "something went wrong",
-        "طلبات كثيرة",
-        "رسائل كثيرة",
-        "请求过于频繁",
-        "حدث خطأ",
-        "خطأ في البث",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn visible_helper() -> &'static str {
-    "const __v = (e) => !!(e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && !e.closest('[aria-hidden=\"true\"]'));"
-}
-
-fn read_state_js(selectors: &ChatSelectors) -> String {
-    let response = serde_json::to_string(&selectors.response).unwrap_or_else(|_| "\"\"".into());
-    let busy = serde_json::to_string(&selectors.busy).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(" const q = (s) => { try { return Array.from(document.querySelectorAll(s)).filter(__v); } catch (e) { return []; } };");
-    js.push_str(&format!(" const responses = q({response});"));
-    js.push_str(" const last = responses.length ? responses[responses.length - 1] : null;");
-    js.push_str(" const text = last ? String(last.innerText || last.textContent || '').trim() : '';");
-    js.push_str(&format!(" const busy = q({busy}).length > 0;"));
-    js.push_str(" const body = String(document.body ? (document.body.innerText || '') : '');");
-    js.push_str(" const m = body.match(/messages? too frequent|too many (?:messages|requests)|rate.?limit|try again later|stream error|network error|something went wrong|طلبات كثيرة|رسائل كثيرة|请求过于频繁|حدث خطأ|خطأ في البث/i);");
-    js.push_str(" return { count: responses.length, text: text, busy: busy, notice: m ? m[0] : '' }; })()");
-    js
-}
-
-fn focus_input_js(input_selector: &str) -> String {
-    let input = serde_json::to_string(input_selector).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(&format!(" let el = null; try {{ el = Array.from(document.querySelectorAll({input})).find(__v); }} catch (e) {{}}"));
-    js.push_str(" if (!el) return false;");
-    js.push_str(" el.focus();");
-    js.push_str(" if ('value' in el && typeof el.select === 'function') { try { el.select(); } catch (e) {} }");
-    js.push_str(" else { try { const r = document.createRange(); r.selectNodeContents(el); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); } catch (e) {} }");
-    js.push_str(" return true; })()");
-    js
-}
-
-fn click_send_js(send_selector: &str) -> String {
-    let send = serde_json::to_string(send_selector).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(&format!(" let buttons = []; try {{ buttons = Array.from(document.querySelectorAll({send})).filter(__v); }} catch (e) {{}}"));
-    js.push_str(" const b = buttons.find((x) => !x.disabled && x.getAttribute('aria-disabled') !== 'true');");
-    js.push_str(" if (!b) return false; b.click(); return true; })()");
-    js
-}
-
-#[derive(Debug, Clone, Default)]
-struct ChatReadState {
-    count: usize,
-    text: String,
-    busy: bool,
-    notice: String,
-}
-
-impl ChatReadState {
-    fn from_value(value: &Value) -> Result<Self, String> {
-        if !value.is_object() {
-            return Err(format!("unexpected chat state value: {}", clip(&value.to_string(), 120)));
-        }
-        Ok(Self {
-            count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            text: value.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            busy: value.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
-            notice: value.get("notice").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        })
-    }
-}
-
-pub struct ChatBrain {
-    browser: Arc<BrowserAdapter>,
-    tab_id: String,
-    selectors: ChatSelectors,
-    timeout: Duration,
-    name: String,
-}
-
-impl ChatBrain {
-    pub fn new(
-        browser: Arc<BrowserAdapter>,
-        tab_id: impl Into<String>,
-        page_url: &str,
-        timeout: Duration,
-    ) -> Self {
-        Self {
-            browser,
-            tab_id: tab_id.into(),
-            selectors: chat_selectors_for_url(page_url),
-            timeout,
-            name: "chat:web-ui".to_string(),
-        }
-    }
-
-    async fn read_state(&self) -> Result<ChatReadState, BrainError> {
-        let value = self
-            .browser
-            .evaluate(&self.tab_id, &read_state_js(&self.selectors))
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot read chat state: {e}")))?;
-        ChatReadState::from_value(&value).map_err(BrainError::InvalidResponse)
-    }
-
-    async fn wait_until_idle(&self, mut state: ChatReadState) -> Result<ChatReadState, BrainError> {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        while state.busy && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            state = self.read_state().await?;
-        }
-        if state.busy {
-            return Err(BrainError::Request(
-                "the chat page is still generating a previous response; wait for it to finish".into(),
-            ));
-        }
-        Ok(state)
-    }
-
-    async fn send_and_read(&self, prompt: &str) -> Result<String, BrainError> {
-        let baseline = self.wait_until_idle(self.read_state().await?).await?;
-
-        // Focus and select the composer, then insert the prompt as real text input.
-        let focused = self
-            .browser
-            .evaluate(&self.tab_id, &focus_input_js(&self.selectors.input))
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot focus the chat input: {e}")))?;
-        if focused.as_bool() != Some(true) {
-            return Err(BrainError::Request(
-                "could not find a visible chat input box in the brain tab (sign in or open a conversation first)".into(),
-            ));
-        }
-        self.browser
-            .call_cdp(
-                &self.tab_id,
-                "Input.insertText",
-                json!({ "text": prompt }),
-            )
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot type into the chat input: {e}")))?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let clicked = self
-            .browser
-            .evaluate(&self.tab_id, &click_send_js(&self.selectors.send))
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot press the chat send button: {e}")))?;
-        if clicked.as_bool() != Some(true) {
-            // Fallback for editors that send on Enter (e.g. DeepSeek).
-            let _ = self
-                .browser
-                .call_cdp(
-                    &self.tab_id,
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyDown", "key": "Enter", "code": "Enter",
-                        "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"
-                    }),
-                )
-                .await;
-            let _ = self
-                .browser
-                .call_cdp(
-                    &self.tab_id,
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                )
-                .await;
-        }
-
-        let started = Instant::now();
-        let mut last_text = String::new();
-        let mut stable_polls = 0u32;
-        let mut problem_polls = 0u32;
-        loop {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            let state = match self.read_state().await {
-                Ok(state) => state,
-                Err(_) if started.elapsed() < self.timeout => continue,
-                Err(err) => return Err(err),
-            };
-            let changed = state.count > baseline.count
-                || (!state.text.is_empty() && state.text != baseline.text);
-            if !changed {
-                if looks_like_chat_problem(&state.notice) {
-                    problem_polls += 1;
-                    if problem_polls >= 3 {
-                        return Err(BrainError::Request(format!(
-                            "chat UI reported a problem: {}",
-                            clip(&state.notice, 160)
-                        )));
-                    }
-                }
-                if started.elapsed() >= self.timeout {
-                    let suffix = if state.notice.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (page notice: {})", clip(&state.notice, 160))
-                    };
-                    return Err(BrainError::Request(format!(
-                        "no reply appeared in the chat page within {}s{suffix}",
-                        self.timeout.as_secs()
-                    )));
-                }
-                continue;
-            }
-            if state.busy || state.text.is_empty() {
-                stable_polls = 0;
-                last_text = state.text;
-                if started.elapsed() >= self.timeout {
-                    return Err(BrainError::Request(format!(
-                        "the chat reply did not finish within {}s",
-                        self.timeout.as_secs()
-                    )));
-                }
-                continue;
-            }
-            if state.text == last_text {
-                stable_polls += 1;
-            } else {
-                last_text = state.text.clone();
-                stable_polls = 0;
-            }
-            if stable_polls >= 2 {
-                return Ok(last_text);
-            }
-            if started.elapsed() >= self.timeout {
-                return Err(BrainError::Request(format!(
-                    "the chat reply did not stabilize within {}s",
-                    self.timeout.as_secs()
-                )));
-            }
-        }
-    }
-
-    async fn ask_json<T>(
-        &self,
-        prompt: &str,
-        parse: impl Fn(&str) -> Result<T, String>,
-    ) -> Result<T, BrainError> {
-        let reply = self.send_and_read(prompt).await?;
-        match parse(&reply) {
-            Ok(value) => Ok(value),
-            Err(first_error) => {
-                tracing::warn!(error = %first_error, "chat reply failed to parse; retrying once with a repair instruction");
-                let repair = format!(
-                    "Your previous reply could not be used: {first_error}. Reply again with ONLY the single valid JSON object required by the instructions above — no markdown fences and no commentary."
-                );
-                let second = self.send_and_read(&repair).await?;
-                parse(&second).map_err(|err| {
-                    BrainError::InvalidResponse(format!(
-                        "chat reply was still invalid after one repair attempt: {err}"
-                    ))
-                })
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl BrainProvider for ChatBrain {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    async fn analyze(
-        &self,
-        _raw_goal: &str,
-        _baseline: &TaskSpec,
-        prompt: &str,
-    ) -> Result<GoalAnalysis, BrainError> {
-        self.ask_json(prompt, protocol::parse_goal_analysis).await
-    }
-
-    async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
-        self.ask_json(prompt, |text| protocol::parse_decision(text, world))
-            .await
-    }
-}
-
-// ---------------------------------------------------------------------------
 // DemoBrain — deterministic, world-aware, offline
 // ---------------------------------------------------------------------------
 
@@ -619,6 +264,8 @@ pub struct DemoBrain {
 }
 
 impl DemoBrain {
+    pub const SHOP_ORIGIN: &'static str = "https://shop.example";
+
     pub fn new() -> Self {
         Self {
             name: "demo".to_string(),
@@ -865,7 +512,7 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use teachflow_core::intent::baseline_spec;
     use teachflow_core::world;
 
@@ -906,23 +553,6 @@ mod tests {
         let legacy = json!({"choices": [{"text": "legacy"}]});
         assert_eq!(extract_chat_content(&legacy).unwrap(), "legacy");
         assert!(extract_chat_content(&json!({"choices": []})).is_err());
-    }
-
-    #[test]
-    fn chat_selectors_cover_known_hosts_and_fallback() {
-        assert!(chat_selectors_for_url("https://chatgpt.com/c/1").input.contains("prompt-textarea"));
-        assert!(chat_selectors_for_url("https://gemini.google.com/app").input.contains("rich-textarea"));
-        assert!(chat_selectors_for_url("https://claude.ai/chat/1").response.contains("font-claude-message"));
-        assert!(chat_selectors_for_url("https://chat.deepseek.com/").response.contains("ds-markdown"));
-        assert!(chat_selectors_for_url("https://chat.example.org/").input.contains("textarea"));
-    }
-
-    #[test]
-    fn rate_limit_and_problem_markers_are_detected() {
-        assert!(looks_like_chat_problem("Too many requests, try again later"));
-        assert!(looks_like_chat_problem("Rate limit exceeded"));
-        assert!(looks_like_chat_problem("حدث خطأ أثناء التوليد"));
-        assert!(!looks_like_chat_problem("Here is the JSON you asked for"));
     }
 
     const ANALYSIS_JSON: &str = r#"{
@@ -1144,7 +774,7 @@ mod tests {
         assert!(!d3.facts.is_empty());
 
         // Engine applies the metadata; now the demo finishes.
-        world::apply_decision_updates(&mut world, &d3);
+        world::apply_decision_updates(&mut world, &d3, &world::ObservedLog::default());
         let d4 = brain.decide("", &world).await.unwrap();
         assert!(matches!(d4.action, Some(ComputerAction::Finish { .. })));
         let message = match d4.action.unwrap() {
@@ -1152,6 +782,9 @@ mod tests {
             _ => unreachable!(),
         };
         let report = teachflow_core::completion::evaluate_completion(&world, true, Some(&message), None);
-        assert!(report.can_finish, "demo should satisfy completion: {:?}", report.limitations);
+        // The demo invents its shop data. It fills in every requirement, but none
+        // of it was observed, so it must not pass as verified.
+        assert!(report.unsatisfied_requirements.is_empty() && report.missing_deliverables.is_empty());
+        assert_eq!(report.status, teachflow_core::completion::CompletionStatus::Unverified);
     }
 }

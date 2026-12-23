@@ -14,6 +14,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # Fail instead of skipping when these are missing.
+  TEACHFLOW_REQUIRE_CHROME: "1"
+  TEACHFLOW_REQUIRE_SANDBOX: "1"
 
 jobs:
   test:
@@ -23,6 +26,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build
         run: bash scripts/ci-run.sh build cargo test --locked --no-run -p teachflow-core -p teachflow-computer -p teachflow-app
       - name: Test
