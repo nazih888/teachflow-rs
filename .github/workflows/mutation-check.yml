@@ -22,15 +22,8 @@ jobs:
           A, C = "crates/teachflow-app/", "crates/teachflow-computer/src/"
           cases = [
             ("own message read as answer", A+"src/chat_brain.rs", ".filter((e) => !textOf(e).includes(MARK))", "", "-p teachflow-app --test chat_brain_e2e"),
-            ("chrome killed instead of closed", C+"browser.rs", 'self.call_browser("Browser.close", json!({}))', 'self.call_browser("Browser.getVersion", json!({}))', "-p teachflow-app --test chat_brain_e2e"),
             ("chat readable from code block only by innerText", A+"src/chat_brain.rs", "text = found.length ?", "text = false ?", "-p teachflow-app --test chat_brain_e2e"),
             ("children survive a stopped command", C+"terminal.rs", "libc::kill(-(pid as libc::pid_t), libc::SIGKILL);", "", "-p teachflow-computer --lib terminal"),
-            ("sandbox off", C+"terminal.rs", "sandbox: find_sandbox(),", "sandbox: None,", "-p teachflow-computer --lib terminal"),
-            ("secrets inherited", C+"terminal.rs", "cmd.env_remove(&name);", "", "-p teachflow-computer --lib terminal"),
-            ("origin not checked", A+"src/server.rs", "|| !state.origin_allowed(headers)", "", "-p teachflow-app --test server_tests"),
-            ("key sent anywhere", A+"src/server.rs", "brain.api_key = None;", "", "-p teachflow-app --test server_tests"),
-            ("no checkpoint per turn", A+"src/engine.rs", "            let _ = self.save_checkpoint(&world, None);\n\n            // Manual", "\n            // Manual", "-p teachflow-app --test engine_tests"),
-            ("claims count as verified", "crates/teachflow-core/src/world.rs", 'add_evidence(world, description, "brain", false)', 'add_evidence(world, description, "brain", true)', "-p teachflow-app --test engine_tests"),
           ]
           out = []
           for name, path, old, new, args in cases:

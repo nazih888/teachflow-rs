@@ -1,8 +1,8 @@
 //! A whole task with a web chat as the brain, in a real Chrome.
 //!
 //! The chat is a small local site that behaves like the real ones: a sign-in
-//! page, a rich-text message box, a stop button while it writes, and an answer
-//! that arrives in pieces. The test plays the user who signs in.
+//! page, a rich-text message box, a pause before it writes, a stop button while
+//! it does, and an answer that arrives in pieces with small talk around it. The test plays the user who signs in.
 //!
 //! Without Chrome the test is skipped, unless TEACHFLOW_REQUIRE_CHROME is set.
 
@@ -50,6 +50,9 @@ const CHAT_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Test Chat
     mine.className = 'markdown';
     mine.textContent = text;
     $('log').append(mine);
+    // At first the chat only thinks: the message is there, and nothing shows
+    // that an answer is coming.
+    if (document.querySelectorAll('.markdown').length < 4) await sleep(2600);
     $('stop').style.display = 'inline';
     const reply = await (await fetch('/reply', { method: 'POST', body: text })).text();
     const answer = document.createElement('div');
@@ -57,6 +60,7 @@ const CHAT_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Test Chat
     $('log').append(answer);
     let target = answer;
     if (reply.trim().startsWith('{')) {
+      answer.append('Here is the {JSON} you asked for:');
       const pre = document.createElement('pre');
       const label = document.createElement('span');
       label.textContent = 'json';

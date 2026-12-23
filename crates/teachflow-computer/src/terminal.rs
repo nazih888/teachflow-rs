@@ -540,7 +540,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_command_stops_what_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let terminal = TerminalManager::new(dir.path());
+        // The sandbox would clean up by itself; this is about running without.
+        let terminal = TerminalManager {
+            sandbox: None,
+            ..TerminalManager::new(dir.path())
+        };
         let marker = dir.path().join("late.txt");
         // The shell ends at its limit, but its background child would go on.
         terminal
