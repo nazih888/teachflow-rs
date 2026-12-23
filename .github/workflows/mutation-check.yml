@@ -37,3 +37,7 @@ jobs:
           print("::notice title=mutations::" + "%0A".join(out))
           PY
           python3 /tmp/m.py
+          for i in 1 2 3; do
+            cargo test --locked -p teachflow-app --test chat_brain_e2e -- --nocapture > /tmp/o.txt 2>&1 || true
+            python3 -c "print('::notice title=timing $i::' + '%0A'.join(l.strip()[:90] for l in open('/tmp/o.txt') if 'TIMING' in l or 'test result' in l))"
+          done
