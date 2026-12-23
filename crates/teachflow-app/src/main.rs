@@ -299,9 +299,9 @@ fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
-            match line {
-                Ok(line) if tx.send(line).is_ok() => {}
-                _ => break,
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
             }
         }
     });
