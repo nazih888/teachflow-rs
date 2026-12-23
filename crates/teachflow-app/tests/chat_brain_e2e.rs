@@ -267,7 +267,7 @@ async fn a_signed_in_chat_runs_a_task_from_start_to_finish() {
     let snap = wait_for(&engine, "end of the task", |s| s.phase == EnginePhase::Completed).await;
     assert_eq!(snap.final_message.as_deref(), Some("Monitor A costs $249."));
     assert_eq!(snap.completion.as_ref().unwrap().status, CompletionStatus::VerifiedComplete);
-    let world = snap.world.clone().unwrap();
+    let world = snap.world.unwrap();
     assert_eq!(world.permissions.total_actions, 2, "one open_tab and one click");
     let tab = world.permissions.tab(&chat_tab).expect("the chat window is listed");
     assert!(tab.is_brain_tab && !tab.authorized);
@@ -277,12 +277,6 @@ async fn a_signed_in_chat_runs_a_task_from_start_to_finish() {
     let with_rules = messages.iter().filter(|m| m.contains("DECISION SCHEMA")).count();
     assert_eq!(with_rules, 1, "the rules are sent once per conversation");
     assert!(messages[3].contains("could not be used"), "{}", messages[3]);
-
-    let started = snap.timeline[0].at;
-    for event in &snap.timeline {
-        let at = (event.at - started).num_milliseconds();
-        println!("TIMING {at:>6} ms  {}: {}", event.kind, event.title);
-    }
 
     // The engine closes Chrome. The next start must still be signed in.
     run.await.unwrap();

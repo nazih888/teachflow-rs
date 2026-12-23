@@ -36,6 +36,15 @@ if results:
     failed = sum(int(m.group(1)) for l in results if (m := re.search(r"(\d+) failed", l)))
     emit("notice", label, "\n".join([f"{passed} passed, {failed} failed"] + per_binary))
 
+# Compiler warnings, with the place they point at.
+warnings = [
+    f"{l} ({lines[i + 1].strip()})"
+    for i, l in enumerate(lines[:-1])
+    if l.startswith("warning: ") and lines[i + 1].strip().startswith("-->") and "Cargo.toml" not in lines[i + 1]
+]
+if warnings:
+    emit("warning", f"{label}: {len(warnings)} compiler warning(s)", "\n".join(warnings)[:3500])
+
 if status:
     noise = re.compile(r"^\s*(Compiling|Downloading|Downloaded|Updating|Locking|Checking|Running|Finished|Doc-tests)\b|^test .* \.\.\. ok$")
     kept = [l for l in lines if not noise.match(l)]
