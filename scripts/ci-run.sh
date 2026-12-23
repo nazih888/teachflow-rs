@@ -22,11 +22,19 @@ def emit(kind, title, text):
     text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
     print(f"::{kind} title={title}::{text}")
 
+# "Running tests/x.rs (target/...)" names the binary its "test result" follows.
+name, per_binary = "?", []
+for l in lines:
+    if m := re.match(r"\s*Running (?:unittests )?(\S+) \(\S*?([\w-]+)-[0-9a-f]{16}\)", l):
+        name = f"{m.group(2)} {m.group(1)}"
+    elif m := re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored.*finished in (\S+)", l):
+        per_binary.append(f"{name}: {m.group(1)} passed, {m.group(2)} failed, {m.group(3)} ignored in {m.group(4)}")
+
 results = [l for l in lines if l.startswith("test result:")]
 if results:
     passed = sum(int(m.group(1)) for l in results if (m := re.search(r"(\d+) passed", l)))
     failed = sum(int(m.group(1)) for l in results if (m := re.search(r"(\d+) failed", l)))
-    emit("notice", label, f"{passed} passed, {failed} failed")
+    emit("notice", label, "\n".join([f"{passed} passed, {failed} failed"] + per_binary))
 
 if status:
     noise = re.compile(r"^\s*(Compiling|Downloading|Downloaded|Updating|Locking|Checking|Running|Finished|Doc-tests)\b|^test .* \.\.\. ok$")

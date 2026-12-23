@@ -317,7 +317,7 @@ fn run() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("cannot read local address: {e}"))?;
     let base_url = format!("http://127.0.0.1:{}", local_addr.port());
     let ui_url = state.ui_url(&base_url);
-    let app = router(state);
+    let app = router(state.clone());
     tokio_rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!(error = %e, "local Teachflow server stopped");
@@ -346,6 +346,7 @@ fn run() -> anyhow::Result<()> {
     // With the slash: "http://127.0.0.1:41" is also how "http://127.0.0.1:4173"
     // and "http://127.0.0.1:41@other.site" begin.
     let nav_base = format!("{base_url}/");
+    let own_base = base_url.clone();
     let smoke_test = cli.smoke_test;
     let mut builder = WebViewBuilder::new()
         .with_url(&ui_url)
@@ -357,8 +358,14 @@ fn run() -> anyhow::Result<()> {
             url.starts_with(&nav_base) || url == "about:blank"
         })
         // target="_blank" links (screenshots, artifacts) open in the system browser.
-        .with_new_window_req_handler(|url, _features| {
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        .with_new_window_req_handler(move |url, _features| {
+            // The system browser does not share this window's access cookie.
+            let link = match url.strip_prefix(&own_base).filter(|path| path.starts_with('/')) {
+                Some(path) => state.link_to(&own_base, path),
+                None if url.starts_with("http://") || url.starts_with("https://") => url,
+                None => return NewWindowResponse::Deny,
+            };
+            let _ = std::process::Command::new("xdg-open").arg(&link).spawn();
             NewWindowResponse::Deny
         });
     if smoke_test {

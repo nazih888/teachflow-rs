@@ -104,6 +104,13 @@ impl AppState {
         format!("{}/?token={}", base.trim_end_matches('/'), self.token)
     }
 
+    /// A link that opens one page of this server in a browser that has not
+    /// been here before.
+    pub fn link_to(&self, base: &str, path: &str) -> String {
+        let next: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        format!("{}&next={next}", self.ui_url(base))
+    }
+
     fn host_allowed(&self, headers: &HeaderMap) -> bool {
         let Some(allowed) = &self.allowed_hosts else {
             return true;
@@ -265,11 +272,17 @@ async fn index(
             // Swap the token in the address for a cookie, so that it does not
             // stay in the history or in a screenshot.
             let cookie = format!("{TOKEN_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict");
+            let next = query
+                .get("next")
+                .filter(|n| n.starts_with("/api/files?") || n.starts_with("/api/screenshots/"))
+                .filter(|n| HeaderValue::from_str(n).is_ok())
+                .cloned()
+                .unwrap_or_else(|| "/".to_string());
             return (
                 StatusCode::SEE_OTHER,
                 [
                     (header::SET_COOKIE, cookie),
-                    (header::LOCATION, "/".to_string()),
+                    (header::LOCATION, next),
                     (header::CACHE_CONTROL, "no-store".to_string()),
                 ],
             )

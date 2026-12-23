@@ -1,0 +1,48 @@
+# Temporary: break one thing at a time and make sure a test notices.
+name: Mutation check
+on: push
+permissions:
+  contents: read
+jobs:
+  mutate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEACHFLOW_REQUIRE_CHROME: "1"
+      TEACHFLOW_REQUIRE_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: |
+          cat > /tmp/m.py <<'PY'
+          import subprocess
+          A, C = "crates/teachflow-app/", "crates/teachflow-computer/src/"
+          cases = [
+            ("own message read as answer", A+"src/chat_brain.rs", ".filter((e) => !textOf(e).includes(MARK))", "", "-p teachflow-app --test chat_brain_e2e"),
+            ("chrome killed instead of closed", C+"browser.rs", 'self.call_browser("Browser.close", json!({}))', 'self.call_browser("Browser.getVersion", json!({}))', "-p teachflow-app --test chat_brain_e2e"),
+            ("chat readable from code block only by innerText", A+"src/chat_brain.rs", "text = found.length ?", "text = false ?", "-p teachflow-app --test chat_brain_e2e"),
+            ("children survive a stopped command", C+"terminal.rs", "libc::kill(-(pid as libc::pid_t), libc::SIGKILL);", "", "-p teachflow-computer --lib terminal"),
+            ("sandbox off", C+"terminal.rs", "sandbox: find_sandbox(),", "sandbox: None,", "-p teachflow-computer --lib terminal"),
+            ("secrets inherited", C+"terminal.rs", "cmd.env_remove(&name);", "", "-p teachflow-computer --lib terminal"),
+            ("origin not checked", A+"src/server.rs", "|| !state.origin_allowed(headers)", "", "-p teachflow-app --test server_tests"),
+            ("key sent anywhere", A+"src/server.rs", "brain.api_key = None;", "", "-p teachflow-app --test server_tests"),
+            ("no checkpoint per turn", A+"src/engine.rs", "            let _ = self.save_checkpoint(&world, None);\n\n            // Manual", "\n            // Manual", "-p teachflow-app --test engine_tests"),
+            ("claims count as verified", "crates/teachflow-core/src/world.rs", 'add_evidence(world, description, "brain", false)', 'add_evidence(world, description, "brain", true)', "-p teachflow-app --test engine_tests"),
+          ]
+          out = []
+          for name, path, old, new, args in cases:
+              src = open(path).read()
+              assert src.count(old) == 1, (name, src.count(old))
+              open(path, "w").write(src.replace(old, new))
+              r = subprocess.run(["cargo", "test", "--locked"] + args.split(), capture_output=True, text=True)
+              text = r.stdout + r.stderr
+              failed = [l.split()[1] for l in text.splitlines() if l.startswith("test ") and l.endswith("FAILED")]
+              out.append(f"{'CAUGHT' if failed else 'MISSED' if r.returncode == 0 else 'NO COMPILE'}: {name} -> {', '.join(failed)}")
+              open(path, "w").write(src)
+              print(out[-1], flush=True)
+          print("::notice title=mutations::" + "%0A".join(out))
+          PY
+          python3 /tmp/m.py

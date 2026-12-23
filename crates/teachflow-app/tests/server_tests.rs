@@ -98,6 +98,17 @@ async fn the_api_needs_the_token_and_the_link_provides_it() {
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.text().await.unwrap().contains("goalInput"));
     assert_eq!(server.get("/api/state", &[("cookie", pair)]).await.status(), StatusCode::OK);
+
+    // A result opened in another browser gets there through the same door, but
+    // the door leads nowhere else.
+    let link = server.state.link_to(&server.base, "/api/files?path=a%20b.md");
+    let opened = server.client.get(&link).send().await.unwrap();
+    assert_eq!(opened.headers()["location"], "/api/files?path=a%20b.md");
+    for elsewhere in ["//evil.example/", "https://evil.example/", "/api/control/stop"] {
+        let link = server.state.link_to(&server.base, elsewhere);
+        let opened = server.client.get(&link).send().await.unwrap();
+        assert_eq!(opened.headers()["location"], "/", "{elsewhere}");
+    }
 }
 
 #[tokio::test]
