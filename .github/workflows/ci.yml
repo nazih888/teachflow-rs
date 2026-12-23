@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: Core, engine and server
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: bash scripts/ci-run.sh build cargo test --locked --no-run -p teachflow-core -p teachflow-computer -p teachflow-app
+      - name: Test
+        run: bash scripts/ci-run.sh test cargo test --locked --no-fail-fast -p teachflow-core -p teachflow-computer -p teachflow-app
+
+  desktop:
+    name: Desktop window
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GTK and WebKit headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+      - name: Check
+        run: bash scripts/ci-run.sh check cargo check --locked -p teachflow-desktop

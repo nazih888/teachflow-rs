@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run a command in CI and surface its result as GitHub annotations, so the
+# errors are readable on the run page without opening the raw log.
+#
+#   scripts/ci-run.sh <label> <command...>
+set -uo pipefail
+
+label="$1"
+shift
+log="$(mktemp)"
+
+"$@" 2>&1 | tee "$log"
+status=${PIPESTATUS[0]}
+
+python3 - "$label" "$status" "$log" <<'PY'
+import re, sys
+
+label, status, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+
+def emit(kind, title, text):
+    text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::{kind} title={title}::{text}")
+
+results = [l for l in lines if l.startswith("test result:")]
+if results:
+    passed = sum(int(m.group(1)) for l in results if (m := re.search(r"(\d+) passed", l)))
+    failed = sum(int(m.group(1)) for l in results if (m := re.search(r"(\d+) failed", l)))
+    emit("notice", label, f"{passed} passed, {failed} failed")
+
+if status:
+    noise = re.compile(r"^\s*(Compiling|Downloading|Downloaded|Updating|Locking|Checking|Running|Finished|Doc-tests)\b|^test .* \.\.\. ok$")
+    kept = [l for l in lines if not noise.match(l)]
+    start = next((i for i, l in enumerate(kept) if re.match(r"error(\[|:)|failures:$", l)), max(0, len(kept) - 200))
+    # GitHub keeps at most 10 annotations per step and about 4 KB each.
+    chunk, size, chunks = [], 0, []
+    for l in kept[start:]:
+        if size + len(l) + 3 > 3500 and chunk:
+            chunks.append("\n".join(chunk)); chunk, size = [], 0
+        chunk.append(l[:1500]); size += len(l[:1500]) + 3
+    if chunk:
+        chunks.append("\n".join(chunk))
+    for i, text in enumerate(chunks[:9]):
+        emit("error", f"{label} failed ({i + 1}/{len(chunks)})", text)
+PY
+exit "$status"
