@@ -1,229 +1,116 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Teachflow — وكيل استخدام حاسوب عام</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teachflow</title>
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo">T</div>
-      <div>
-        <h1>Teachflow</h1>
-        <p class="subtitle">الإدراك ← النموذج العالمي ← الاستدلال ← التنفيذ ← التحقق</p>
+  <div id="app">
+    <aside id="sidebar">
+      <div class="brand">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14v3h-5.5v9h-3V7H3z"/></svg>
+        <span>Teachflow</span>
       </div>
-    </div>
-    <div class="pills" id="statusPills">
-      <span class="pill phase idle" id="phasePill">جاهز</span>
-      <span class="pill" id="cyclePill">الدورة 0</span>
-      <span class="pill" id="brainPill">الدماغ: —</span>
-      <span class="pill conn" id="connPill">غير متصل</span>
-    </div>
-  </header>
-
-  <main class="layout">
-    <section class="col main-col">
-      <div class="card" id="taskCard">
-        <div class="card-head">
-          <h2>المهمة</h2>
-          <span class="hint" id="workspaceHint"></span>
-        </div>
-        <label class="field">
-          <span>الهدف</span>
-          <textarea id="goalInput" rows="3" placeholder="مثال: قارن بين شاشات 27 بوصة تحت 300 دولار في متجر shop.example واقترح الأفضل"></textarea>
-        </label>
-        <div class="row">
-          <label class="field grow">
-            <span>رابط البداية (اختياري)</span>
-            <input id="urlInput" type="url" dir="ltr" placeholder="https://example.com" />
-          </label>
-          <label class="field">
-            <span>الدماغ</span>
-            <select id="providerSelect">
-              <option value="chat">محادثة في المتصفح (بدون API)</option>
-              <option value="http">واجهة API متوافقة مع OpenAI</option>
-              <option value="demo">عرض تجريبي بلا اتصال</option>
-            </select>
-          </label>
-        </div>
-        <div id="httpFields" class="row hidden">
-          <label class="field grow">
-            <span>عنوان الـ API</span>
-            <input id="baseUrlInput" type="text" dir="ltr" placeholder="https://api.openai.com/v1" />
-          </label>
-          <label class="field">
-            <span>النموذج</span>
-            <input id="modelInput" type="text" dir="ltr" placeholder="gpt-4o-mini" />
-          </label>
-          <label class="field">
-            <span>مفتاح الـ API (اختياري)</span>
-            <input id="apiKeyInput" type="password" dir="ltr" autocomplete="off" placeholder="sk-..." />
-          </label>
-        </div>
-        <div id="chatFields" class="row hidden">
-          <label class="field">
-            <span>موقع المحادثة</span>
-            <select id="chatSiteSelect"></select>
-          </label>
-          <label class="field grow hidden" id="chatUrlField">
-            <span>رابط صفحة المحادثة</span>
-            <input id="chatUrlInput" type="text" dir="ltr" placeholder="https://chat.example.com/" />
-          </label>
-          <p class="hint small">عند بدء المهمة تُفتح المحادثة في نافذة صغيرة. سجّل الدخول فيها مرة واحدة، وتبدأ المهمة تلقائيًا بعد ذلك. تُحفظ الجلسة للمرات القادمة، ولا يرى Teachflow كلمة مرورك.</p>
-        </div>
-        <div class="row">
-          <label class="field">
-            <span>وضع الموافقات</span>
-            <select id="approvalModeSelect">
-              <option value="automatic">تلقائي</option>
-              <option value="review">مراجعة قبل الأفعال الحساسة</option>
-            </select>
-          </label>
-          <label class="field narrow">
-            <span>ميزانية النشر</span>
-            <input id="pubBudgetInput" type="number" min="0" max="50" value="1" />
-          </label>
-          <label class="field narrow">
-            <span>أقصى أفعال</span>
-            <input id="maxActionsInput" type="number" min="1" max="5000" value="300" />
-          </label>
-          <label class="field narrow">
-            <span>أقصى دورات</span>
-            <input id="maxCyclesInput" type="number" min="1" max="2000" value="80" />
-          </label>
-        </div>
-        <details class="advanced">
-          <summary>خيارات متقدمة</summary>
-          <div class="row">
-            <label class="check"><input type="checkbox" id="allowOutsideInput" /> السماح بالوصول لملفات خارج مساحة العمل</label>
-            <label class="check"><input type="checkbox" id="autoTerminalInput" /> تنفيذ أوامر الطرفية دون سؤالي (غير مستحسن)</label>
-            <label class="check"><input type="checkbox" id="mockInput" /> استخدام الحاسوب الوهمي (بدون Chrome)</label>
-            <label class="check"><input type="checkbox" id="headlessInput" /> تشغيل Chrome بدون واجهة (headless)</label>
-          </div>
-        </details>
-        <div class="actions">
-          <button id="startBtn" class="btn primary">ابدأ المهمة</button>
-          <button id="stopBtn" class="btn danger" disabled>إيقاف المهمة</button>
-          <span class="form-error" id="formError"></span>
-        </div>
-      </div>
-
-      <div class="card handoff hidden" id="approvalCard">
-        <div class="card-head">
-          <h2>موافقة مطلوبة</h2>
-          <span class="pill warn" id="approvalCycle"></span>
-        </div>
-        <p class="reason" id="approvalReason"></p>
-        <p class="purpose" id="approvalPurpose"></p>
-        <pre class="code" id="approvalAction" dir="ltr"></pre>
-        <label class="field">
-          <span>ملاحظة (اختيارية)</span>
-          <input id="approvalNote" type="text" placeholder="مثال: استخدم الصياغة الرسمية" />
-        </label>
-        <div class="actions">
-          <button id="approveBtn" class="btn success">موافقة وتنفيذ</button>
-          <button id="denyBtn" class="btn danger">رفض</button>
-          <span class="form-error" id="approvalError"></span>
-        </div>
-      </div>
-
-      <div class="card handoff hidden" id="promptCard">
-        <div class="card-head">
-          <h2>بانتظار ردّك</h2>
-          <span class="pill info" id="promptReason"></span>
-        </div>
-        <p class="prompt-message" id="promptMessage"></p>
-        <label class="field" id="promptAnswerField">
-          <span>ردّك (اتركه فارغًا للتأكيد فقط عند إتمام الخطوة يدويًا)</span>
-          <textarea id="promptAnswer" rows="3" placeholder="اكتب إجابتك أو التفاصيل المطلوبة..."></textarea>
-        </label>
-        <div class="actions">
-          <button id="promptSendBtn" class="btn primary">إرسال الرد</button>
-          <span class="form-error" id="promptError"></span>
-        </div>
-      </div>
-
-      <div class="card" id="controlCard">
-        <div class="card-head"><h2>التحكم المباشر</h2></div>
-        <div class="control-grid">
-          <button class="btn" data-control="pause" disabled>إيقاف مؤقت</button>
-          <button class="btn" data-control="resume" disabled>استئناف</button>
-          <button class="btn" data-control="take" disabled>تولَّ التحكم</button>
-          <button class="btn" data-control="return" disabled>أعِد التحكم للوكيل</button>
-          <button class="btn danger" data-control="stop" disabled>إيقاف نهائي</button>
-        </div>
-        <div class="intervene">
-          <select id="interveneKind">
-            <option value="instruction">تعليمات جديدة</option>
-            <option value="correction">تصحيح مسار</option>
-            <option value="answer">إجابة على سؤال</option>
-            <option value="explain">اشرح لي التقدم</option>
-            <option value="findings">اعرض النتائج الحالية</option>
-            <option value="skip_step">تخطَّ الخطوة الحالية</option>
-          </select>
-          <input id="interveneText" type="text" placeholder="مثال: ركّز على الشاشات التي تدعم USB-C فقط" />
-          <button id="interveneBtn" class="btn" disabled>أرسل</button>
-        </div>
-        <p class="hint small" id="interveneHint">التدخّلات تُطبَّق في بداية الدورة التالية؛ عند تولّي التحكم يمكنك التصفح يدويًا ثم إعادة التحكم ليُعاد الإدراك.</p>
-      </div>
-
-      <div class="card hidden" id="resultCard">
-        <div class="card-head">
-          <h2>النتيجة</h2>
-          <span class="pill" id="completionPill"></span>
-        </div>
-        <div id="resultBody"></div>
-      </div>
-
-      <div class="card" id="planCard">
-        <div class="card-head">
-          <h2>الهدف والخطة</h2>
-          <span class="hint" id="subgoalHint"></span>
-        </div>
-        <div id="specBox" class="empty">لم يبدأ التحليل بعد.</div>
-        <h3>المتطلبات</h3>
-        <ul class="checklist" id="requirementsList"></ul>
-        <h3>المخرجات المطلوبة</h3>
-        <ul class="checklist" id="deliverablesList"></ul>
-        <h3>خطة العمل</h3>
-        <ol class="steps" id="planList"></ol>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h2>المعرفة</h2></div>
-        <h3>الحقائق</h3>
-        <ul class="facts" id="factsList"></ul>
-        <h3>العوائق</h3>
-        <ul class="blockers" id="blockersList"></ul>
-        <h3>الأدلة</h3>
-        <ul class="evidence" id="evidenceList"></ul>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h2>المخرجات والتبويبات</h2></div>
-        <h3>الملفات والمخرجات</h3>
-        <ul class="artifacts" id="artifactsList"></ul>
-        <h3>التبويبات المصرّح بها</h3>
-        <ul class="tabs" id="tabsList"></ul>
-        <h3>لقطات الشاشة</h3>
-        <div class="shots" id="shotsBox"></div>
-      </div>
-    </section>
-
-    <aside class="col side-col">
-      <div class="card timeline-card">
-        <div class="card-head">
-          <h2>الخط الزمني</h2>
-          <span class="hint" id="timelineCount"></span>
-        </div>
-        <div class="timeline" id="timeline"></div>
+      <button id="newBtn" class="side-action" type="button">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+        <span data-t="new_session"></span>
+      </button>
+      <nav id="projects" data-label="sessions"></nav>
+      <div class="side-foot">
+        <button id="openFolderBtn" class="side-action" type="button">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg>
+          <span data-t="open_folder"></span>
+        </button>
+        <button id="settingsBtn" class="side-action" type="button">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h7M12 5h2M2 11h2M7 11h7"/><circle cx="10.5" cy="5" r="1.5"/><circle cx="5.5" cy="11" r="1.5"/></svg>
+          <span data-t="settings"></span>
+        </button>
       </div>
     </aside>
-  </main>
 
-  <div id="toast" class="toast hidden"></div>
+    <main id="main">
+      <header id="topbar">
+        <h1 id="title" dir="auto"></h1>
+        <span id="where" class="muted" dir="ltr"></span>
+        <span class="grow"></span>
+        <span id="phasePill" class="pill"></span>
+        <div class="tabs-mini">
+          <button type="button" data-panel="browser" data-t="browser"></button>
+          <button type="button" data-panel="changes"><span data-t="changes"></span> <b id="changeCount"></b></button>
+          <button type="button" data-panel="plan" data-t="plan"></button>
+        </div>
+      </header>
+
+      <section id="scroll">
+        <div id="empty" hidden>
+          <h2 data-t="what_next"></h2>
+          <p class="muted" id="emptyHint"></p>
+        </div>
+        <div id="talk"></div>
+      </section>
+      <button id="downBtn" type="button" data-label="to_end" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M4 9l4 4 4-4"/></svg>
+      </button>
+
+      <footer id="dock">
+        <div id="ask"></div>
+        <form id="composer">
+          <textarea id="goalInput" rows="1" dir="auto" autocomplete="off" spellcheck="false"></textarea>
+          <button id="startBtn" class="send" type="submit" data-label="send">
+            <svg class="go" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>
+            <svg class="halt" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/></svg>
+          </button>
+        </form>
+        <div id="strip">
+          <button id="modeBtn" type="button" class="pick"><span></span><i></i></button>
+          <button id="modelBtn" type="button" class="pick"><b class="dot"></b><span></span><i></i></button>
+          <span class="grow"></span>
+          <button id="folderBtn" type="button" class="pick" dir="ltr"><span></span></button>
+        </div>
+      </footer>
+    </main>
+
+    <div id="split" role="separator" aria-orientation="vertical"></div>
+
+    <aside id="panel" hidden>
+      <div class="panel-tabs" role="tablist">
+        <button type="button" role="tab" data-panel="browser" data-t="browser"></button>
+        <button type="button" role="tab" data-panel="changes" data-t="changes"></button>
+        <button type="button" role="tab" data-panel="plan" data-t="plan"></button>
+        <span class="grow"></span>
+        <button type="button" id="closePanel" class="icon" data-label="close">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+
+      <div id="browserPane" class="pane">
+        <div id="pages" class="pages"></div>
+        <form id="addressBar">
+          <button type="button" class="icon" id="backBtn" data-label="back"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg></button>
+          <button type="button" class="icon" id="reloadBtn" data-label="reload"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3"/></svg></button>
+          <input id="address" dir="ltr" autocomplete="off" spellcheck="false" inputmode="url">
+          <button type="button" class="icon" id="windowBtn"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3H3v10h10v-3M9 3h4v4M13 3L7 9"/></svg></button>
+        </form>
+        <div id="notice" hidden></div>
+        <div id="stage">
+          <img id="picture" alt="" draggable="false" hidden>
+          <textarea id="keys" autocomplete="off" autocapitalize="off" spellcheck="false" data-label="page_input"></textarea>
+          <div id="choices" hidden></div>
+          <div id="startPage"></div>
+          <div id="loading" hidden><span class="spin"></span><span></span></div>
+        </div>
+      </div>
+      <div id="changesPane" class="pane" hidden></div>
+      <div id="planPane" class="pane" hidden></div>
+    </aside>
+  </div>
+
+  <div id="menu" hidden></div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="folderDialog"></dialog>
+  <dialog id="settingsDialog"></dialog>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -62,8 +62,8 @@ impl HiddenDisplay {
         let mut server = command.spawn().map_err(|e| format!("cannot start Xvfb: {e}"))?;
         let output = server.stdout.take().ok_or("Xvfb has no output")?;
         let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(8), BufReader::new(output).read_line(&mut line));
-        match read.await {
+        let mut output = BufReader::new(output);
+        match tokio::time::timeout(Duration::from_secs(8), output.read_line(&mut line)).await {
             Ok(Ok(_)) => {}
             _ => return Err("Xvfb did not start".into()),
         }
