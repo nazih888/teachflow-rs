@@ -74,11 +74,12 @@ a { color: var(--blue); }
 .pill.work { color: var(--green); }
 .pill.need { color: var(--amber); }
 .tabs-mini { display: flex; gap: 2px; }
+.with-panel .tabs-mini, .with-panel #where { display: none; }
 .tabs-mini button { padding: 3px 9px; border-radius: 6px; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .tabs-mini button:hover { background: var(--hover); color: var(--text); }
 .tabs-mini button.on { background: var(--raised); color: var(--bright); }
-.tabs-mini b { font-weight: 500; }
-#scroll { flex: 1; overflow-y: auto; min-height: 0; }
+.count { font-weight: 500; font-size: 12px; }
+#scroll { flex: 1; overflow-anchor: none; overflow-y: auto; min-height: 0; }
 #talk, #empty, #dock > * { width: 100%; max-width: 780px; margin-inline: auto; }
 #talk { padding: 22px 20px 30px; }
 #empty { padding: 24vh 20px 0; }
@@ -102,7 +103,7 @@ a { color: var(--blue); }
 .step .on-what { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12.5px; direction: ltr; unicode-bidi: isolate; }
 .step .on-what.words { font-family: var(--sans); font-size: 13.5px; direction: inherit; }
 .step:not(.flat) > summary:hover .on-what { color: var(--soft); }
-.step .stat { font-family: var(--mono); font-size: 12px; white-space: nowrap; direction: ltr; }
+.stat { font-family: var(--mono); font-size: 12px; white-space: nowrap; direction: ltr; }
 .plus { color: var(--green); }
 .minus, .bad { color: var(--red); }
 .step.now b { animation: breathe 1.6s ease-in-out infinite; }
@@ -179,7 +180,7 @@ body:not(.with-panel) #split { display: none; }
 .page-tab.on { background: var(--raised); color: var(--bright); }
 #addressBar { display: flex; align-items: center; gap: 3px; padding: 6px 8px; background: var(--raised); flex: none; }
 #address { flex: 1; font-size: 13px; border-radius: 14px; padding: 4px 13px; }
-#notice { display: flex; align-items: center; gap: 10px; padding: 8px 12px; font-size: 13px; border-bottom: 1px solid var(--line); flex: none; }
+#notice { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 5px 12px; font-size: 13px; line-height: 1.4; border-bottom: 1px solid var(--line); flex: none; }
 #notice span { flex: 1; }
 #stage { flex: 1; position: relative; min-height: 0; overflow: hidden; background: #fff; }
 #stage.start { background: var(--bg); overflow-y: auto; }
@@ -234,7 +235,7 @@ body:not(.with-panel) #split { display: none; }
 #menu button:hover { background: var(--hover); }
 #menu button.on { background: var(--hover); }
 #menu small { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
-#toast { position: fixed; z-index: 30; bottom: 22px; inset-inline: 0; margin-inline: auto; width: max-content; max-width: min(560px, 90vw); background: var(--bright); color: #161616; border-radius: 8px; padding: 9px 16px; box-shadow: 0 8px 30px rgba(0, 0, 0, .4); }
+#toast { position: fixed; z-index: 30; top: 56px; inset-inline: 0; margin-inline: auto; width: max-content; max-width: min(560px, 90vw); background: var(--bright); color: #161616; border-radius: 8px; padding: 9px 16px; box-shadow: 0 8px 30px rgba(0, 0, 0, .4); }
 #toast.bad { background: #7e2e2b; color: #fff; }
 dialog { background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(520px, 92vw); max-height: 86vh; }
 dialog::backdrop { background: rgba(0, 0, 0, .55); }
@@ -249,7 +250,7 @@ dialog h3 { font-size: 13px; margin: 22px 0 2px; }
 
 @media (max-width: 1080px) {
   #sidebar { width: 200px; }
-  .with-panel #sidebar, .with-panel #where { display: none; }
+  .with-panel #sidebar { display: none; }
 }
 @media (max-width: 720px) {
   #sidebar { display: none; }

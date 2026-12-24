@@ -695,8 +695,17 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
 
     if teachflow_computer::TerminalManager::new(resolved.workspace.clone()).is_sandboxed() {
         println!("[ok]   Terminal: commands are confined to the workspace (bubblewrap)");
+    } else if teachflow_computer::terminal::sandbox_installed() {
+        println!("[--]   Terminal: not sandboxed. bubblewrap is installed, but this system does not let it");
+        println!("       work (Ubuntu 24.04 restricts it). Read each command before you allow it.");
     } else {
         println!("[--]   Terminal: not sandboxed. On Linux, install bubblewrap to confine commands.");
+    }
+    if teachflow_computer::display::find_xvfb().is_some() {
+        println!("[ok]   Mini browser: Chrome runs on a hidden display (Xvfb)");
+    } else {
+        println!("[--]   Mini browser: no hidden display, and some chats refuse Chrome without one.");
+        println!("       On Linux, install xvfb.");
     }
 
     // 3. Provider configuration
@@ -728,7 +737,7 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
         }
         BrainProviderKind::Chat => {
             println!("[ok]   Brain provider: chat, no API key → {}", resolved.brain.chat_url);
-            println!("       The chat opens in its own window; sign in there once and it is remembered.");
+            println!("       Sign in to it once and it is remembered.");
         }
     }
 

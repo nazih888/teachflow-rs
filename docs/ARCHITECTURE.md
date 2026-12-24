@@ -32,8 +32,8 @@ the work by answering with JSON.
 |---|---|
 | Projects and sessions | The same. A session belongs to a project folder and can be continued |
 | Conversation with tool lines | The same: text, then `Run`, `Read`, `Edit`, `Write`, `Open page`…, each one opens to show its output or its diff |
-| Permission mode | `Automatic` or `Ask first` |
-| Model picker | The same list, but a model is **a chat you sign in to in the mini browser** |
+| Permission mode | `Automatic`, `Ask first`, or `Run commands too` |
+| Model picker | Opens **the mini browser** instead of a list; the model is the chat you sign in to there |
 | Review panel | `Changes`: every file the session changed, as a diff |
 | Todo list | `Plan` |
 | Message while it works | Goes to the running task as an instruction. `Esc` stops the task |
@@ -41,10 +41,11 @@ the work by answering with JSON.
 ## Picking a model
 
 ```
-click the model ─► list of chats ─► pick one ─► the mini browser opens in the app
-                                                      │ you sign in
-                                                      ▼
-      ● ready ◄── noticed by itself, the panel closes, the chat stays open behind
+click the model ─► the mini browser opens in the app ─► pick a chat ─► its page
+                   (start page: ChatGPT, Gemini,                          │
+                    DeepSeek, Claude, any address)                        │ you sign in
+                                                                          ▼
+      ● ready ◄── noticed by itself, the panel closes, the chat goes on behind it
 ```
 
 A chat has one of these states, shown as a dot next to its name:
@@ -56,7 +57,7 @@ A chat has one of these states, shown as a dot next to its name:
 | `guest` | It works without an account, but usually stops after a few messages |
 | `challenge` | The site wants to check that you are human; only you can do that |
 | `ready` | It can be the brain |
-| `closed`, `error` | Pick it again to reopen it |
+| `closed` | Pick it again to reopen it |
 
 The sign-in lives in Teachflow's own browser profile, so it is still there the
 next time. Teachflow opens the last chat again by itself.
@@ -68,6 +69,8 @@ next time. Teachflow opens the last chat again by itself.
      │  JSON + events + pictures of the page + your clicks and keys
      ▼
  server.rs ──► sessions.rs   what was said and done, one file per session
+     │
+     ├──────► desk.rs        the picked model, the settings, the running task
      │
      ├──────► hub.rs         ONE browser for the whole app, one window per chat
      │          │
@@ -87,7 +90,7 @@ That is what lets the chat stay signed in and ready between messages.
 **`view.rs`: a real browser, shown inside the app.** AI chats refuse to be put in
 a frame, so the dashboard cannot embed them directly. Instead, Chrome sends
 pictures of the page to the panel, and the panel sends your mouse and keyboard
-back. The same panel shows the pages the agent works on, so you can watch, and
+back. Sign-in windows that the chat opens appear in the same place. The panel also shows the pages the agent works on, so you can watch, and
 take over when a site wants *you* to do something.
 
 **Where Chrome runs.** It must not put windows on your screen, but it must be an
@@ -111,4 +114,8 @@ that knows what was asked, answered and changed before.
 ## Limits
 
 - One task runs at a time. Other sessions can be read meanwhile.
+- `Changes` knows the files the agent wrote or edited itself, not those a terminal
+  command changed.
+- A signed-in chat page is made for people. When a site changes its page, the
+  selectors in `chat_brain.rs` may need an update.
 - An API key is still possible, as the second kind of model in the list.

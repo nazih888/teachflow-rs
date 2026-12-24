@@ -32,6 +32,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap xvfb
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check the interface scripts
+        run: for f in crates/teachflow-app/ui/*.js; do node --check "$f"; done
       - name: Build
         run: bash scripts/ci-run.sh build cargo test --locked --no-run -p teachflow-core -p teachflow-computer -p teachflow-app
       - name: Test
@@ -73,7 +75,7 @@ jobs:
       - name: Pack
         run: |
           mkdir teachflow
-          cp target/release/teachflow-desktop target/release/teachflow README.md teachflow/
+          cp target/release/teachflow-desktop target/release/teachflow README.md docs/ARCHITECTURE.md teachflow/
           strip teachflow/teachflow-desktop teachflow/teachflow
           tar czf teachflow-linux-x64.tar.gz teachflow
       - uses: actions/upload-artifact@v4

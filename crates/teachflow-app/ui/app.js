@@ -118,6 +118,7 @@ const S = {
   info: null,      // address and title of the page in the panel
   wanted: null,    // origin of the chat that was just picked
   signingIn: null, // origin of the chat the user is connecting
+  recent: [],      // the last events of the running task
   drafts: {},
   handled: new Set(),
 };
@@ -143,6 +144,8 @@ async function loadSession(id) {
   if (S.id !== id) return;
   S.session = session;
   S.live = session.live;
+  // Events that came while this was on its way are newer than what it says.
+  if (S.live) S.recent.forEach(takeEvent);
 }
 
 async function openSession(id) {
@@ -150,9 +153,10 @@ async function openSession(id) {
   S.id = id;
   S.session = null;
   S.live = null;
+  S.recent = [];
   $('goalInput').value = S.drafts[id || 'new'] || '';
   $('talk').replaceChildren();
-  $('changeCount').textContent = '';
+  showCount(0);
   history.replaceState(null, '', id ? '#' + id : location.pathname);
   if (id) {
     try {
@@ -180,12 +184,12 @@ function drawSessions() {
     const mine = S.sessions.filter((s) => s.workspace === path);
     return el('div.project', null,
       el('div.project-head', { title: path },
-        el('span', { dir: 'auto' }, nameOf(path)),
+        el('span', null, el('bdi', null, nameOf(path))),
         i > 0 && !mine.length && iconButton(CROSS, t('forget'), () => forgetProject(path)),
         iconButton(PLUS, t('new_session'), () => { S.folder = path; openSession(null); })),
       ...mine.map((s) => el('div.session' + (s.id === S.id ? '.on' : ''), null,
         el('button', { type: 'button', title: s.title, onclick: () => openSession(s.id) },
-          s.id === S.running && el('i.spin'), el('span', { dir: 'auto' }, s.title)),
+          s.id === S.running && el('i.spin'), el('span', null, el('bdi', null, s.title))),
         iconButton(CROSS, t('delete_session'), () => deleteSession(s)))));
   }));
 }
@@ -404,7 +408,7 @@ const TABLE_LINE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 function markdown(source) {
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const box = el('div.answer', { dir: 'auto' });
-  const cells = (row) => row.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+  const cells = (row) => row.trim().replace(/\\\|/g, '\0').replace(/^\||\|$/g, '').split('|').map((c) => c.trim().replace(/\0/g, '|'));
   const isTable = (at) => lines[at].includes('|') && (lines[at + 1] || '').includes('-') && TABLE_LINE.test(lines[at + 1] || '');
   const starts = (at) => /^\s*(```|~~~|>)|^#{1,6}\s/.test(lines[at]) || LIST_LINE.test(lines[at]) || RULE_LINE.test(lines[at]) || isTable(at);
   let i = 0;
@@ -522,6 +526,8 @@ function promptCard(prompt, nonce) {
 
 function grow() {
   const box = $('goalInput');
+  // An empty box has no text to take the direction from.
+  box.dir = box.value ? 'auto' : document.documentElement.dir;
   box.style.height = 'auto';
   box.style.height = box.scrollHeight + 'px';
   drawSend();
@@ -660,6 +666,8 @@ function drawPlan() {
     : el('p.void', null, t('no_plan')));
 }
 
+const showCount = (n) => document.querySelectorAll('.count').forEach((b) => { b.textContent = n || ''; });
+
 async function loadChanges() {
   const id = S.id;
   let changes = [];
@@ -669,7 +677,7 @@ async function loadChanges() {
     } catch (problem) { /* the session was deleted meanwhile */ }
   }
   if (S.id !== id) return;
-  $('changeCount').textContent = changes.length ? String(changes.length) : '';
+  showCount(changes.length);
   const pane = $('changesPane');
   if (!changes.length) {
     pane.replaceChildren(el('p.void', null, t('no_changes')));
@@ -1087,6 +1095,7 @@ function settingsDialog() {
     localStorage.setItem('lang', lang);
     speak();
     drawAll();
+    grow();
     loadChanges();
     settingsDialog();
   };
@@ -1158,13 +1167,21 @@ function drawSoon() {
   });
 }
 
-function onTurn(data) {
-  if (data.session_id !== S.id || !S.session) return;
-  const turn = S.session.turns.find((x) => x.id === data.turn_id);
-  if (!turn) return;
+/** Add an event to its turn. False when that turn is not loaded yet. */
+function takeEvent(data) {
+  const turn = S.session && data.session_id === S.id && S.session.turns.find((x) => x.id === data.turn_id);
+  if (!turn) return false;
   const event = data.event;
   if (event && !turn.timeline.some((e) => e.id === event.id)) turn.timeline.push(event);
   S.live = data.live;
+  return true;
+}
+
+function onTurn(data) {
+  S.recent.push(data);
+  if (S.recent.length > 60) S.recent.shift();
+  if (!takeEvent(data)) return;
+  const event = data.event;
   const prompt = S.live.pending_prompt;
   if (prompt && prompt.reason.startsWith('brain:') && modelChat() && !S.handled.has(data.turn_id + prompt.reason)) {
     // The chat needs the user: bring its page forward, once.
@@ -1235,8 +1252,7 @@ function wire() {
   document.querySelectorAll('[data-panel]').forEach((b) => {
     b.onclick = () => {
       const tab = b.dataset.panel;
-      if (S.panel === tab && b.closest('#topbar')) closePanel();
-      else if (tab !== 'browser' || S.page) openPanel(tab);
+      if (tab !== 'browser' || S.page) openPanel(tab);
       else if (agentTab()) openPanel(tab, { tab: agentTab() });
       else openPanel(tab, modelChat() ? { chat: modelChat().id } : null);
     };

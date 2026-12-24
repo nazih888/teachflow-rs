@@ -246,7 +246,8 @@ const SMOKE_TEST_JS: &str = r#"
     if (sent) return;
     var phase = document.getElementById('phasePill');
     var goal = document.getElementById('goalInput');
-    if (!phase || !goal) return;
+    // The words are put there by the script, so they prove that it runs.
+    if (!phase || !goal || !phase.textContent) return;
     sent = true;
     var style = window.getComputedStyle(document.body);
     window.ipc.postMessage(JSON.stringify({

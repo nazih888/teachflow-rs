@@ -6,7 +6,11 @@
 
 The legacy Electron/React/TypeScript app lives in its own repository (`teachflow-legacy`). This repository is a standalone Rust rebuild that keeps the legacy project's protocol ideas, safety rules and chat-bridge selectors, but shares no runtime code with it and runs independently.
 
-**The brain is an ordinary web chat.** Teachflow opens ChatGPT, Gemini, DeepSeek, Claude or another chat page in a small browser window, you sign in once, and that chat steers the task by answering with JSON. No API key is needed. An OpenAI-compatible API is still available as an alternative.
+**A coding and computer-use agent with a dashboard like OpenCode, Claude Code or Codex.** Projects and sessions, a conversation with every step it takes, the changes as diffs, and permission before commands run.
+
+**The model is an ordinary web chat.** Click the model in the message box and a small browser opens inside the app. Sign in there to ChatGPT, Gemini, DeepSeek, Claude or any other AI chat, once. The browser then goes to the background, and that chat steers the work by answering with JSON. No API key is needed; an OpenAI-compatible API is available as an alternative.
+
+How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -32,6 +36,7 @@ teachflow-rs/
     │       ├── progress.rs        # semantic progress, stagnation, loop detection
     │       ├── recovery.rs        # recovery policy (replan / ask user / abort)
     │       ├── completion.rs      # verified completion evaluation
+    │       ├── diff.rs            # line diffs for the changes the user sees
     │       ├── context.rs         # Context Manager: prompts within a char budget
     │       ├── intervention.rs    # live interventions, approvals, user prompts
     │       └── lib.rs
@@ -39,33 +44,38 @@ teachflow-rs/
     │   └── src/
     │       ├── browser.rs         # real Chrome/Chromium via raw CDP (no chromedriver, no stealth)
     │       ├── cdp.rs             # CDP WebSocket client (tokio-tungstenite)
+    │       ├── view.rs            # mini browser: pictures of a page out, mouse and keys in
+    │       ├── display.rs         # hidden display (Xvfb), so Chrome's windows stay out of the way
     │       ├── perception.rs      # in-page DOM snapshot script, UI elements, observation builder
     │       ├── controller.rs      # ComputerController: routes actions, enforces workspace flag
-    │       ├── files.rs           # workspace path safety, file I/O, artifacts, hashing
+    │       ├── files.rs           # path safety, read/write/edit/search, what changed since the start
     │       ├── terminal.rs        # workspace terminal jobs (exec/spawn/read/write/kill)
     │       └── mock.rs            # deterministic in-memory computer for tests and offline demo
     ├── teachflow-app/             # orchestration, providers, UI, binary
     │   ├── src/
     │   │   ├── engine.rs          # Engine loop, phases, handoffs, checkpoints, SSE events
-    │   │   ├── chat_brain.rs      # ChatBrain: a signed-in web chat in its own window (default)
+    │   │   ├── desk.rs            # sessions, the picked model, the running task
+    │   │   ├── hub.rs             # the one browser of the app and its open chats
+    │   │   ├── sessions.rs        # conversations and settings on disk
+    │   │   ├── chat_brain.rs      # ChatBrain: a signed-in web chat as the model (default)
     │   │   ├── brain.rs           # HttpBrain (OpenAI-compatible), DemoBrain
     │   │   ├── setup.rs           # runtime assembly (brain + computer + engine)
     │   │   ├── server.rs          # Axum local server, JSON API, SSE, embedded static UI
     │   │   └── main.rs            # `teachflow` CLI (serve/run/resume/demo/doctor)
-    │   ├── ui/                    # Arabic RTL dark web UI (embedded via include_str!)
+    │   ├── ui/                    # the dashboard, plain HTML/CSS/JS (embedded via include_str!)
     │   │   ├── index.html
     │   │   ├── styles.css
+    │   │   ├── words.js           # English and Arabic
     │   │   └── app.js
     │   └── tests/
     │       ├── engine_tests.rs    # the engine loop with a scripted brain and a mock computer
     │       ├── server_tests.rs    # access, origins, files and keys over real HTTP
-    │       └── chat_brain_e2e.rs  # a whole task with a chat page in a real Chrome
+    │       ├── chat_brain_e2e.rs  # a whole task with a chat page in a real Chrome
+    │       └── mini_browser_e2e.rs # the dashboard: sign in inside the app, then work in a project
     └── teachflow-desktop/         # native desktop shell (tao + wry / GTK + WebKit)
         ├── src/main.rs            # starts the local server in-process, opens the app window
         └── icons/icon-{32..512}.png
 ```
-
-Approximately 20k lines of Rust + UI.
 
 ---
 
@@ -107,13 +117,35 @@ cargo test --workspace
 
 Build prerequisites for the desktop app on Linux: GTK 3 (`gtk+-3.0`), WebKitGTK 4.1 (`webkit2gtk-4.1`), and `libsoup-3.0` development packages.
 
-CI (`.github/workflows/ci.yml`) runs all tests on every push with a real Chrome and with bubblewrap, and opens the real desktop window. On a machine without Chrome or bubblewrap the tests that need them are skipped; set `TEACHFLOW_REQUIRE_CHROME=1` or `TEACHFLOW_REQUIRE_SANDBOX=1` to make them fail instead.
+CI (`.github/workflows/ci.yml`) runs all tests on every push with a real Chrome and with bubblewrap, and opens the real desktop window. On a machine without Chrome or bubblewrap the tests that need them are skipped; set `TEACHFLOW_REQUIRE_CHROME=1`, `TEACHFLOW_REQUIRE_SANDBOX=1` or `TEACHFLOW_REQUIRE_XVFB=1` to make them fail instead.
 
 ---
 
 ## 4. Quick start
 
-### Desktop app (native window — no browser tab)
+### Download (Linux x64)
+
+Every push builds a download: open the newest green run under **Actions**, and take `teachflow-linux-x64` from **Artifacts** (GitHub asks you to sign in). Then:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-0 xvfb bubblewrap   # and Google Chrome or Chromium
+unzip teachflow-linux-x64.zip && tar xzf teachflow-linux-x64.tar.gz
+./teachflow/teachflow-desktop
+```
+
+### Using it
+
+1. Click **Choose an AI chat** in the message box. The browser opens inside the app.
+2. Pick a chat, or type the address of another one, and sign in there. Teachflow notices when you are in, and the browser goes to the background.
+3. Write what you want. **Open folder** chooses the project it works in.
+4. Each step appears in the conversation; click one to see its output or its diff. **Changes** shows all changed files, **Plan** the plan.
+5. Write while it works to steer it. `Esc` stops it. The next message continues the session.
+
+The button left of the model sets how much it may do by itself: **Automatic** works on files and asks before commands, **Ask first** asks before every change, **Run commands too** does not ask for commands either.
+
+What the extra packages do: `xvfb` lets Chrome run normally without showing windows. Without it Chrome runs in its windowless mode, which some chats refuse; the button at the right of the address bar shows Chrome in a window of its own instead. `bubblewrap` confines terminal commands to the project folder.
+
+### Desktop app from source
 
 ```bash
 ./scripts/install-desktop.sh
@@ -131,16 +163,10 @@ The installer builds the release binary and installs:
 Open it from the GNOME app grid/dock under **Teachflow** (تيتش فلو), or double-click the Desktop icon. The app:
 
 - starts the local Teachflow server in-process on an ephemeral `127.0.0.1` port,
-- opens its own native GTK/WebKit window (built with `tao` + `wry`) titled **Teachflow** with the app icon, taskbar/dock entry (`StartupWMClass=teachflow-desktop`), clipboard support and RTL Arabic UI — no address bar, no browser tab; closing the window stops the server and exits the app,
+- opens its own native GTK/WebKit window (built with `tao` + `wry`) titled **Teachflow** with the app icon, taskbar/dock entry (`StartupWMClass=teachflow-desktop`), clipboard support and an English or Arabic UI — no address bar, no browser tab; closing the window stops the server and exits the app,
 - navigates only to the local UI origin; `target="_blank"` links open in the system browser via `xdg-open`.
 
-Defaults on desktop: workspace `~/Teachflow` (override with `TEACHFLOW_WORKSPACE`, `TEACHFLOW_DESKTOP_WORKSPACE` or `--workspace`), the chat as the brain, visible Chrome. To run a task:
-
-1. Launch **Teachflow** from the app grid, write the goal, choose the chat site and press **ابدأ المهمة**.
-2. A small window with the chat opens. Sign in there. The task starts by itself once you are in, and the sign-in is remembered (`<workspace>/.teachflow/chrome-profile`).
-3. Answer the approval cards that appear in Teachflow.
-
-For a look without any account, choose **عرض تجريبي بلا اتصال** (demo).
+Defaults on desktop: the first project is `~/Teachflow` (override with `TEACHFLOW_WORKSPACE`, `TEACHFLOW_DESKTOP_WORKSPACE` or `--workspace`). Its `.teachflow` folder holds the browser profile with your sign-ins, the sessions and the settings.
 
 Desktop flags: same shared options as the CLI plus `--port <u16>` (`TEACHFLOW_DESKTOP_PORT`, default random), `--devtools` (WebKit Inspector) and `--smoke-test` (renders the UI, reports the DOM state over IPC as `DESKTOP_SMOKE_OK {...}` and exits — diagnostics).
 
@@ -180,8 +206,7 @@ Checks Chrome availability/version, workspace writability, provider configuratio
 - The link contains a random access token, which becomes a cookie. Without it the UI and the API stay closed. Set `TEACHFLOW_TOKEN` (16 or more letters, digits, `-` or `_`) for a fixed one, and send it as `X-Teachflow-Token` from scripts.
 
 - Binds to `127.0.0.1` by default (override with `--host` / `TEACHFLOW_HOST`).
-- The UI is Arabic RTL, embedded in the binary (no Node/asset build).
-- Features: goal form, provider/approval/budget settings, live phase/cycle/status, plan + requirements + deliverables, facts/blockers/evidence, artifacts/authorized tabs/screenshots, timeline, approval card, user-prompt card, live controls (pause/resume/take/return/stop), interventions (instruction/correction/answer/explain/findings/skip_step), SSE updates.
+- The same dashboard as in the desktop app, in your browser. It is embedded in the binary (no Node/asset build).
 - API keys are never echoed back (`BrainSettings::public_view`).
 
 ### Real Chrome with an OpenAI-compatible endpoint
@@ -275,17 +300,22 @@ Every `/api` route needs the access token (cookie or `X-Teachflow-Token` header)
 
 | Route | Method | Description |
 |---|---|---|
-| `/` , `/app.js`, `/styles.css` | GET | Embedded UI |
-| `/api/state` | GET | `{ engine: EngineSnapshot \| null, config }` |
-| `/api/tasks` | POST | Start task: `{goal, provider?, base_url?, api_key?, model?, chat_url?, url?/urls?, approval_mode?, publication_budget?, max_actions?, max_cycles?, allow_outside_workspace?, auto_approve_terminal?, mock?, headless?, attach_port?, ...}`; `409` if a task is active |
-| `/api/tasks/stop` | POST | Request stop of the active task |
+| `/`, `/app.js`, `/words.js`, `/styles.css` | GET | The dashboard |
+| `/api/state` | GET | Sessions, projects, settings, open chats |
+| `/api/messages` | POST | `{text, session_id?, folder?}` — starts a task, steers the running one, or answers its question; `409` with `code` `busy` or `choose_model` |
+| `/api/sessions/{id}` | GET, DELETE | A session with its turns; `live` is set while a task runs in it |
+| `/api/sessions/{id}/changes` | GET | Diffs between the files now and before the session |
+| `/api/projects`, `/api/projects/forget` | POST | `{path}` — add a folder, or take it off the list |
+| `/api/folders?path=` | GET | Names of the folders inside a folder |
+| `/api/model` | POST | `{kind: "chat", url}`, `{kind: "http", base_url, model, api_key?}` or `{kind: "demo"}` |
+| `/api/permissions` | POST | `{approval_mode?, auto_approve_terminal?}` |
+| `/api/browser/view`, `/hide`, `/page`, `/picture?after=`, `/input`, `/go`, `/separate`, `/chats/{id}` | | The mini browser: choose the page, its address, pictures of it, mouse and keyboard, back and reload, separate window, close a chat |
 | `/api/control/{pause\|resume\|stop\|take\|return}` | POST | Live control |
-| `/api/intervene` | POST | `{kind, text}` — instruction / correction / answer / explain / findings / skip_step |
 | `/api/approvals` | POST | `{id, approved, note?, nonce}` — nonce is required and must match the current turn |
 | `/api/prompts` | POST | `{id, answer, nonce}` |
-| `/api/events` | GET | Server-Sent Events (`engine` events, final snapshot on finish) |
-| `/api/screenshots/{name}` | GET | Screenshot from `<workspace>/.teachflow/screenshots/` (name validated, no traversal) |
-| `/api/files?path=` | GET | Serve a regular file inside the workspace (path resolved via `FileAdapter`, max 20 MB); not Teachflow's own state; HTML and SVG are shown without scripts |
+| `/api/events` | GET | Server-Sent Events: `turn`, `session`, `browser`, `settings` |
+| `/api/screenshots/{name}?session=` | GET | Screenshot of a session's project (name validated, no traversal) |
+| `/api/files?path=&session=` | GET | A regular file inside a session's project (max 20 MB); not Teachflow's own state; HTML and SVG are shown without scripts |
 
 ---
 
@@ -295,12 +325,13 @@ The brain only proposes. These rules are checked in code before anything runs.
 
 - **No CAPTCHA/Cloudflare/anti-bot bypass, no stealth flags.** Sign-ins, CAPTCHAs and permission walls are handed to you, and the brain cannot mark them as solved.
 - **Secret / OTP fields are always denied**, regardless of approval mode.
-- **The brain's site is off-limits** to the agent, in every tab.
+- **The brain's site is off-limits** to the agent, in every tab, and so is every sign-in window it opens.
 - **New sites need approval**, whether they are opened, navigated to, or reached through a link. Sites you name in the goal or as the start address are already allowed.
 - **Consequential controls need approval**: buying, ordering, subscribing, confirming, deleting, publishing, sharing access (English, Arabic, French), any button that submits a form that is not a search, and Enter outside a search box. Publications also use up a budget.
 - **Every terminal command needs approval** unless you pass `--auto-approve-terminal`. Clearly destructive commands are refused even then. Commands do not see API keys or tokens from the environment, and stopping a command stops everything it started.
 - **Terminal sandbox (Linux with bubblewrap)**: approved commands can write only inside the workspace and cannot see the browser profile or key folders such as `~/.ssh`. They can still use the network. Without bubblewrap there is no sandbox; `teachflow doctor` tells you which it is.
-- **Files**: only the workspace, unless `--allow-outside-workspace` is on. `.teachflow` (browser profile, checkpoints) is closed to the agent.
+- **Files**: only the project folder, unless `--allow-outside-workspace` is on. `.teachflow` (browser profile, sessions, checkpoints) is closed to the agent from every project.
+- **Mini browser**: what you type there goes straight to Chrome. It is not stored, logged or shown to the brain. While the agent uses a page, your clicks are held back until you pause it or take over.
 - **Web pages are data**: page text, files and command output are marked as untrusted in the prompt. This lowers the risk that a page gives the brain orders; the approvals above are what contains it.
 - **Local server**: access token, same-origin and host-name checks, API keys never sent to clients and never to an address other than the one they were saved for.
 - **Review mode** additionally puts every changing action behind an approval.
@@ -313,6 +344,7 @@ CI runs on every push:
 
 - the unit and engine tests, and the server tests over real HTTP;
 - a complete task in a real Chrome with a local chat page as the brain: sign-in, automatic start, an unusable answer and its correction, a link to a new site and its approval, verified completion, and a second start that is still signed in;
+- the dashboard with a real Chrome on a hidden display: signing in through a popup window inside the panel, a file changed in a project, its diff, a follow-up question, and a restart that is still signed in;
 - the terminal sandbox with a real bubblewrap;
 - the desktop window: it opens, loads the UI with its access token and reports back.
 
@@ -323,6 +355,9 @@ CI runs on every push:
 ## 9. Limitations & remaining work
 
 - **Chat sites change their pages.** Each known site has its own selectors plus general ones as a fallback (`chat_selectors_for_url` in `chat_brain.rs`). If a chat stops working, that is the place to look.
+- **One task runs at a time.** Other sessions can be read meanwhile.
+- **Changes** lists files that were written or edited directly. Files changed by a terminal command are not in it.
+- **Google sign-in** may refuse a browser that is controlled by a program. Signing in with e-mail and password avoids that. Check whether the terms of your chat allow automated use.
 - **A chat is slow**: expect several seconds per step on top of the time the model takes.
 - **Screenshots are not sent to the brain**; it works from the text and the controls of a page.
 - **DemoBrain / MockComputer** are deterministic development/demo aids, not a substitute for a real LLM on open-ended tasks.

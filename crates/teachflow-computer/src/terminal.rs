@@ -56,6 +56,12 @@ fn is_secret_env(name: &str) -> bool {
             .any(|word| upper.contains(word))
 }
 
+/// Is `bwrap` installed at all, working or not?
+pub fn sandbox_installed() -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("bwrap").is_file()))
+}
+
 /// Path of a working `bwrap`. Some systems install it but forbid the user
 /// namespaces it needs, so it is tried once instead of only looked up.
 fn find_sandbox() -> Option<PathBuf> {
