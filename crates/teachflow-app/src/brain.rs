@@ -323,6 +323,7 @@ impl BrainProvider for DemoBrain {
             initial_plan: baseline_plan(&spec),
             needs_clarification: false,
             clarification_questions: Vec::new(),
+            reply: None,
         };
         if analysis.task_spec.objective.trim().is_empty() {
             analysis.task_spec.objective = raw_goal.trim().to_string();

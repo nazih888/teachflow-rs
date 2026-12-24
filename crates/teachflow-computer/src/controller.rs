@@ -20,6 +20,7 @@ pub struct ComputerController {
     files: FileAdapter,
     terminal: TerminalManager,
     allow_outside: AtomicBool,
+    keep_browser: bool,
 }
 
 impl ComputerController {
@@ -30,7 +31,20 @@ impl ComputerController {
             files,
             terminal: TerminalManager::new(workspace),
             allow_outside: AtomicBool::new(false),
+            keep_browser: false,
         }
+    }
+
+    /// Use a browser that somebody else owns: it stays open when the task ends.
+    pub fn borrow_browser(mut self) -> Self {
+        self.keep_browser = true;
+        self
+    }
+
+    /// Keep terminal commands out of one more folder.
+    pub fn hide_from_terminal(mut self, path: PathBuf) -> Self {
+        self.terminal.hide(path);
+        self
     }
 
     pub fn browser(&self) -> Option<&Arc<BrowserAdapter>> {
@@ -218,21 +232,13 @@ impl AgentComputer for ComputerController {
             }
             ComputerAction::WriteFile { path, content } => {
                 let allow = self.allow_outside();
-                let artifact = self.files.write_file(path, content, allow)?;
-                let mut result = ActionResult::ok(format!(
-                    "Wrote {} ({} bytes, sha256 {})",
-                    artifact.name,
-                    artifact.bytes,
-                    artifact
-                        .sha256
-                        .as_deref()
-                        .map(|s| &s[..s.len().min(12)])
-                        .unwrap_or("")
-                ));
-                result.mutated = true;
-                result.data = json!({ "path": artifact.path, "artifact": artifact });
-                result.artifact = Some(artifact);
-                Ok(result)
+                self.files.write_step(path, content, allow)
+            }
+            ComputerAction::EditFile { path, old_text, new_text } => {
+                self.files.edit_step(path, old_text, new_text, self.allow_outside())
+            }
+            ComputerAction::SearchFiles { query, path } => {
+                self.files.search(query, path.as_deref(), self.allow_outside())
             }
             ComputerAction::ListFiles => {
                 let entries = self.files.list_files()?;
@@ -277,7 +283,7 @@ impl AgentComputer for ComputerController {
     }
 
     async fn shutdown(&self) {
-        if let Some(browser) = &self.browser {
+        if let Some(browser) = self.browser.as_ref().filter(|_| !self.keep_browser) {
             browser.shutdown().await;
         }
         self.terminal.shutdown().await;

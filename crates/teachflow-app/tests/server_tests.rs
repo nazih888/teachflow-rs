@@ -24,8 +24,13 @@ impl Server {
                 browser: BrowserSettings::default(),
                 options: EngineOptions::default(),
                 mock: true,
+                brain_chosen: true,
             },
         );
+        Self::run(state).await
+    }
+
+    async fn run(state: Arc<AppState>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = router(state.clone());
@@ -51,9 +56,9 @@ impl Server {
         self.get(path, &[("x-teachflow-token", self.state.token())]).await
     }
 
-    async fn start_task(&self, body: Value) -> Response {
+    async fn post(&self, path: &str, body: Value) -> Response {
         self.client
-            .post(format!("{}/api/tasks", self.base))
+            .post(format!("{}{path}", self.base))
             .header("x-teachflow-token", self.state.token())
             .json(&body)
             .send()
@@ -61,12 +66,25 @@ impl Server {
             .unwrap()
     }
 
-    async fn finished(&self) -> Value {
+    /// Send a message that has to be accepted. Returns the session.
+    async fn say(&self, body: Value) -> String {
+        let response = self.post("/api/messages", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent: Value = response.json().await.unwrap();
+        sent["session_id"].as_str().unwrap().to_string()
+    }
+
+    async fn session(&self, id: &str) -> Value {
+        self.signed_get(&format!("/api/sessions/{id}")).await.json().await.unwrap()
+    }
+
+    /// Wait for the end of the running task. Returns the session's last turn.
+    async fn finished(&self, id: &str) -> Value {
         for _ in 0..200 {
-            let state: Value = self.signed_get("/api/state").await.json().await.unwrap();
-            let phase = state["engine"]["phase"].as_str().unwrap_or("").to_string();
-            if ["completed", "failed", "stopped"].contains(&phase.as_str()) {
-                return state["engine"].clone();
+            let session = self.session(id).await;
+            let turn = session["turns"].as_array().unwrap().last().unwrap().clone();
+            if session["live"].is_null() && turn["status"] != "running" {
+                return turn;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -193,26 +211,150 @@ async fn the_saved_key_only_goes_to_its_own_address() {
     };
     let server = Server::start(dir.path(), brain).await;
 
-    let started = server.start_task(json!({ "goal": "Find a monitor", "base_url": other })).await;
-    assert_eq!(started.status(), StatusCode::OK);
-    server.finished().await;
+    let model = |base_url: &str| json!({ "kind": "http", "base_url": base_url, "model": "m" });
+    assert_eq!(server.post("/api/model", model(&other)).await.status(), StatusCode::OK);
+    let id = server.say(json!({ "text": "Find a monitor" })).await;
+    server.finished(&id).await;
     let seen = other_seen.lock().unwrap().clone();
     assert!(!seen.is_empty() && seen.iter().all(|k| k.is_none()), "{seen:?}");
 
-    let started = server.start_task(json!({ "goal": "Find a monitor" })).await;
-    assert_eq!(started.status(), StatusCode::OK);
-    server.finished().await;
+    assert_eq!(server.post("/api/model", model(&own)).await.status(), StatusCode::OK);
+    server.say(json!({ "text": "Find a monitor", "session_id": id })).await;
+    server.finished(&id).await;
     let seen = own_seen.lock().unwrap().clone();
     assert!(!seen.is_empty() && seen.iter().all(|k| k.as_deref() == Some("Bearer sk-saved")), "{seen:?}");
+
+    // The key is neither shown nor written to disk.
+    let state = server.signed_get("/api/state").await.text().await.unwrap();
+    assert!(!state.contains("sk-saved") && state.contains("has_api_key"));
+    let saved = std::fs::read_to_string(dir.path().join(".teachflow/dashboard.json")).unwrap();
+    assert!(!saved.contains("sk-saved"));
 }
 
 #[tokio::test]
 async fn the_demo_runs_without_questions_and_does_not_claim_to_be_verified() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;
-    let body = json!({ "goal": "Compare monitors under $300 and recommend the best one", "provider": "demo" });
-    assert_eq!(server.start_task(body).await.status(), StatusCode::OK);
-    let engine = server.finished().await;
-    assert_eq!(engine["phase"], "completed", "{}", engine["error"]);
-    assert_eq!(engine["completion"]["status"], "complete_on_claims");
+    let text = "Compare monitors under $300 and recommend the best one";
+    let id = server.say(json!({ "text": text })).await;
+    let turn = server.finished(&id).await;
+    assert_eq!(turn["status"], "completed", "{}", turn["error"]);
+    assert_eq!(turn["completion"]["status"], "complete_on_claims");
+    assert_eq!(turn["prompt"], text);
+    assert_eq!(turn["model"], "Demo");
+    let steps = turn["timeline"].as_array().unwrap();
+    assert!(steps.iter().any(|e| e["kind"] == "action" && e["data"]["input"].is_object()));
+
+    // The conversation goes on in the same session.
+    let again = server.say(json!({ "text": text, "session_id": id })).await;
+    assert_eq!(again, id);
+    server.finished(&id).await;
+    assert_eq!(server.session(&id).await["turns"].as_array().unwrap().len(), 2);
+    let state: Value = server.signed_get("/api/state").await.json().await.unwrap();
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(state["sessions"][0]["title"], text);
+}
+
+#[tokio::test]
+async fn one_task_at_a_time_and_stop_works_while_the_model_thinks() {
+    let silent = axum::Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        "too late"
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, silent).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let brain = BrainSettings {
+        kind: BrainProviderKind::Http,
+        base_url,
+        ..Default::default()
+    };
+    let server = Server::start(dir.path(), brain).await;
+    let id = server.say(json!({ "text": "Think about it" })).await;
+    let other = server.post("/api/messages", json!({ "text": "Something else" })).await;
+    assert_eq!(other.status(), StatusCode::CONFLICT);
+    assert_eq!(other.json::<Value>().await.unwrap()["code"], "busy");
+    let delete = server
+        .client
+        .delete(format!("{}/api/sessions/{id}", server.base))
+        .header("x-teachflow-token", server.state.token());
+    assert_eq!(delete.try_clone().unwrap().send().await.unwrap().status(), StatusCode::CONFLICT);
+
+    assert_eq!(server.post("/api/control/stop", json!({})).await.status(), StatusCode::OK);
+    assert_eq!(server.finished(&id).await["status"], "stopped");
+    assert_eq!(server.post("/api/control/stop", json!({})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(delete.send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(server.signed_get(&format!("/api/sessions/{id}")).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_new_user_is_asked_to_choose_a_chat_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = |brain_chosen| ServerDefaults {
+        brain: BrainSettings { kind: BrainProviderKind::Chat, ..Default::default() },
+        browser: BrowserSettings::default(),
+        options: EngineOptions::default(),
+        mock: true,
+        brain_chosen,
+    };
+    let server = Server::run(AppState::new(dir.path().to_path_buf(), defaults(false))).await;
+    let refused = server.post("/api/messages", json!({ "text": "hello" })).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(refused.json::<Value>().await.unwrap()["code"], "choose_model");
+    let state: Value = server.signed_get("/api/state").await.json().await.unwrap();
+    assert!(state["settings"]["model"].is_null());
+    assert!(state["sessions"].as_array().unwrap().is_empty());
+    assert!(state["chat_sites"].as_array().unwrap().len() >= 4);
+
+    // The choice is still there after a restart.
+    assert_eq!(server.post("/api/model", json!({ "kind": "demo" })).await.status(), StatusCode::OK);
+    let again = Server::run(AppState::new(dir.path().to_path_buf(), defaults(false))).await;
+    let state: Value = again.signed_get("/api/state").await.json().await.unwrap();
+    assert_eq!(state["settings"]["model"]["kind"], "demo");
+}
+
+#[tokio::test]
+async fn projects_are_folders_that_exist_and_are_not_ours() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    let server = Server::start(home.path(), BrainSettings::default()).await;
+    let inner = home.path().join(".teachflow");
+    std::fs::create_dir_all(&inner).unwrap();
+    for wrong in ["", "src", "/no/such/folder", inner.to_str().unwrap()] {
+        let response = server.post("/api/projects", json!({ "path": wrong })).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{wrong}");
+    }
+    let folder = project.path().canonicalize().unwrap().display().to_string();
+    let opened: Value = server.post("/api/projects", json!({ "path": folder })).await.json().await.unwrap();
+    assert!(opened["projects"].as_array().unwrap().contains(&json!(folder)));
+    let listed: Value = server
+        .signed_get(&format!("/api/folders?path={folder}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["folders"], json!(["src"]));
+
+    // Files of a session come from its own project.
+    std::fs::write(project.path().join("a.txt"), "from the project").unwrap();
+    let id = server.say(json!({ "text": "Compare monitors under $300 and recommend the best one", "folder": folder })).await;
+    server.finished(&id).await;
+    let file = server.signed_get(&format!("/api/files?path=a.txt&session={id}")).await;
+    assert_eq!(file.text().await.unwrap(), "from the project");
+    assert_eq!(server.signed_get("/api/files?path=a.txt").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_browser_panel_is_empty_until_a_chat_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    assert_eq!(server.signed_get("/api/browser/picture?after=0").await.status(), StatusCode::GONE);
+    let click = json!({ "events": [{ "type": "down", "x": 0.5, "y": 0.5, "button": "left" }] });
+    assert_eq!(server.post("/api/browser/input", click).await.status(), StatusCode::GONE);
+    let wrong = json!({ "events": [{ "type": "explode" }] });
+    assert_eq!(server.post("/api/browser/input", wrong).await.status(), StatusCode::BAD_REQUEST);
 }

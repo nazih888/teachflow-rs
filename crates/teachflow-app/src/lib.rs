@@ -3,6 +3,9 @@
 
 pub mod brain;
 pub mod chat_brain;
+pub mod desk;
 pub mod engine;
+pub mod hub;
 pub mod server;
+pub mod sessions;
 pub mod setup;

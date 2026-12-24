@@ -1034,3 +1034,92 @@ async fn files_and_failed_commands_reach_the_brain_unabridged() {
     assert!(prompts[1].contains(notes.trim_end()), "the file arrived cut or flattened");
     assert!(prompts[2].contains("stderr:\nthe real reason"), "the error output is missing");
 }
+
+#[tokio::test]
+async fn a_greeting_gets_an_answer_and_no_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let analysis = GoalAnalysis {
+        reply: Some("Hello! What shall we build?".into()),
+        ..GoalAnalysis::default()
+    };
+    let brain = Arc::new(ScriptedBrain::new(Some(analysis), vec![]));
+    let (engine, _mock) = spawn_engine(dir.path(), base_options("hello"), brain, |_| {});
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "{:?}", snap.error);
+    assert_eq!(snap.final_message.as_deref(), Some("Hello! What shall we build?"));
+    assert_eq!(snap.completion.unwrap().status, teachflow_core::completion::CompletionStatus::Answered);
+    assert!(snap.world.is_none());
+}
+
+#[tokio::test]
+async fn steps_show_what_they_did() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+    let goal = "Change b to 3";
+    let brain = Arc::new(ScriptedBrain::new(
+        Some(mock_analysis(goal)),
+        vec![
+            decision(ComputerAction::SearchFiles { query: "let b".into(), path: None }, "Find it"),
+            decision(
+                ComputerAction::EditFile {
+                    path: "a.rs".into(),
+                    old_text: "let b = 2;".into(),
+                    new_text: "let b = 3;".into(),
+                },
+                "Change it",
+            ),
+            decision(
+                ComputerAction::TerminalExec {
+                    command: "cat a.rs; exit 3".into(),
+                    timeout_ms: None,
+                    allow_outside_workspace: None,
+                    background: None,
+                },
+                "Look at it",
+            ),
+        ],
+    ));
+    let mut options = base_options(goal);
+    options.auto_approve_terminal = true;
+    let (engine, _mock) = spawn_engine(dir.path(), options, brain, |_| {});
+    let snap = wait_terminal(&engine).await;
+    let done: Vec<&serde_json::Value> = snap
+        .timeline
+        .iter()
+        .filter(|e| e.kind == "action" || e.kind == "action_failed")
+        .map(|e| &e.data)
+        .collect();
+    assert_eq!(done.len(), 3, "{}", timeline_dump(&snap));
+    assert!(done[0]["result"]["output"].as_str().unwrap().contains("a.rs:2: let b = 2;"));
+    assert_eq!(done[1]["input"]["path"], "a.rs");
+    assert!(done[1]["input"].get("new_text").is_none());
+    assert_eq!(done[1]["result"]["diff"]["added"], 1);
+    assert_eq!(done[2]["tool"], "terminal_exec");
+    assert_eq!(done[2]["result"]["exit_code"], 3);
+    assert_eq!(done[2]["result"]["output"], "let a = 1;\nlet b = 3;");
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_for_a_long_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let goal = "Wait for a long time";
+    let command = ComputerAction::TerminalExec {
+        command: "sleep 30".into(),
+        timeout_ms: None,
+        allow_outside_workspace: None,
+        background: None,
+    };
+    let brain = Arc::new(ScriptedBrain::new(
+        Some(mock_analysis(goal)),
+        vec![decision(command, "Wait")],
+    ));
+    let mut options = base_options(goal);
+    options.auto_approve_terminal = true;
+    let (engine, _mock) = spawn_engine(dir.path(), options, brain, |_| {});
+    wait_until(&engine, "the decision", |s| s.timeline.iter().any(|e| e.kind == "decision")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = Instant::now();
+    engine.request_stop();
+    assert_eq!(wait_terminal(&engine).await.phase, EnginePhase::Stopped);
+    assert!(asked.elapsed() < Duration::from_secs(5));
+}

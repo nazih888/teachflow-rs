@@ -547,6 +547,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<i32> {
         browser: resolved.browser.clone(),
         options: resolved.options.clone(),
         mock: resolved.mock,
+        brain_chosen: resolved.provider_chosen || resolved.mock || args.shared.chat_url.is_some(),
     };
     let state = AppState::new(resolved.workspace.clone(), defaults);
     println!("Teachflow UI:  {}", state.ui_url(&format!("http://{addr}")));

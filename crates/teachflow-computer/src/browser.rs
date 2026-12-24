@@ -7,11 +7,12 @@
 //! WebSocket and send CDP commands directly.
 
 use crate::cdp::CdpClient;
+use crate::display::{end_with_parent, HiddenDisplay};
 use crate::files::{make_artifact, sanitize_filename, sha256_hex, FileAdapter};
 use crate::perception::{build_observation, parse_raw_snapshot, AxSummary, SNAPSHOT_JS};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,9 @@ pub struct BrowserConfig {
     pub downloads_dir: PathBuf,
     /// Sites (origins or host names) reserved for the brain's chat.
     pub brain_url_markers: Vec<String>,
+    /// Keep Chrome's windows off the user's screen, because its pages are shown
+    /// inside Teachflow. Uses a hidden display, or headless mode without one.
+    pub hidden: bool,
 }
 
 impl BrowserConfig {
@@ -49,6 +53,7 @@ impl BrowserConfig {
             profile_dir: state.join("chrome-profile"),
             downloads_dir: workspace.join("downloads"),
             brain_url_markers: Vec::new(),
+            hidden: false,
         }
     }
 }
@@ -60,9 +65,16 @@ pub struct BrowserAdapter {
     attached: bool,
     child: Mutex<Option<Child>>,
     http: reqwest::Client,
-    files: FileAdapter,
-    brain_tab_id: Mutex<Option<String>>,
+    files: Mutex<FileAdapter>,
+    brain_tabs: Mutex<HashSet<String>>,
+    /// Which tab opened which; learned once per tab.
+    openers: Mutex<HashMap<String, Option<String>>>,
+    display: Mutex<Option<HiddenDisplay>>,
     closed: AtomicBool,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl BrowserAdapter {
@@ -89,8 +101,10 @@ impl BrowserAdapter {
                 attached: true,
                 child: Mutex::new(None),
                 http,
-                files,
-                brain_tab_id: Mutex::new(None),
+                files: Mutex::new(files),
+                brain_tabs: Mutex::default(),
+                openers: Mutex::default(),
+                display: Mutex::new(None),
                 closed: AtomicBool::new(false),
             };
             adapter.wait_for_version(Duration::from_secs(3)).await?;
@@ -102,7 +116,24 @@ impl BrowserAdapter {
         std::fs::create_dir_all(&cfg.profile_dir)
             .map_err(|e| ComputerError::Browser(format!("cannot create Chrome profile dir: {e}")))?;
 
+        let mut display = None;
+        let mut headless = cfg.headless;
+        if cfg.hidden && !headless {
+            let state = cfg.profile_dir.parent().unwrap_or(&cfg.profile_dir);
+            match HiddenDisplay::start(state).await {
+                Ok(started) => display = Some(started),
+                Err(reason) => {
+                    tracing::warn!("no hidden display ({reason}); Chrome runs without a window, which some chats refuse");
+                    headless = true;
+                }
+            }
+        }
+
         let mut cmd = Command::new(&chrome);
+        if let Some(display) = &display {
+            display.apply_to(&mut cmd);
+            cmd.arg("--ozone-platform=x11");
+        }
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", cfg.profile_dir.display()))
             .arg("--no-first-run")
@@ -118,7 +149,7 @@ impl BrowserAdapter {
             .arg("--disable-renderer-backgrounding")
             .arg(format!("--window-size={},{}", cfg.window_width, cfg.window_height))
             .arg("--window-position=40,40");
-        if cfg.headless {
+        if headless {
             cmd.arg("--headless=new").arg("--disable-gpu");
         }
         if let Ok(extra) = std::env::var("TEACHFLOW_CHROME_ARGS") {
@@ -131,6 +162,7 @@ impl BrowserAdapter {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        end_with_parent(&mut cmd);
 
         let child = cmd.spawn().map_err(|e| {
             ComputerError::Browser(format!("failed to launch Chrome at '{chrome}': {e}"))
@@ -144,8 +176,10 @@ impl BrowserAdapter {
             attached: false,
             child: Mutex::new(Some(child)),
             http,
-            files,
-            brain_tab_id: Mutex::new(None),
+            files: Mutex::new(files),
+            brain_tabs: Mutex::default(),
+            openers: Mutex::default(),
+            display: Mutex::new(display),
             closed: AtomicBool::new(false),
         };
         if let Err(err) = adapter.wait_for_version(Duration::from_secs(25)).await {
@@ -169,22 +203,37 @@ impl BrowserAdapter {
         self.attached
     }
 
-    pub fn files(&self) -> &FileAdapter {
-        &self.files
+    pub fn files(&self) -> FileAdapter {
+        locked(&self.files).clone()
     }
 
-    pub fn set_brain_tab(&self, tab_id: Option<String>) {
-        if let Ok(mut guard) = self.brain_tab_id.lock() {
-            *guard = tab_id;
+    /// Screenshots, uploads and downloads belong to the task that is running.
+    pub fn use_files(&self, files: FileAdapter) {
+        *locked(&self.files) = files;
+    }
+
+    /// Reserve a tab, and every window it opens, for a chat.
+    pub fn add_brain_tab(&self, tab_id: &str) {
+        locked(&self.brain_tabs).insert(tab_id.to_string());
+    }
+
+    /// `tab_id`, the tab that opened it, and so on.
+    fn ancestry(&self, tab_id: &str) -> Vec<String> {
+        let openers = locked(&self.openers);
+        let mut line = vec![tab_id.to_string()];
+        while let Some(Some(opener)) = line.last().and_then(|id| openers.get(id)) {
+            if line.contains(opener) {
+                break;
+            }
+            line.push(opener.clone());
         }
-    }
-
-    pub fn brain_tab_id(&self) -> Option<String> {
-        self.brain_tab_id.lock().ok().and_then(|g| g.clone())
+        line
     }
 
     fn is_brain_tab(&self, tab_id: &str, url: &str) -> bool {
-        if self.brain_tab_id().as_deref() == Some(tab_id) {
+        let line = self.ancestry(tab_id);
+        let brains = locked(&self.brain_tabs);
+        if line.iter().any(|id| brains.contains(id)) {
             return true;
         }
         self.cfg
@@ -196,7 +245,13 @@ impl BrowserAdapter {
     /// Can the user see and use this browser? False only for a headless Chrome
     /// that Teachflow started itself.
     pub fn is_visible(&self) -> bool {
-        self.attached || !self.cfg.headless
+        self.attached || !(self.cfg.headless || self.cfg.hidden)
+    }
+
+    /// Does Chrome run on a hidden display? The alternative to that and to a
+    /// visible window is headless mode.
+    pub fn has_hidden_display(&self) -> bool {
+        locked(&self.display).is_some()
     }
 
     #[allow(unused_assignments)]
@@ -243,6 +298,40 @@ impl BrowserAdapter {
             .json::<Value>()
             .await
             .map_err(|e| ComputerError::Browser(format!("invalid /json/version response: {e}")))
+    }
+
+    /// Find out who opened the tabs that are new. A chat's sign-in window has
+    /// to stay out of the agent's reach like the chat itself.
+    async fn learn_openers(&self, targets: &[Value]) {
+        let ids = |list: &[Value], key: &str| -> Vec<String> {
+            list.iter().filter_map(|t| t[key].as_str().map(str::to_string)).collect()
+        };
+        let known = |id: &String| locked(&self.openers).contains_key(id);
+        let new = ids(targets, "id");
+        if new.iter().all(known) {
+            return;
+        }
+        let Ok(all) = self.call_browser("Target.getTargets", json!({})).await else {
+            return;
+        };
+        let mut openers = locked(&self.openers);
+        for target in all["targetInfos"].as_array().into_iter().flatten() {
+            if let Some(id) = target["targetId"].as_str() {
+                openers.insert(id.to_string(), target["openerId"].as_str().map(str::to_string));
+            }
+        }
+        for id in new {
+            openers.entry(id).or_insert(None);
+        }
+    }
+
+    /// A tab and the windows that it opened, directly or indirectly.
+    pub async fn windows_of(&self, tab_id: &str) -> ComputerResult<Vec<TabInfo>> {
+        let tabs = self.list_tabs().await?;
+        Ok(tabs
+            .into_iter()
+            .filter(|t| self.ancestry(&t.id).iter().any(|id| id == tab_id))
+            .collect())
     }
 
     async fn targets(&self) -> ComputerResult<Vec<Value>> {
@@ -293,12 +382,9 @@ impl BrowserAdapter {
     }
 
     pub async fn list_tabs(&self) -> ComputerResult<Vec<TabInfo>> {
-        Ok(self
-            .targets()
-            .await?
-            .iter()
-            .filter_map(|t| self.target_to_tab(t))
-            .collect())
+        let targets = self.targets().await?;
+        self.learn_openers(&targets).await;
+        Ok(targets.iter().filter_map(|t| self.target_to_tab(t)).collect())
     }
 
     async fn ws_url(&self, tab_id: &str) -> ComputerResult<String> {
@@ -341,6 +427,15 @@ impl BrowserAdapter {
     }
 
     pub async fn open_tab(&self, url: &str, _name: Option<&str>) -> ComputerResult<TabInfo> {
+        if self.cfg.hidden && !self.attached {
+            // A tab in the window of a chat would put the chat in the
+            // background, where it stops drawing.
+            return self.open_window(url, self.cfg.window_width, self.cfg.window_height).await;
+        }
+        self.open_in_tab(url).await
+    }
+
+    async fn open_in_tab(&self, url: &str) -> ComputerResult<TabInfo> {
         let target_url = if url.trim().is_empty() { "about:blank" } else { url };
         let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
         let resp = self
@@ -407,6 +502,22 @@ impl BrowserAdapter {
     /// keeps rendering while the agent works somewhere else. Falls back to a
     /// normal tab when the browser cannot create windows.
     pub async fn open_window(&self, url: &str, width: u32, height: u32) -> ComputerResult<TabInfo> {
+        self.create_window(url, width, height, Duration::from_secs(12)).await
+    }
+
+    /// The same, but return at once while the page is still loading.
+    pub async fn open_window_early(&self, url: &str, width: u32, height: u32) -> ComputerResult<TabInfo> {
+        self.create_window(url, width, height, Duration::from_millis(200)).await
+    }
+
+    async fn create_window(
+        &self,
+        url: &str,
+        width: u32,
+        height: u32,
+        wait: Duration,
+    ) -> ComputerResult<TabInfo> {
+        let url = if url.trim().is_empty() { "about:blank" } else { url };
         let created = self
             .call_browser(
                 "Target.createTarget",
@@ -420,9 +531,9 @@ impl BrowserAdapter {
             .and_then(|v| v.as_str())
         {
             Some(id) => id.to_string(),
-            None => return self.open_tab(url, None).await,
+            None => return self.open_in_tab(url).await,
         };
-        let _ = self.wait_ready(&id, Duration::from_secs(12)).await;
+        let _ = self.wait_ready(&id, wait).await;
         self.list_tabs()
             .await?
             .into_iter()
@@ -436,11 +547,22 @@ impl BrowserAdapter {
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> ComputerResult<()> {
-        if self.brain_tab_id().as_deref() == Some(tab_id) {
+        if self.is_brain_tab(tab_id, "") {
             return Err(ComputerError::Policy(
                 "refusing to close the brain's own tab".into(),
             ));
         }
+        self.close_any_tab(tab_id).await
+    }
+
+    /// Close a chat that is no longer wanted.
+    pub async fn close_brain_tab(&self, tab_id: &str) -> ComputerResult<()> {
+        self.close_any_tab(tab_id).await?;
+        locked(&self.brain_tabs).remove(tab_id);
+        Ok(())
+    }
+
+    async fn close_any_tab(&self, tab_id: &str) -> ComputerResult<()> {
         // Make sure the tab exists first.
         self.ws_url(tab_id).await?;
         let resp = self
@@ -521,7 +643,8 @@ impl BrowserAdapter {
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
             return Ok(None);
         };
-        let dir = self.files.screenshots_dir()?;
+        let files = self.files();
+        let dir = files.screenshots_dir()?;
         let safe_tab: String = tab_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -533,7 +656,7 @@ impl BrowserAdapter {
             short_id()
         ));
         let digest = sha256_hex(&bytes);
-        let artifact = self.files.write_bytes(&path, &bytes)?;
+        let artifact = files.write_bytes(&path, &bytes)?;
         Ok(Some((artifact.path, digest)))
     }
 
@@ -952,7 +1075,7 @@ impl BrowserAdapter {
     }
 
     async fn action_upload(&self, tab_id: &str, ref_id: &str, path: &str) -> ComputerResult<ActionResult> {
-        let resolved = self.files.resolve(path, true)?;
+        let resolved = self.files().resolve(path, true)?;
         let real = resolved.path().to_path_buf();
         if !real.is_file() {
             return Err(ComputerError::File(format!(
@@ -1002,7 +1125,7 @@ impl BrowserAdapter {
         ref_id: &str,
         filename: Option<&str>,
     ) -> ComputerResult<ActionResult> {
-        let downloads = self.files.downloads_dir()?;
+        let downloads = self.files().downloads_dir()?;
         let mut client = self.connect(tab_id).await?;
         let download_dir = downloads.to_string_lossy().to_string();
         let set = client
@@ -1222,11 +1345,13 @@ impl BrowserAdapter {
                     .await
                     .is_ok()
             {
+                locked(&self.display).take();
                 return;
             }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+        locked(&self.display).take();
     }
 }
 
@@ -1474,6 +1599,7 @@ mod tests {
             profile_dir: std::env::temp_dir().join("tf-profile"),
             downloads_dir: std::env::temp_dir().join("tf-downloads"),
             brain_url_markers: vec![],
+            hidden: false,
         };
         // Do not fail the whole suite on machines without Chrome.
         if let Ok(path) = resolve_chrome(&cfg) {

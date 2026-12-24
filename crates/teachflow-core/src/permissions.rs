@@ -189,11 +189,18 @@ pub fn is_inside_workspace(workspace: &Path, raw: &str) -> bool {
 /// Teachflow's own state inside the workspace: browser profile, checkpoints.
 pub const STATE_DIR: &str = ".teachflow";
 
-/// True for paths inside Teachflow's state folder, except the screenshots,
-/// which are results the user and the agent may look at.
+/// True for paths inside a Teachflow state folder, wherever it is: the signed-in
+/// browser profile belongs to one folder, and a project can lie above or next
+/// to it. The workspace's own screenshots are results the user and the agent
+/// may look at.
 pub fn is_private_state(workspace: &Path, resolved: &Path) -> bool {
-    let state = canonical_workspace(workspace).join(STATE_DIR);
-    resolved.starts_with(&state) && !resolved.starts_with(state.join("screenshots"))
+    let root = canonical_workspace(workspace);
+    let inside = resolved.strip_prefix(&root).unwrap_or(resolved);
+    match inside.components().position(|c| c.as_os_str() == STATE_DIR) {
+        None => false,
+        Some(0) => !resolved.starts_with(root.join(STATE_DIR).join("screenshots")),
+        Some(_) => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -385,7 +392,9 @@ fn policy_text(action: &ComputerAction, world: &WorldState, purpose: &str) -> St
             text.push(' ');
             text.push_str(command);
         }
-        ComputerAction::ReadFile { path } | ComputerAction::WriteFile { path, .. } => {
+        ComputerAction::ReadFile { path }
+        | ComputerAction::WriteFile { path, .. }
+        | ComputerAction::EditFile { path, .. } => {
             text.push(' ');
             text.push_str(path);
         }
@@ -515,6 +524,7 @@ pub fn action_is_mutating(action: &ComputerAction) -> bool {
             | ComputerAction::Scroll { .. }
             | ComputerAction::ReadFile { .. }
             | ComputerAction::ListFiles
+            | ComputerAction::SearchFiles { .. }
             | ComputerAction::TerminalRead { .. }
             | ComputerAction::TerminalListJobs
             | ComputerAction::AskUser { .. }
@@ -1003,7 +1013,9 @@ pub fn check_action(
             }
         }
 
-        ComputerAction::ReadFile { path } => {
+        ComputerAction::SearchFiles { path: None, .. } => {}
+        ComputerAction::ReadFile { path }
+        | ComputerAction::SearchFiles { path: Some(path), .. } => {
             match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
@@ -1012,7 +1024,7 @@ pub fn check_action(
                 Err(err) => b.deny(format!("read path rejected: {err}")),
             }
         }
-        ComputerAction::WriteFile { path, .. } => {
+        ComputerAction::WriteFile { path, .. } | ComputerAction::EditFile { path, .. } => {
             match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
@@ -1371,6 +1383,19 @@ mod tests {
         assert!(check_action(&read, &world.permissions, &world, &ws, "").is_deny());
         let write = ComputerAction::WriteFile { path: "out.txt".into(), content: "x".into() };
         assert!(check_action(&write, &world.permissions, &world, &ws, "").is_allow());
+        let edit = |path: &str| ComputerAction::EditFile {
+            path: path.into(),
+            old_text: "a".into(),
+            new_text: "b".into(),
+        };
+        assert!(check_action(&edit("src/main.rs"), &world.permissions, &world, &ws, "").is_allow());
+        assert!(check_action(&edit("../other/main.rs"), &world.permissions, &world, &ws, "").is_deny());
+        let search = |path: Option<&str>| ComputerAction::SearchFiles {
+            query: "root".into(),
+            path: path.map(str::to_string),
+        };
+        assert!(check_action(&search(None), &world.permissions, &world, &ws, "").is_allow());
+        assert!(check_action(&search(Some("/etc")), &world.permissions, &world, &ws, "").is_deny());
     }
 
     #[test]
@@ -1478,6 +1503,13 @@ mod tests {
         assert!(check_action(&sneaky, &world.permissions, &world, &ws, "").is_deny());
         let write = ComputerAction::WriteFile { path: ".teachflow/x.txt".into(), content: "x".into() };
         assert!(check_action(&write, &world.permissions, &world, &ws, "").is_deny());
+        // A project can contain the folder that holds the profile.
+        let nested = ComputerAction::ReadFile { path: "Teachflow/.teachflow/chrome-profile/Cookies".into() };
+        assert!(check_action(&nested, &world.permissions, &world, &ws, "").is_deny());
+        let search = ComputerAction::SearchFiles { query: "session".into(), path: Some("Teachflow/.teachflow".into()) };
+        assert!(check_action(&search, &world.permissions, &world, &ws, "").is_deny());
+        let shot = ComputerAction::ReadFile { path: ".teachflow/screenshots/a.png".into() };
+        assert!(check_action(&shot, &world.permissions, &world, &ws, "").is_allow());
         let upload = ComputerAction::UploadFile {
             tab_id: "tab1".into(),
             ref_id: "e1".into(),

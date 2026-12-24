@@ -430,6 +430,9 @@ pub fn normalize_goal_analysis(mut value: Value) -> Value {
     if let Some(questions) = obj.get_mut("clarification_questions") {
         string_array(questions);
     }
+    if obj.get("reply").map(|v| !v.is_string()).unwrap_or(false) {
+        obj.remove("reply");
+    }
     if !obj.contains_key("needs_clarification") {
         let has_questions = obj
             .get("clarification_questions")
@@ -466,7 +469,9 @@ fn canonical_tool(tool: &str) -> String {
         "sleep" | "pause" | "delay" => "wait",
         "read" | "read_text_file" | "open_file" => "read_file",
         "write" | "write_text_file" | "save_file_content" => "write_file",
+        "edit" | "replace" | "str_replace" | "replace_in_file" | "modify_file" => "edit_file",
         "ls" | "list_dir" | "list_directory" | "dir" => "list_files",
+        "grep" | "search" | "find" | "find_in_files" | "search_code" => "search_files",
         "bash" | "shell" | "run" | "exec" | "execute" | "execute_command" | "terminal"
         | "run_command" | "shell_command" => "terminal_exec",
         "spawn" | "start_process" | "background_command" => "terminal_spawn",
@@ -647,6 +652,24 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             }
             required_string(map, "content");
         }
+        "edit_file" => {
+            for (key, names) in [
+                ("path", &["path", "file", "file_path", "filename"][..]),
+                ("old_text", &["old_text", "old", "old_string", "old_str", "find", "search"][..]),
+                ("new_text", &["new_text", "new", "new_string", "new_str", "replace", "replacement"][..]),
+            ] {
+                // An edit without its new text would quietly delete the old one.
+                let text = take_string(map, names)
+                    .ok_or_else(|| format!("edit_file needs '{key}' (new_text may be empty to delete the passage)"))?;
+                map.insert(key.to_string(), Value::String(text));
+            }
+        }
+        "search_files" => {
+            if let Some(query) = take_string(map, &["query", "pattern", "text", "regex"]) {
+                map.insert("query".to_string(), Value::String(query));
+            }
+            required_string(map, "query");
+        }
         "terminal_exec" | "terminal_spawn" => {
             if let Some(command) = take_string(map, &["command", "cmd", "script", "code"]) {
                 map.insert("command".to_string(), Value::String(command));
@@ -689,7 +712,7 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
         "list_tabs" | "list_files" | "terminal_list_jobs" => {}
         other => {
             return Err(format!(
-                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, list_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, ask_user, finish"
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, ask_user, finish"
             ));
         }
     }
@@ -1144,6 +1167,32 @@ mod tests {
         }
         let expected = decision.expected_outcome.unwrap();
         assert_eq!(expected.kind, OutcomeKind::DialogVisible);
+    }
+
+    #[test]
+    fn edits_and_searches_accept_the_usual_names() {
+        let text = r#"{"tool":"str_replace","file_path":"src/a.rs","old_string":"let a = 1;","new_string":""}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::EditFile { path, old_text, new_text } => {
+                assert_eq!((path.as_str(), old_text.as_str(), new_text.as_str()), ("src/a.rs", "let a = 1;", ""));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let incomplete = r#"{"action":{"tool":"edit_file","path":"a.rs","old_text":"x"}}"#;
+        assert!(parse_decision(incomplete, &world()).unwrap_err().contains("new_text"));
+        let text = r#"{"action":{"tool":"grep","pattern":"fn main"}}"#;
+        assert!(matches!(
+            parse_decision(text, &world()).unwrap().action.unwrap(),
+            ComputerAction::SearchFiles { query, path: None } if query == "fn main"
+        ));
+    }
+
+    #[test]
+    fn a_plain_answer_needs_no_task() {
+        let analysis = parse_goal_analysis(r#"{"turn":"t-1","reply":"Hello! What shall we build?"}"#).unwrap();
+        assert_eq!(analysis.reply.as_deref(), Some("Hello! What shall we build?"));
+        let analysis = parse_goal_analysis(r#"{"objective":"x","reply":null}"#).unwrap();
+        assert_eq!(analysis.reply, None);
     }
 
     #[test]

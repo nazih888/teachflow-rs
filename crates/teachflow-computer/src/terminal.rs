@@ -94,10 +94,28 @@ async fn kill_tree(child: &mut Child) {
     let _ = child.kill().await;
 }
 
+/// Stops a command with everything it started when nobody waits for it any more,
+/// which is what happens when the user presses stop.
+struct Abandoned(Option<u32>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            // SAFETY: kill() takes plain integers and touches no memory.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TerminalManager {
     workspace: PathBuf,
     sandbox: Option<PathBuf>,
+    /// Folders that commands must not see, besides the workspace's own state.
+    hidden: Vec<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
     order: Arc<Mutex<Vec<String>>>,
 }
@@ -129,6 +147,7 @@ impl TerminalManager {
         Self {
             workspace: workspace.into(),
             sandbox: find_sandbox(),
+            hidden: Vec::new(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             order: Arc::new(Mutex::new(Vec::new())),
         }
@@ -136,6 +155,11 @@ impl TerminalManager {
 
     pub fn workspace(&self) -> &PathBuf {
         &self.workspace
+    }
+
+    /// Keep commands from seeing `path`, when they run in the sandbox.
+    pub fn hide(&mut self, path: PathBuf) {
+        self.hidden.push(path);
     }
 
     /// Are commands confined to the workspace on this machine?
@@ -160,8 +184,10 @@ impl TerminalManager {
         let workspace = self.workspace.as_os_str();
         push(&["--bind".as_ref(), workspace, workspace]);
         let state = self.workspace.join(STATE_DIR);
-        if state.is_dir() {
-            push(&["--tmpfs".as_ref(), state.as_os_str()]);
+        for path in std::iter::once(&state).chain(&self.hidden) {
+            if path.is_dir() {
+                push(&["--tmpfs".as_ref(), path.as_os_str()]);
+            }
         }
         push(&["--chdir".as_ref(), workspace, "bash".as_ref(), "-c".as_ref()]);
         args
@@ -256,6 +282,7 @@ impl TerminalManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| ComputerError::Terminal(format!("failed to start command: {e}")))?;
+        let mut abandoned = Abandoned(child.id());
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stdout_buf = Arc::new(Mutex::new(String::new()));
@@ -279,6 +306,7 @@ impl TerminalManager {
                 None
             }
         };
+        abandoned.0 = None;
         // Let reader tasks flush.
         tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -604,6 +632,16 @@ mod tests {
 
         let profile = terminal.exec("cat .teachflow/chrome-profile/Cookies", None, false, false).await.unwrap();
         assert!(!profile.ok, "the browser profile is readable from the terminal");
+
+        // The profile of the app is somewhere else when the task works in
+        // another project.
+        let home = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::write(home.path().join("Cookies"), "session").unwrap();
+        let read = format!("cat '{}'", home.path().join("Cookies").display());
+        assert!(terminal.exec(&read, None, false, false).await.unwrap().ok);
+        let mut careful = terminal.clone();
+        careful.hide(home.path().to_path_buf());
+        assert!(!careful.exec(&read, None, false, false).await.unwrap().ok);
     }
 
     #[tokio::test]

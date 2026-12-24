@@ -459,15 +459,13 @@ impl AgentComputer for MockComputer {
                 Ok(result)
             }
             ComputerAction::WriteFile { path, content } => {
-                let artifact = self.files.write_file(path, content, false)?;
-                let mut result = ActionResult::ok(format!(
-                    "Wrote {} ({} bytes)",
-                    artifact.name, artifact.bytes
-                ));
-                result.mutated = true;
-                result.data = json!({ "path": artifact.path, "artifact": artifact });
-                result.artifact = Some(artifact);
-                Ok(result)
+                self.files.write_step(path, content, false)
+            }
+            ComputerAction::EditFile { path, old_text, new_text } => {
+                self.files.edit_step(path, old_text, new_text, false)
+            }
+            ComputerAction::SearchFiles { query, path } => {
+                self.files.search(query, path.as_deref(), false)
             }
             ComputerAction::ListFiles => {
                 let entries = self.files.list_files()?;

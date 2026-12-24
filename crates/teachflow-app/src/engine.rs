@@ -62,6 +62,8 @@ pub struct EngineOptions {
     pub trusted_origins: Vec<String>,
     /// Run terminal commands without showing them to the user first.
     pub auto_approve_terminal: bool,
+    /// What was asked and done earlier in the same conversation.
+    pub session_history: String,
 }
 
 impl Default for EngineOptions {
@@ -86,6 +88,7 @@ impl Default for EngineOptions {
             model: None,
             trusted_origins: Vec::new(),
             auto_approve_terminal: false,
+            session_history: String::new(),
         }
     }
 }
@@ -350,6 +353,20 @@ impl Engine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The part of the state that changes all the time, without the timeline.
+    pub fn live_view(&self) -> Value {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        json!({
+            "phase": s.phase,
+            "cycle": s.cycle,
+            "pending_approval": s.pending_approval,
+            "pending_prompt": s.pending_prompt,
+            "nonce": s.turn_nonce,
+            "plan": crate::sessions::plan_view(&s),
+            "active_tab": s.world.as_ref().and_then(|w| w.environment.active_tab_id.clone()),
+        })
     }
 
     pub fn phase(&self) -> EnginePhase {
@@ -1396,7 +1413,8 @@ impl Engine {
         let ctx = ContextManager::new(
             self.options.context_budget,
             self.options.context_max_elements,
-        );
+        )
+        .with_session(&self.options.session_history);
 
         if self.options.resume_from.is_none() && self.options.goal.trim().is_empty() {
             self.end_before_start(EnginePhase::Failed, "no goal was provided");
@@ -1516,6 +1534,24 @@ impl Engine {
                 self.end_before_start(EnginePhase::Failed, &err.to_string());
                 return;
             }
+            // A greeting or a question about the conversation needs no plan.
+            if let Some(reply) = analyzed.as_ref().ok().and_then(plain_reply) {
+                self.with_state(|s| {
+                    s.phase = EnginePhase::Completed;
+                    s.final_message = Some(reply.clone());
+                    s.completion = Some(CompletionReport::answered());
+                    s.finished_at = Some(Utc::now());
+                });
+                self.push_timeline(
+                    0,
+                    "finished",
+                    "Answered",
+                    reply,
+                    json!({ "completion_status": CompletionStatus::Answered }),
+                );
+                self.emit("finished", None);
+                return;
+            }
             let analysis = match analyzed {
                 Ok(analysis) => {
                     self.push_timeline(
@@ -1546,6 +1582,7 @@ impl Engine {
                         initial_plan: intent::baseline_plan(&baseline),
                         needs_clarification: false,
                         clarification_questions: Vec::new(),
+                        reply: None,
                     }
                 }
             };
@@ -2156,6 +2193,11 @@ impl Engine {
                 .map(|a| a.tool_name())
                 .unwrap_or("update_state");
             let decision_detail = decision_detail_text(&decision, &summary);
+            let input = decision
+                .action
+                .as_ref()
+                .map(|a| action_input(a, &world))
+                .unwrap_or(Value::Null);
             self.push_timeline(
                 cycle,
                 "decision",
@@ -2165,6 +2207,7 @@ impl Engine {
                     "tool": tool_name,
                     "has_action": decision.action.is_some(),
                     "purpose": decision.purpose,
+                    "input": input,
                     "new_facts": summary.new_facts,
                     "updated_facts": summary.updated_facts,
                     "requirement_changes": summary.requirement_changes,
@@ -2382,7 +2425,7 @@ impl Engine {
                                 "policy_denied",
                                 format!("Denied: {tool}"),
                                 reason.clone(),
-                                json!({ "tool": tool, "reason": reason }),
+                                json!({ "tool": tool, "reason": reason, "input": input }),
                             );
                             let eval = tracker.record(
                                 &world,
@@ -2444,7 +2487,7 @@ impl Engine {
                                         "approval_denied",
                                         format!("Approval denied: {tool}"),
                                         detail,
-                                        json!({ "tool": tool }),
+                                        json!({ "tool": tool, "input": input }),
                                     );
                                     let eval = tracker.record(
                                         &world,
@@ -2501,6 +2544,8 @@ impl Engine {
                         .map(|t| world.is_authorized_tab(t))
                         .unwrap_or(false);
 
+                    // What the user can open to see the result of this step.
+                    let mut shown = json!({});
                     let outcome = if let ComputerAction::Observe { tab_id, .. } = &action {
                         let resolved = tab_id.clone().or_else(|| world.active_or_first_tab());
                         match resolved {
@@ -2543,9 +2588,18 @@ impl Engine {
                     } else {
                         self.computer
                             .set_allow_outside(world.permissions.allow_outside_workspace);
-                        match self.computer.execute(&action).await {
-                            Ok(res) if res.ok => ExecOutcome::Success(res),
+                        // A command can run for minutes; stop must not wait for it.
+                        let Some(done) = self.until_stopped(self.computer.execute(&action)).await else {
+                            terminal = Some(EnginePhase::Stopped);
+                            break;
+                        };
+                        match done {
+                            Ok(res) if res.ok => {
+                                shown = shown_result(&action, &res);
+                                ExecOutcome::Success(res)
+                            }
                             Ok(res) => {
+                                shown = shown_result(&action, &res);
                                 // A failing build explains itself in its output.
                                 self.keep_tool_output(&action, &res, &mut tool_output);
                                 ExecOutcome::Failure(res.summary)
@@ -2572,7 +2626,7 @@ impl Engine {
                                 "action_failed",
                                 format!("Action failed: {tool}"),
                                 err_text.clone(),
-                                json!({ "tool": tool, "error": err_text }),
+                                json!({ "tool": tool, "error": err_text, "input": input, "result": shown }),
                             );
                             let eval = tracker.record(
                                 &world,
@@ -2617,7 +2671,9 @@ impl Engine {
                             "ok": true,
                             "mutated": result.mutated,
                             "navigated": result.navigated,
-                            "is_publication": is_publication
+                            "is_publication": is_publication,
+                            "input": input,
+                            "result": shown
                         }),
                     );
 
@@ -3040,6 +3096,79 @@ fn decision_detail_text(decision: &BrainDecision, summary: &WorldUpdateSummary) 
     }
 }
 
+/// The answer to a message that asks for nothing else.
+fn plain_reply(analysis: &GoalAnalysis) -> Option<String> {
+    let reply = analysis.reply.as_deref()?.trim();
+    let nothing_to_do = analysis.initial_plan.is_empty() && !analysis.needs_clarification;
+    (nothing_to_do && !reply.is_empty()).then(|| reply.to_string())
+}
+
+/// What an action works on, for showing it to the user. File contents are left
+/// out; the result shows them as a diff.
+fn action_input(action: &ComputerAction, world: &WorldState) -> Value {
+    let mut input = serde_json::to_value(action).unwrap_or(Value::Null);
+    let Some(map) = input.as_object_mut() else {
+        return input;
+    };
+    for key in ["tool", "content", "old_text", "new_text"] {
+        map.remove(key);
+    }
+    map.retain(|_, value| !value.is_null());
+    for value in map.values_mut() {
+        if let Some(text) = value.as_str() {
+            *value = json!(truncate_chars(text, 2_000));
+        }
+    }
+    let element = action.ref_id().and_then(|ref_id| {
+        let seen = world.last_observation.as_ref()?;
+        (Some(seen.tab_id.as_str()) == action.tab_id()).then(|| seen.element(ref_id))?
+    });
+    if let Some(element) = element {
+        let name = [&element.label, &element.text].into_iter().find(|t| !t.trim().is_empty());
+        if let Some(name) = name {
+            map.insert("element".into(), json!(truncate_chars(name.trim(), 120)));
+        }
+    }
+    input
+}
+
+/// The part of a result that the user can open under a step.
+fn shown_result(action: &ComputerAction, result: &ActionResult) -> Value {
+    const MAX: usize = 8_000;
+    let data = &result.data;
+    let text = |key: &str| data[key].as_str().unwrap_or("").trim_end();
+    // The end of a long output usually has the reason or the summary.
+    let tail = |text: &str| {
+        let count = text.chars().count();
+        if count <= MAX {
+            text.to_string()
+        } else {
+            format!("…\n{}", text.chars().skip(count - MAX).collect::<String>())
+        }
+    };
+    match action {
+        ComputerAction::TerminalExec { .. }
+        | ComputerAction::TerminalSpawn { .. }
+        | ComputerAction::TerminalRead { .. } => {
+            let parts: Vec<&str> = [text("stdout"), text("stderr")].into_iter().filter(|t| !t.is_empty()).collect();
+            json!({
+                "output": tail(&parts.join("\n")),
+                "exit_code": data["exit_code"],
+                "duration_ms": data["duration_ms"],
+                "timed_out": data["timed_out"],
+                "job_id": data["job_id"],
+            })
+        }
+        ComputerAction::WriteFile { .. } | ComputerAction::EditFile { .. } => json!({ "diff": data["diff"] }),
+        ComputerAction::ReadFile { .. } => json!({ "lines": text("content").lines().count() }),
+        ComputerAction::ExtractText { .. } => json!({ "output": truncate_chars(text("text"), MAX) }),
+        ComputerAction::SearchFiles { .. } | ComputerAction::ListFiles => {
+            json!({ "output": tool_output_text(action, result).map(|t| truncate_chars(&t, MAX)) })
+        }
+        _ => json!({}),
+    }
+}
+
 /// The readable part of a tool result, if it has one. The context manager
 /// decides how much of it fits into the next prompt.
 fn tool_output_text(action: &ComputerAction, result: &ActionResult) -> Option<String> {
@@ -3089,6 +3218,25 @@ fn tool_output_text(action: &ComputerAction, result: &ActionResult) -> Option<St
                     .collect();
                 notes.push(format!("Open browser tabs:\n{}", lines.join("\n")));
             }
+        }
+        ComputerAction::SearchFiles { query, .. } => {
+            let hits = data.get("hits").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let lines: Vec<String> = hits
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{}:{}: {}",
+                        h["path"].as_str().unwrap_or("?"),
+                        h["line"],
+                        h["text"].as_str().unwrap_or("").trim()
+                    )
+                })
+                .collect();
+            notes.push(if lines.is_empty() {
+                format!("No file contains \"{query}\".")
+            } else {
+                format!("Matches for \"{query}\" (file:line: text):\n{}", lines.join("\n"))
+            });
         }
         ComputerAction::ListFiles { .. } => {
             if let Some(files) = data.get("files").and_then(|v| v.as_array()) {

@@ -1051,7 +1051,19 @@ pub enum ComputerAction {
         path: String,
         content: String,
     },
+    /// Replace one passage of an existing file.
+    EditFile {
+        path: String,
+        old_text: String,
+        new_text: String,
+    },
     ListFiles,
+    /// Find text in the workspace files.
+    SearchFiles {
+        query: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
     TerminalExec {
         command: String,
         #[serde(default)]
@@ -1120,7 +1132,9 @@ impl ComputerAction {
             ComputerAction::Wait { .. } => "wait",
             ComputerAction::ReadFile { .. } => "read_file",
             ComputerAction::WriteFile { .. } => "write_file",
+            ComputerAction::EditFile { .. } => "edit_file",
             ComputerAction::ListFiles => "list_files",
+            ComputerAction::SearchFiles { .. } => "search_files",
             ComputerAction::TerminalExec { .. } => "terminal_exec",
             ComputerAction::TerminalSpawn { .. } => "terminal_spawn",
             ComputerAction::TerminalWrite { .. } => "terminal_write",
@@ -1182,6 +1196,13 @@ impl ComputerAction {
             ComputerAction::ExtractText { tab_id, ref_id } => format!("extract:{tab_id}:{ref_id}"),
             ComputerAction::Observe { tab_id, .. } => format!("observe:{tab_id:?}"),
             ComputerAction::Wait { ms, .. } => format!("wait:{ms}"),
+            // Reading ten files is not doing the same thing ten times.
+            ComputerAction::ReadFile { path } => format!("read:{path}"),
+            ComputerAction::SearchFiles { query, path } => format!("search:{query}:{path:?}"),
+            ComputerAction::EditFile { path, old_text, .. } => {
+                let preview: String = old_text.chars().take(60).collect();
+                format!("edit:{path}:{preview}")
+            }
             other => format!("{}:{:?}", other.tool_name(), other.tab_id()),
         }
     }
@@ -1639,6 +1660,9 @@ pub struct GoalAnalysis {
     pub needs_clarification: bool,
     #[serde(default)]
     pub clarification_questions: Vec<String>,
+    /// The complete answer, when the message needs nothing but an answer.
+    #[serde(default)]
+    pub reply: Option<String>,
 }
 
 impl Default for TaskSpec {

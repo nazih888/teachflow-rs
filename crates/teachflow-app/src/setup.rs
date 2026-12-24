@@ -122,6 +122,55 @@ pub struct Runtime {
     pub brain: Arc<dyn BrainProvider>,
     pub browser: Option<Arc<BrowserAdapter>>,
     pub workspace: PathBuf,
+    /// Knows which files the task changed.
+    pub files: FileAdapter,
+}
+
+/// What a task gets from the dashboard, where the browser and the chat live
+/// longer than one task.
+#[derive(Default)]
+pub struct Borrowed {
+    pub browser: Option<Arc<BrowserAdapter>>,
+    pub chat: Option<Arc<ChatBrain>>,
+    /// Sites of all open chats, off-limits to the agent.
+    pub chat_markers: Vec<String>,
+    /// The folder with the signed-in browser profile.
+    pub private_dir: Option<PathBuf>,
+}
+
+/// Build a runtime around things that belong to somebody else. Ending the task
+/// leaves them open.
+pub fn build_borrowing_runtime(req: RuntimeRequest, borrowed: Borrowed) -> anyhow::Result<Runtime> {
+    let files = FileAdapter::new(&req.workspace)
+        .map_err(|e| anyhow!("cannot use the folder {}: {e}", req.workspace.display()))?;
+    let mut options = req.options;
+    let brain: Arc<dyn BrainProvider> = match (req.brain.kind, borrowed.chat) {
+        (BrainProviderKind::Http, _) => build_http_brain(&req.brain)?,
+        (BrainProviderKind::Chat, Some(chat)) => {
+            options.brain_tab_id = Some(chat.tab_id().to_string());
+            chat
+        }
+        (BrainProviderKind::Chat, None) => return Err(anyhow!("the chat is not open")),
+        (BrainProviderKind::Demo, _) => Arc::new(DemoBrain::new()),
+    };
+    options.brain_url_markers = borrowed.chat_markers;
+    if let Some(browser) = &borrowed.browser {
+        browser.use_files(files.clone());
+    }
+    let mut controller = ComputerController::new(borrowed.browser.clone(), files.clone()).borrow_browser();
+    if let Some(dir) = borrowed.private_dir {
+        controller = controller.hide_from_terminal(dir);
+    }
+    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
+    let engine = Arc::new(Engine::new(options, brain.clone(), computer.clone(), files.clone()));
+    Ok(Runtime {
+        engine,
+        computer,
+        brain,
+        browser: borrowed.browser,
+        workspace: req.workspace,
+        files,
+    })
 }
 
 impl Runtime {
@@ -166,6 +215,8 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
     if use_mock {
         let mock = MockComputer::new(&workspace)
             .map_err(|e| anyhow!("cannot initialise mock computer: {e}"))?;
+        // The same files, so that the changes made through it are known.
+        let files = mock.files().clone();
         let computer: Arc<dyn AgentComputer> = Arc::new(mock);
         let brain: Arc<dyn BrainProvider> = match req.brain.kind {
             BrainProviderKind::Http => build_http_brain(&req.brain)?,
@@ -179,7 +230,7 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
             options,
             brain.clone(),
             computer.clone(),
-            files,
+            files.clone(),
         ));
         return Ok(Runtime {
             engine,
@@ -187,6 +238,7 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
             brain,
             browser: None,
             workspace,
+            files,
         });
     }
 
@@ -231,7 +283,7 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
         options,
         brain.clone(),
         computer.clone(),
-        files,
+        files.clone(),
     ));
     Ok(Runtime {
         engine,
@@ -239,6 +291,7 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
         brain,
         browser: Some(browser),
         workspace,
+        files,
     })
 }
 

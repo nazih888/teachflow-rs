@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use teachflow_computer::BrowserAdapter;
+use teachflow_computer::{BrowserAdapter, CdpClient};
 use teachflow_core::computer::ComputerError;
 use teachflow_core::context::DECISION_HEADER;
 use teachflow_core::protocol;
@@ -64,7 +64,8 @@ pub const CHAT_SITES: &[ChatSite] = &[
     },
 ];
 
-fn known_site(url: &str) -> Option<&'static ChatSite> {
+/// The site a chat address belongs to, when it is one of the known ones.
+pub fn known_site(url: &str) -> Option<&'static ChatSite> {
     CHAT_SITES
         .iter()
         .find(|site| site.hosts.iter().any(|host| url_matches_marker(url, host)))
@@ -388,6 +389,35 @@ fn check_turn(reply: &str, turn: &str) -> Result<(), String> {
 // ChatBrain
 // ---------------------------------------------------------------------------
 
+/// How far a chat is, for showing it next to its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatStatus {
+    Opening,
+    /// There is no message box yet, so the user has to sign in.
+    SignIn,
+    /// It works without an account, usually for a few messages only.
+    Guest,
+    /// The site wants to check that a person is there.
+    Challenge,
+    Ready,
+    Closed,
+}
+
+impl ChatStatus {
+    /// Can it answer now?
+    pub fn is_usable(self) -> bool {
+        matches!(self, ChatStatus::Ready | ChatStatus::Guest)
+    }
+}
+
+/// Where the user finds the chat page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    OwnWindow,
+    MiniBrowser,
+}
+
 pub struct ChatBrain {
     browser: Arc<BrowserAdapter>,
     tab_id: String,
@@ -396,6 +426,11 @@ pub struct ChatBrain {
     timeout: Duration,
     name: String,
     user_can_see: bool,
+    place: Place,
+    opened_at: Instant,
+    /// Keeps the page behaving as if its window was in front. The setting
+    /// lasts as long as this connection.
+    _awake: std::sync::Mutex<Option<CdpClient>>,
     settled: AtomicBool,
     shown: AtomicBool,
     signed_out_is_fine: AtomicBool,
@@ -416,16 +451,25 @@ impl ChatBrain {
             )));
         }
         let tab = browser
-            .open_window(url, CHAT_WINDOW.0, CHAT_WINDOW.1)
+            .open_window_early(url, CHAT_WINDOW.0, CHAT_WINDOW.1)
             .await
             .map_err(|e| BrainError::Request(format!("cannot open the chat page {url}: {e}")))?;
-        browser.set_brain_tab(Some(tab.id.clone()));
+        browser.add_brain_tab(&tab.id);
+        let mut awake = browser.connect(&tab.id).await.ok();
+        if let Some(client) = &mut awake {
+            let _ = client
+                .call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+                .await;
+        }
         let host = url::Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
         Ok(Self {
             user_can_see: browser.is_visible(),
+            place: Place::OwnWindow,
+            opened_at: Instant::now(),
+            _awake: std::sync::Mutex::new(awake),
             browser,
             tab_id: tab.id,
             url: url.to_string(),
@@ -450,13 +494,62 @@ impl ChatBrain {
         self
     }
 
+    /// The chat is shown inside the Teachflow window, where the user can always
+    /// act in it.
+    pub fn in_mini_browser(mut self) -> Self {
+        self.place = Place::MiniBrowser;
+        self.user_can_see = true;
+        self
+    }
+
+    fn place_name(&self) -> &'static str {
+        match self.place {
+            Place::OwnWindow => "in the chat window that just opened",
+            Place::MiniBrowser => "in the browser panel",
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Look at the page without changing anything.
+    pub async fn status(&self) -> ChatStatus {
+        let Ok(probe) = self.probe().await else {
+            return ChatStatus::Closed;
+        };
+        if probe.composer {
+            return if probe.sign_in { ChatStatus::Guest } else { ChatStatus::Ready };
+        }
+        if probe.challenge {
+            return ChatStatus::Challenge;
+        }
+        // An empty page is still on its way, but not forever.
+        let young = self.opened_at.elapsed() < Duration::from_secs(12);
+        if probe.loading || (young && !probe.sign_in) {
+            ChatStatus::Opening
+        } else {
+            ChatStatus::SignIn
+        }
+    }
+
+    /// The next task is about something else, so it starts a conversation of
+    /// its own. Nothing happens while the current one is still empty.
+    pub async fn start_over(&self) -> Result<(), BrainError> {
+        let mut conversation = self.conversation.lock().await;
+        if conversation.turns == 0 {
+            return Ok(());
+        }
+        self.new_conversation(&mut conversation).await
+    }
+
     async fn run_script(&self, body: &str) -> Result<Value, BrainError> {
         self.browser
             .evaluate(&self.tab_id, &page_script(&self.selectors, body))
             .await
             .map_err(|e| match e {
                 ComputerError::TabNotFound(_) => BrainError::NotConfigured(
-                    "the chat window was closed, so the task has no brain. Resume the task to open it again.".into(),
+                    "the chat was closed, so the task has no brain. Open it again and continue.".into(),
                 ),
                 other => BrainError::Request(format!("cannot reach the chat page: {other}")),
             })
@@ -489,8 +582,9 @@ impl ChatBrain {
             return ask.then(|| BrainHandoff {
                 kind: BrainHandoffKind::SignIn,
                 message: format!(
-                    "Sign in to {} in the chat window that just opened. I continue by myself as soon as you are in. You can also continue without signing in, but the chat may then stop after a few messages.",
-                    self.site_name()
+                    "Sign in to {} {}. I continue by myself as soon as you are in. You can also continue without signing in, but the chat may then stop after a few messages.",
+                    self.site_name(),
+                    self.place_name()
                 ),
                 optional: true,
             });
@@ -499,8 +593,9 @@ impl ChatBrain {
             return Some(BrainHandoff {
                 kind: BrainHandoffKind::Challenge,
                 message: format!(
-                    "{} wants to check that you are human. Please complete the check in the chat window; I continue by myself afterwards.",
-                    self.site_name()
+                    "{} wants to check that you are human. Please complete the check {}; I continue by myself afterwards.",
+                    self.site_name(),
+                    self.place_name()
                 ),
                 optional: false,
             });
@@ -508,14 +603,15 @@ impl ChatBrain {
         Some(BrainHandoff {
             kind: BrainHandoffKind::SignIn,
             message: format!(
-                "Sign in to {} in the chat window that just opened. I continue by myself as soon as its message box appears. Teachflow never sees your password, and the sign-in is kept for next time.",
-                self.site_name()
+                "Sign in to {} {}. I continue by myself as soon as its message box appears. Teachflow does not store what you type there, and the sign-in is kept for next time.",
+                self.site_name(),
+                self.place_name()
             ),
             optional: false,
         })
     }
 
-    fn site_name(&self) -> String {
+    pub fn site_name(&self) -> String {
         known_site(&self.url)
             .map(|s| s.name.to_string())
             .unwrap_or_else(|| self.name.trim_start_matches("chat:").to_string())
@@ -534,7 +630,7 @@ impl ChatBrain {
         }
         // Once only: doing it on every check would take the focus away from the
         // sign-in window the user is typing in.
-        if !self.shown.swap(true, Ordering::SeqCst) {
+        if self.place == Place::OwnWindow && !self.shown.swap(true, Ordering::SeqCst) {
             self.browser.bring_to_front(&self.tab_id).await;
         }
         Ok(BrainReadiness::NeedsUser(handoff))

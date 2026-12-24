@@ -16,7 +16,7 @@ use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::unix::WindowExtUnix;
 use tao::window::{Icon, WindowBuilder};
 use teachflow_app::engine::EngineOptions;
-use teachflow_app::server::{router, AppState, ServerDefaults};
+use teachflow_app::server::{asked_to_end, router, AppState, ServerDefaults};
 use teachflow_app::setup::{
     BrainProviderKind, BrainSettings, BrowserSettings, DEFAULT_BASE_URL, DEFAULT_CHAT_URL,
     DEFAULT_MODEL,
@@ -53,7 +53,7 @@ struct Cli {
     /// Chrome/Chromium executable path.
     #[arg(long)]
     chrome: Option<String>,
-    /// Launch the controlled Chrome headless (default: visible window).
+    /// Run Chrome without any display (default: on a hidden one, inside the app).
     #[arg(long)]
     headless: bool,
     /// Attach to an existing Chrome remote-debugging port instead of launching.
@@ -122,6 +122,8 @@ fn default_workspace() -> PathBuf {
 }
 
 struct Resolved {
+    /// The user named the brain, so it goes before the one used last.
+    brain_chosen: bool,
     workspace: PathBuf,
     brain: BrainSettings,
     browser: BrowserSettings,
@@ -132,11 +134,12 @@ struct Resolved {
 fn resolve(cli: &Cli) -> anyhow::Result<Resolved> {
     let workspace = cli.workspace.clone().unwrap_or_else(default_workspace);
 
-    let provider_text = cli
+    let provider = cli
         .provider
         .clone()
-        .or_else(|| env_first(&["TEACHFLOW_PROVIDER"]))
-        .unwrap_or_else(|| "chat".to_string());
+        .or_else(|| env_first(&["TEACHFLOW_PROVIDER"]));
+    let brain_chosen = provider.is_some() || cli.chat_url.is_some() || cli.mock;
+    let provider_text = provider.unwrap_or_else(|| "chat".to_string());
     let kind = BrainProviderKind::parse(&provider_text)
         .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider_text}' (use chat, http or demo)"))?;
 
@@ -196,6 +199,7 @@ fn resolve(cli: &Cli) -> anyhow::Result<Resolved> {
     }
 
     Ok(Resolved {
+        brain_chosen,
         workspace,
         brain,
         browser,
@@ -296,6 +300,7 @@ fn run() -> anyhow::Result<()> {
         browser: resolved.browser.clone(),
         options: resolved.options.clone(),
         mock: resolved.mock,
+        brain_chosen: resolved.brain_chosen,
     };
     let state = AppState::new(resolved.workspace.clone(), defaults);
 
@@ -323,13 +328,21 @@ fn run() -> anyhow::Result<()> {
             tracing::error!(error = %e, "local Teachflow server stopped");
         }
     });
+    let desk = state.desk.clone();
+    let ending = desk.clone();
+    let warm_up = !cli.smoke_test;
+    tokio_rt.spawn(async move {
+        if warm_up {
+            ending.warm_up();
+        }
+        asked_to_end().await;
+        ending.shutdown().await;
+        std::process::exit(0);
+    });
 
     eprintln!(
-        "Teachflow desktop: {ui_url}\nWorkspace: {}\nDefault brain: {} | mock: {} | browser headless: {}",
-        resolved.workspace.display(),
-        resolved.brain.kind,
-        resolved.mock,
-        resolved.browser.headless
+        "Teachflow desktop: {ui_url}\nWorkspace: {}",
+        resolved.workspace.display()
     );
 
     // Native window: own title bar, icon, taskbar entry — no browser chrome.
@@ -350,7 +363,7 @@ fn run() -> anyhow::Result<()> {
     let smoke_test = cli.smoke_test;
     let mut builder = WebViewBuilder::new()
         .with_url(&ui_url)
-        .with_background_color((0x0b, 0x10, 0x20, 0xff))
+        .with_background_color((0x10, 0x11, 0x13, 0xff))
         .with_clipboard(true)
         .with_devtools(cli.devtools)
         // Only the local Teachflow UI may load in the app window.
@@ -401,6 +414,10 @@ fn run() -> anyhow::Result<()> {
             ..
         } = event
         {
+            // Chrome saves the sign-ins when it is closed properly, which takes
+            // a moment that nobody needs to watch.
+            window.set_visible(false);
+            tokio_rt.block_on(desk.shutdown());
             *control_flow = ControlFlow::Exit;
         }
     });

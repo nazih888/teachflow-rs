@@ -148,6 +148,7 @@ impl BrainProvider for ScriptedBrain {
             initial_plan: baseline_plan(baseline),
             needs_clarification: false,
             clarification_questions: Vec::new(),
+            reply: None,
         })
     }
 
@@ -190,6 +191,7 @@ pub fn mock_analysis(goal: &str) -> GoalAnalysis {
         initial_plan: baseline_plan(&baseline),
         needs_clarification: false,
         clarification_questions: Vec::new(),
+        reply: None,
     }
 }
 

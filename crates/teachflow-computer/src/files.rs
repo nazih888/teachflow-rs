@@ -3,10 +3,14 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use teachflow_core::computer::{ComputerError, ComputerResult};
-use teachflow_core::permissions::{resolve_workspace_path, WorkspacePath};
+use teachflow_core::diff::{diff_lines, FileDiff};
+use teachflow_core::permissions::{resolve_workspace_path, WorkspacePath, STATE_DIR};
 use teachflow_core::types::{short_id, Artifact, ActionResult};
 
 pub const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -20,9 +24,37 @@ pub struct FileEntry {
     pub bytes: u64,
 }
 
+/// What a file held before the agent first touched it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "was", content = "text")]
+pub enum Original {
+    /// The file did not exist.
+    Missing,
+    Text(String),
+    /// Too large, or not text.
+    Opaque,
+}
+
+/// Files larger than this are listed as changed, without a comparison.
+const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+/// Lines of a diff that go to the user with a single step.
+const STEP_DIFF_LINES: usize = 240;
+const SKIPPED_DIRS: &[&str] = &[
+    STATE_DIR, ".git", "node_modules", "target", ".venv", "__pycache__", ".next", "dist", "build",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileAdapter {
     workspace: PathBuf,
+    /// Shared by all clones, so the owner sees what the agent changed.
+    journal: Arc<Mutex<BTreeMap<String, Original>>>,
 }
 
 impl FileAdapter {
@@ -34,7 +66,19 @@ impl FileAdapter {
             .map_err(|e| ComputerError::Workspace(format!("cannot resolve workspace: {e}")))?;
         Ok(Self {
             workspace: canonical,
+            journal: Arc::default(),
         })
+    }
+
+    /// Every file the agent wrote, with what it held before that.
+    pub fn originals(&self) -> BTreeMap<String, Original> {
+        self.journal.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn remember(&self, path: &Path) {
+        let key = self.relative_display(path);
+        let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+        journal.entry(key).or_insert_with(|| read_original(path));
     }
 
     pub fn workspace(&self) -> &Path {
@@ -42,9 +86,14 @@ impl FileAdapter {
     }
 
     pub fn state_dir(&self) -> ComputerResult<PathBuf> {
-        let dir = self.workspace.join(".teachflow");
+        let dir = self.workspace.join(STATE_DIR);
         std::fs::create_dir_all(&dir)
             .map_err(|e| ComputerError::Workspace(format!("cannot create state dir: {e}")))?;
+        // The workspace can be somebody's Git project; stay out of its status.
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "*\n");
+        }
         Ok(dir)
     }
 
@@ -176,9 +225,154 @@ impl FileAdapter {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ComputerError::File(format!("cannot create parent directory: {e}")))?;
         }
+        self.remember(&path);
         std::fs::write(&path, content.as_bytes())
             .map_err(|e| ComputerError::File(format!("write failed: {e}")))?;
         Ok(make_artifact(&path, content.as_bytes()))
+    }
+
+    /// Write a file and report the change the way the user sees it.
+    pub fn write_step(&self, raw: &str, content: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
+        let path = self.resolve(raw, allow_outside)?.path().to_path_buf();
+        let before = read_original(&path);
+        let artifact = self.write_file(raw, content, allow_outside)?;
+        let verb = if before == Original::Missing { "Wrote" } else { "Rewrote" };
+        Ok(self.change_result(verb, artifact, &before, content))
+    }
+
+    /// Replace one passage. It has to be there exactly once: a guess about which
+    /// place was meant would damage the file.
+    pub fn edit_step(
+        &self,
+        raw: &str,
+        old_text: &str,
+        new_text: &str,
+        allow_outside: bool,
+    ) -> ComputerResult<ActionResult> {
+        let (content, path) = self.read_file(raw, allow_outside)?;
+        let shown = self.relative_display(&path);
+        if old_text.is_empty() {
+            return Err(ComputerError::File(
+                "old_text is empty; copy the passage to change from the file, or use write_file for a new file".into(),
+            ));
+        }
+        if old_text == new_text {
+            return Err(ComputerError::File("old_text and new_text are the same".into()));
+        }
+        // Chats write plain line breaks, also for files with Windows ones.
+        let (old_text, new_text) = if content.contains("\r\n") && !old_text.contains("\r\n") {
+            (old_text.replace('\n', "\r\n"), new_text.replace("\r\n", "\n").replace('\n', "\r\n"))
+        } else {
+            (old_text.to_string(), new_text.to_string())
+        };
+        match content.matches(&old_text).count() {
+            1 => {}
+            0 => {
+                return Err(ComputerError::File(format!(
+                    "old_text is not in {shown}. Read the file again and copy the passage exactly, including spaces and line breaks"
+                )))
+            }
+            n => {
+                return Err(ComputerError::File(format!(
+                    "old_text occurs {n} times in {shown}. Include more of the lines around it so that it occurs once"
+                )))
+            }
+        }
+        let updated = content.replacen(&old_text, &new_text, 1);
+        let artifact = self.write_file(raw, &updated, allow_outside)?;
+        Ok(self.change_result("Edited", artifact, &Original::Text(content), &updated))
+    }
+
+    fn change_result(&self, verb: &str, artifact: Artifact, before: &Original, after: &str) -> ActionResult {
+        let shown = self.relative_display(Path::new(&artifact.path));
+        let diff = compare(before, after, STEP_DIFF_LINES);
+        let mut result = ActionResult::ok(match &diff {
+            Some(d) => format!("{verb} {shown} (+{} -{})", d.added, d.removed),
+            None => format!("{verb} {shown} ({} bytes)", artifact.bytes),
+        });
+        result.mutated = true;
+        result.data = json!({ "path": shown, "artifact": artifact, "diff": diff });
+        result.artifact = Some(artifact);
+        result
+    }
+
+    /// Find `query` in the text files below `path`. Plain text first; when that
+    /// finds nothing, the query is tried as a regular expression.
+    pub fn search(&self, query: &str, path: Option<&str>, allow_outside: bool) -> ComputerResult<ActionResult> {
+        if query.trim().is_empty() {
+            return Err(ComputerError::File("the search text is empty".into()));
+        }
+        let root = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(raw) => self.resolve(raw, allow_outside)?.path().to_path_buf(),
+            None => self.workspace.clone(),
+        };
+        if !root.exists() {
+            return Err(ComputerError::File(format!("{} does not exist", self.relative_display(&root))));
+        }
+        // An all-lowercase query matches any case, like most editors do.
+        let any_case = !query.chars().any(char::is_uppercase);
+        let plain = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(any_case).build();
+        let pattern = regex::RegexBuilder::new(query).case_insensitive(any_case).build();
+        let mut hits = Vec::new();
+        for finder in [plain, pattern].into_iter().flatten() {
+            hits = self.search_with(&finder, &root);
+            if !hits.is_empty() {
+                break;
+            }
+        }
+        let files: std::collections::BTreeSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        let mut result = ActionResult::ok(format!(
+            "{} match(es) for \"{query}\" in {} file(s)",
+            hits.len(),
+            files.len()
+        ));
+        result.data = json!({ "query": query, "hits": hits });
+        Ok(result)
+    }
+
+    fn search_with(&self, finder: &regex::Regex, root: &Path) -> Vec<SearchHit> {
+        const MAX_HITS: usize = 100;
+        const MAX_FILES: usize = 20_000;
+        let mut hits = Vec::new();
+        let mut seen = 0usize;
+        let mut waiting = vec![root.to_path_buf()];
+        while let Some(path) = waiting.pop() {
+            // Links are not followed: they can lead out of the workspace.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                let skip = path != root
+                    && path.file_name().is_some_and(|n| SKIPPED_DIRS.iter().any(|d| n == *d));
+                if !skip {
+                    let mut children: Vec<PathBuf> = std::fs::read_dir(&path)
+                        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                        .unwrap_or_default();
+                    children.sort();
+                    waiting.extend(children.into_iter().rev());
+                }
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_FILES {
+                break;
+            }
+            if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for (at, line) in text.lines().enumerate() {
+                if finder.is_match(line) {
+                    hits.push(SearchHit {
+                        path: self.relative_display(&path),
+                        line: at + 1,
+                        text: line.trim_end().chars().take(240).collect(),
+                    });
+                    if hits.len() >= MAX_HITS {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
     }
 
     pub fn write_bytes(&self, path: &Path, bytes: &[u8]) -> ComputerResult<Artifact> {
@@ -189,6 +383,46 @@ impl FileAdapter {
         std::fs::write(path, bytes).map_err(|e| ComputerError::File(format!("write failed: {e}")))?;
         Ok(make_artifact(path, bytes))
     }
+}
+
+fn read_original(path: &Path) -> Original {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Original::Missing,
+        Err(_) => Original::Opaque,
+        Ok(bytes) if bytes.len() > MAX_JOURNAL_BYTES => Original::Opaque,
+        Ok(bytes) => String::from_utf8(bytes).map_or(Original::Opaque, Original::Text),
+    }
+}
+
+fn compare(before: &Original, after: &str, max_lines: usize) -> Option<FileDiff> {
+    if after.len() > MAX_JOURNAL_BYTES {
+        return None;
+    }
+    match before {
+        Original::Missing => Some(diff_lines("", after, max_lines)),
+        Original::Text(text) => Some(diff_lines(text, after, max_lines)),
+        Original::Opaque => None,
+    }
+}
+
+/// How a file differs from what it held at first. `None` when it is the same.
+pub fn change_since(original: &Original, path: &Path, max_lines: usize) -> Option<serde_json::Value> {
+    let now = read_original(path);
+    if now == *original && now != Original::Opaque {
+        return None;
+    }
+    let status = match (original, &now) {
+        (Original::Missing, _) => "added",
+        (_, Original::Missing) => "deleted",
+        _ => "modified",
+    };
+    let after = match &now {
+        Original::Text(text) => Some(text.as_str()),
+        Original::Missing => Some(""),
+        Original::Opaque => None,
+    };
+    let diff = after.and_then(|text| compare(original, text, max_lines));
+    Some(json!({ "status": status, "diff": diff }))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -306,5 +540,94 @@ mod tests {
         assert_eq!(guess_kind("a.PNG"), "image");
         assert_eq!(guess_kind("main.rs"), "code");
         assert_eq!(guess_kind("sheet.csv"), "spreadsheet");
+    }
+
+    fn adapter() -> (tempfile::TempDir, FileAdapter) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileAdapter::new(dir.path().join("ws")).unwrap();
+        (dir, files)
+    }
+
+    #[test]
+    fn an_edit_changes_one_place_and_shows_it() {
+        let (_dir, files) = adapter();
+        files.write_file("src/a.rs", "let a = 1;\nlet b = 1;\n", false).unwrap();
+        let result = files.edit_step("src/a.rs", "let b = 1;", "let b = 2;", false).unwrap();
+        assert!(result.mutated && result.artifact.is_some());
+        assert_eq!(result.summary, "Edited src/a.rs (+1 -1)");
+        assert_eq!(result.data["diff"]["added"], 1);
+        assert_eq!(files.read_file("src/a.rs", false).unwrap().0, "let a = 1;\nlet b = 2;\n");
+        for (old, new, problem) in [
+            ("= ", "== ", "occurs 2 times"),
+            ("let c", "let d", "is not in src/a.rs"),
+            ("", "x", "is empty"),
+            ("let a", "let a", "the same"),
+        ] {
+            let error = files.edit_step("src/a.rs", old, new, false).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
+        assert_eq!(files.read_file("src/a.rs", false).unwrap().0, "let a = 1;\nlet b = 2;\n");
+        assert!(files.edit_step("../a.rs", "a", "b", false).is_err());
+    }
+
+    #[test]
+    fn an_edit_keeps_windows_line_breaks() {
+        let (_dir, files) = adapter();
+        files.write_file("a.txt", "one\r\ntwo\r\nthree\r\n", false).unwrap();
+        files.edit_step("a.txt", "one\ntwo", "one\n1.5\ntwo", false).unwrap();
+        assert_eq!(files.read_file("a.txt", false).unwrap().0, "one\r\n1.5\r\ntwo\r\nthree\r\n");
+    }
+
+    #[test]
+    fn the_journal_keeps_the_first_version_only() {
+        let (_dir, files) = adapter();
+        std::fs::write(files.workspace().join("old.txt"), "original\n").unwrap();
+        // The agent and the owner hold different clones.
+        let agent = files.clone();
+        agent.write_step("old.txt", "second\n", false).unwrap();
+        agent.write_step("old.txt", "third\n", false).unwrap();
+        agent.write_step("new.txt", "hello\n", false).unwrap();
+        let originals = files.originals();
+        assert_eq!(originals["old.txt"], Original::Text("original\n".into()));
+        assert_eq!(originals["new.txt"], Original::Missing);
+        let old = files.workspace().join("old.txt");
+        let change = change_since(&originals["old.txt"], &old, 50).unwrap();
+        assert_eq!((&change["status"], &change["diff"]["removed"]), (&json!("modified"), &json!(1)));
+        std::fs::write(&old, "original\n").unwrap();
+        assert!(change_since(&originals["old.txt"], &old, 50).is_none(), "nothing left to show");
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(change_since(&originals["old.txt"], &old, 50).unwrap()["status"], "deleted");
+    }
+
+    #[test]
+    fn search_finds_text_and_skips_what_is_not_the_users() {
+        let (_dir, files) = adapter();
+        for (path, text) in [
+            ("src/login.rs", "fn main() {}\nfn check_Login() {}\n"),
+            ("node_modules/x/index.js", "check_login"),
+            ("inner/.teachflow/chrome-profile/Cookies", "check_login"),
+        ] {
+            files.write_file(path, text, false).unwrap();
+        }
+        let found = |query: &str, path: Option<&str>| {
+            let data = files.search(query, path, false).unwrap().data;
+            serde_json::from_value::<Vec<SearchHit>>(data["hits"].clone())
+                .unwrap()
+                .into_iter()
+                .map(|h| format!("{}:{}", h.path, h.line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("check_login", None), ["src/login.rs:2"]);
+        assert_eq!(found("Check_login", None), Vec::<String>::new());
+        assert_eq!(found("fn \\w+\\(\\)", Some("src")), ["src/login.rs:1", "src/login.rs:2"]);
+        assert!(files.search("x", Some("../"), false).is_err());
+        assert!(files.search(" ", None, false).is_err());
+    }
+
+    #[test]
+    fn the_state_folder_stays_out_of_git() {
+        let (_dir, files) = adapter();
+        let state = files.state_dir().unwrap();
+        assert_eq!(std::fs::read_to_string(state.join(".gitignore")).unwrap(), "*\n");
     }
 }

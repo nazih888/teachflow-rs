@@ -13,6 +13,8 @@ pub enum CompletionStatus {
     /// Everything is marked done, but at least one requirement rests on the
     /// brain's word instead of something the engine observed.
     CompleteOnClaims,
+    /// A plain answer; nothing was done that could be checked.
+    Answered,
     PartiallyComplete,
     NeedsUserInput,
     Blocked,
@@ -25,6 +27,7 @@ impl CompletionStatus {
         match self {
             CompletionStatus::VerifiedComplete => "verified complete",
             CompletionStatus::CompleteOnClaims => "complete, partly unconfirmed",
+            CompletionStatus::Answered => "answered",
             CompletionStatus::PartiallyComplete => "partially complete",
             CompletionStatus::NeedsUserInput => "needs user input",
             CompletionStatus::Blocked => "blocked",
@@ -65,6 +68,27 @@ pub struct CompletionReport {
 }
 
 impl CompletionReport {
+    /// The user only wanted an answer. Nothing was done, so there is nothing
+    /// to check.
+    pub fn answered() -> Self {
+        Self {
+            status: CompletionStatus::Answered,
+            summary: "Answered.".to_string(),
+            requirements: Vec::new(),
+            unsatisfied_requirements: Vec::new(),
+            missing_deliverables: Vec::new(),
+            delivered_deliverables: Vec::new(),
+            open_blockers: Vec::new(),
+            human_blockers: Vec::new(),
+            evidence_ids: Vec::new(),
+            has_verified_evidence: false,
+            claimed_only: Vec::new(),
+            can_finish: true,
+            limitations: Vec::new(),
+            checked_at: Utc::now(),
+        }
+    }
+
     pub fn verified(&self) -> bool {
         self.status == CompletionStatus::VerifiedComplete
     }
@@ -342,6 +366,7 @@ pub fn evaluate_completion(
             "Blocked: {} open blocker(s) prevent verified completion.",
             open_blockers.len()
         ),
+        CompletionStatus::Answered => "Answered.".to_string(),
         CompletionStatus::Failed => "Failed: the task could not be completed.".to_string(),
         CompletionStatus::Unverified => {
             if all_satisfied && deliverables_ok {
