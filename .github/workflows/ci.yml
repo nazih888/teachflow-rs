@@ -53,3 +53,59 @@ jobs:
       # which also proves that the access token reaches it.
       - name: Open the window
         run: bash scripts/ci-run.sh window timeout 60 xvfb-run -a target/debug/teachflow-desktop --smoke-test --workspace "$RUNNER_TEMP/ws"
+
+  # A download for people who do not want to build Teachflow themselves. It is
+  # built on the oldest supported Ubuntu so that it also runs on newer systems.
+  package:
+    name: Linux download
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GTK and WebKit headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+      - name: Build
+        run: bash scripts/ci-run.sh build cargo build --release --locked -p teachflow-desktop -p teachflow-app
+      - name: Pack
+        run: |
+          mkdir teachflow
+          cp target/release/teachflow-desktop target/release/teachflow README.md teachflow/
+          strip teachflow/teachflow-desktop teachflow/teachflow
+          tar czf teachflow-linux-x64.tar.gz teachflow
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teachflow-linux-x64
+          path: teachflow-linux-x64.tar.gz
+          if-no-files-found: error
+
+  # Follow the download instructions on a machine that has nothing prepared.
+  try-package:
+    name: Try the download
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: teachflow-linux-x64
+      - name: Install what the app needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap xvfb
+      - name: Unpack and open the window
+        run: |
+          tar xzf teachflow-linux-x64.tar.gz
+          cd teachflow
+          timeout 60 xvfb-run -a ./teachflow-desktop --smoke-test --workspace "$RUNNER_TEMP/desktop"
+      - name: Check the command line
+        run: |
+          cd teachflow
+          ./teachflow doctor --workspace "$RUNNER_TEMP/ws" | tee doctor.txt
+          ./teachflow demo --workspace "$RUNNER_TEMP/ws" < /dev/null | tee demo.txt
+          python3 - <<'PY'
+          text = open("doctor.txt").read() + "\n" + open("demo.txt").read()
+          print("::notice title=download::" + text.strip().replace("%", "%25").replace("\n", "%0A"))
+          PY
