@@ -49,13 +49,15 @@ jobs:
       - name: Install GTK and WebKit headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev xvfb
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev xvfb openbox wmctrl
       - name: Build
         run: bash scripts/ci-run.sh build cargo build --locked -p teachflow-desktop
       # Opens the real window and passes only when the UI inside it has loaded,
       # which also proves that the access token reaches it.
       - name: Open the window
         run: bash scripts/ci-run.sh window timeout 60 xvfb-run -a target/debug/teachflow-desktop --smoke-test --workspace "$RUNNER_TEMP/ws"
+      - name: Close the window while a chat is open
+        run: bash scripts/ci-run.sh close timeout 120 xvfb-run -a scripts/ci-close-window.sh target/debug/teachflow-desktop
 
   # A download for people who do not want to build Teachflow themselves. It is
   # built on the oldest supported Ubuntu so that it also runs on newer systems.
