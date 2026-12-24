@@ -205,7 +205,7 @@ async fn the_saved_key_only_goes_to_its_own_address() {
     let dir = tempfile::tempdir().unwrap();
     let brain = BrainSettings {
         kind: BrainProviderKind::Http,
-        base_url: own,
+        base_url: own.clone(),
         api_key: Some("sk-saved".into()),
         ..Default::default()
     };

@@ -1,830 +1,1287 @@
-/* Teachflow local UI — vanilla JS, no external dependencies. */
-(function () {
-  "use strict";
+/* The Teachflow dashboard. Plain JavaScript, no build step.
+ *
+ * The server owns everything: sessions, the running task, the browser. This
+ * file draws it and sends back what the user does. Text from tasks, files and
+ * web pages only ever gets in through textContent.
+ */
+'use strict';
 
-  const $ = (id) => document.getElementById(id);
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
-  const PHASE_LABELS = {
-    idle: "جاهز",
-    analyzing: "تحليل الهدف",
-    planning: "التخطيط",
-    running: "قيد التنفيذ",
-    waiting_for_approval: "بانتظار الموافقة",
-    waiting_for_user: "بانتظار المستخدم",
-    paused: "متوقف مؤقتًا",
-    user_control: "تحكم المستخدم",
-    completed: "مكتمل",
-    failed: "فشل",
-    stopped: "متوقف",
-  };
+const $ = (id) => document.getElementById(id);
 
-  const FACT_LABELS = {
-    confirmed: "مؤكد",
-    inferred: "مستنتج",
-    unknown: "غير معروف",
-    conflicting: "متعارض",
-    outdated: "قديم",
-  };
-
-  const STEP_LABELS = {
-    pending: "معلّق",
-    in_progress: "قيد التنفيذ",
-    completed: "مكتمل",
-    failed: "فشل",
-    skipped: "متخطى",
-    blocked: "محجوب",
-    invalidated: "ملغى",
-  };
-
-  const BLOCKER_LABELS = {
-    authentication: "تسجيل دخول",
-    captcha: "تحقق بشري (CAPTCHA)",
-    permission: "صلاحية",
-    missing_application: "تطبيق/تبويب مفقود",
-    missing_information: "معلومة ناقصة",
-    unexpected_dialog: "نافذة غير متوقعة",
-    network: "شبكة",
-    policy: "سياسة",
-    other: "أخرى",
-  };
-
-  const COMPLETION_LABELS = {
-    verified_complete: "مكتمل وموثّق",
-    complete_on_claims: "مكتمل، وبعضه غير مؤكد",
-    partially_complete: "مكتمل جزئيًا",
-    needs_user_input: "يحتاج تدخّل المستخدم",
-    blocked: "محجوب",
-    failed: "فشل",
-    unverified: "غير موثّق",
-  };
-
-  const REASON_LABELS = {
-    clarification: "توضيح قبل البدء",
-    "ask_user:login": "تسجيل الدخول مطلوب",
-    "ask_user:captcha": "تحقق بشري مطلوب",
-    "ask_user:permission": "صلاحية مطلوبة",
-    "ask_user:missing_tab": "تبويب مفقود",
-    "ask_user:user_choice": "اختيار المستخدم مطلوب",
-    "ask_user:ui_navigation": "مساعدة في التنقل",
-    "recovery:ask_user": "إرشاد بعد التعثر",
-    "recovery:pause": "تدخل مطلوب",
-    "brain:sign_in": "تسجيل الدخول إلى المحادثة",
-    "brain:sign_in_optional": "تسجيل الدخول إلى المحادثة",
-    "brain:challenge": "تحقق بشري في المحادثة",
-    "brain:usage_limit": "المحادثة متوقفة مؤقتًا",
-  };
-
-  // What the chat window needs, and the label of the button that goes with it.
-  const BRAIN_PROMPTS = {
-    "brain:sign_in": {
-      text: "سجّل الدخول في نافذة المحادثة التي فُتحت. تتابع المهمة تلقائيًا فور دخولك.",
-      button: "سجّلت الدخول",
-    },
-    "brain:sign_in_optional": {
-      text: "سجّل الدخول في نافذة المحادثة التي فُتحت، وتتابع المهمة تلقائيًا فور دخولك. يمكنك المتابعة دون تسجيل، لكن المحادثة قد تتوقف بعد بضع رسائل.",
-      button: "متابعة دون تسجيل الدخول",
-    },
-    "brain:challenge": {
-      text: "يطلب موقع المحادثة التحقق من أنك إنسان. أكمل التحقق في نافذة المحادثة، وتتابع المهمة تلقائيًا بعده.",
-      button: "أكملت التحقق",
-    },
-    "brain:usage_limit": {
-      text: "لا تجيب المحادثة الآن، وغالبًا بلغت حد الرسائل المجانية. انتظر حتى تقبل رسائل جديدة ثم تابع.",
-      button: "متابعة",
-    },
-  };
-
-  let snapshot = null;
-  let config = null;
-  let formInitialised = false;
-  let refreshTimer = null;
-  let toastTimer = null;
-  let lastApprovalId = null;
-  let lastPromptId = null;
-  let lastTimelineKey = "";
-  let lastShotsKey = "";
-
-  function esc(value) {
-    return String(value == null ? "" : value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+/** el('button.btn', { onclick }, 'text', child…) */
+function el(what, props, ...children) {
+  const [tag, ...classes] = what.split('.');
+  const node = document.createElement(tag || 'div');
+  if (classes.length) node.className = classes.join(' ');
+  for (const [key, value] of Object.entries(props || {})) {
+    if (key in node) node[key] = value;
+    else node.setAttribute(key, value);
   }
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== false && c !== ''));
+  return node;
+}
 
-  function fmtTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return "";
-    return d.toLocaleTimeString("en-GB", { hour12: false });
+const CROSS = 'M4 4l8 8M12 4l-8 8';
+const PLUS = 'M8 3v10M3 8h10';
+function icon(path) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  line.setAttribute('d', path);
+  svg.append(line);
+  return svg;
+}
+const iconButton = (path, label, onclick) => el('button.icon', { type: 'button', title: label, 'aria-label': label, onclick }, icon(path));
+const button = (text, onclick, main) => el('button.btn' + (main ? '.main' : ''), { type: 'button', onclick }, text);
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+const nameOf = (path) => String(path || '').replace(/\/+$/, '').split('/').pop() || '/';
+const originOf = (url) => { try { return new URL(url).origin; } catch (e) { return ''; } };
+
+async function api(path, body, method) {
+  const options = { method: method || (body === undefined ? 'GET' : 'POST') };
+  if (body !== undefined) {
+    options.headers = { 'content-type': 'application/json' };
+    options.body = JSON.stringify(body);
   }
-
-  function toast(message, isError) {
-    const el = $("toast");
-    el.textContent = message;
-    el.className = "toast" + (isError ? " error" : "");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 4200);
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const problem = new Error(data.error || response.statusText);
+    problem.code = data.code;
+    problem.status = response.status;
+    throw problem;
   }
+  return data;
+}
 
-  async function api(path, method, body) {
-    const opts = { method: method || "GET", headers: {} };
-    if (body !== undefined) {
-      opts.headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
-    }
-    const res = await fetch(path, opts);
-    let data = null;
-    try {
-      data = await res.json();
-    } catch (e) {
-      data = null;
-    }
-    if (!res.ok) {
-      const msg = (data && data.error) || "HTTP " + res.status;
-      throw new Error(msg);
-    }
-    return data;
+let toastTimer = 0;
+function toast(text, bad) {
+  $('toast').textContent = text;
+  $('toast').className = bad ? 'bad' : '';
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, bad ? 7000 : 4000);
+}
+
+/** Run an action and show the user when it fails. */
+async function attempt(work) {
+  try {
+    return await work();
+  } catch (problem) {
+    toast(problem.message, true);
+    return null;
   }
+}
 
-  // ---------------------------------------------------------------------
-  // Config / form
-  // ---------------------------------------------------------------------
-
-  function initForm() {
-    if (formInitialised || !config) return;
-    formInitialised = true;
-    const p = config.provider || {};
-    const o = config.options || {};
-    $("providerSelect").value = p.kind || "chat";
-    $("baseUrlInput").value = p.base_url || "";
-    $("modelInput").value = p.model || "";
-    fillChatSites(config.chat_sites || [], p.chat_url || "");
-    $("approvalModeSelect").value = o.approval_mode || "automatic";
-    $("pubBudgetInput").value = o.publication_budget != null ? o.publication_budget : 1;
-    $("maxActionsInput").value = o.max_actions != null ? o.max_actions : 300;
-    $("maxCyclesInput").value = o.max_cycles != null ? o.max_cycles : 80;
-    $("allowOutsideInput").checked = !!o.allow_outside_workspace;
-    $("autoTerminalInput").checked = !!o.auto_approve_terminal;
-    $("mockInput").checked = !!config.mock;
-    $("headlessInput").checked = !!(config.browser && config.browser.headless);
-    $("workspaceHint").textContent = "مساحة العمل: " + (config.workspace || "");
-    if (p.has_api_key) {
-      $("apiKeyInput").placeholder = "مفتاح محفوظ في إعدادات الخادم (اتركه فارغًا للإبقاء عليه)";
-    }
-    toggleProviderFields();
-  }
-
-  function fillChatSites(sites, current) {
-    const select = $("chatSiteSelect");
-    select.textContent = "";
-    sites.concat([{ name: "موقع آخر", url: "" }]).forEach((site) => {
-      const option = document.createElement("option");
-      option.value = site.url;
-      option.textContent = site.name;
-      select.appendChild(option);
-    });
-    const known = sites.some((site) => site.url === current);
-    select.value = known ? current : "";
-    $("chatUrlInput").value = known ? "" : current;
-    toggleChatUrl();
-  }
-
-  function toggleChatUrl() {
-    $("chatUrlField").classList.toggle("hidden", $("chatSiteSelect").value !== "");
-  }
-
-  function toggleProviderFields() {
-    const kind = $("providerSelect").value;
-    $("httpFields").classList.toggle("hidden", kind !== "http");
-    $("chatFields").classList.toggle("hidden", kind !== "chat");
-  }
-
-  function collectTaskBody() {
-    const provider = $("providerSelect").value;
-    const body = {
-      goal: $("goalInput").value.trim(),
-      provider: provider,
-      approval_mode: $("approvalModeSelect").value,
-      publication_budget: Number($("pubBudgetInput").value) || 0,
-      max_actions: Number($("maxActionsInput").value) || 300,
-      max_cycles: Number($("maxCyclesInput").value) || 80,
-      allow_outside_workspace: $("allowOutsideInput").checked,
-      auto_approve_terminal: $("autoTerminalInput").checked,
-      mock: $("mockInput").checked,
-      headless: $("headlessInput").checked,
-    };
-    const url = $("urlInput").value.trim();
-    if (url) body.url = url;
-    if (provider === "http") {
-      body.base_url = $("baseUrlInput").value.trim();
-      body.model = $("modelInput").value.trim();
-      const key = $("apiKeyInput").value.trim();
-      if (key) body.api_key = key;
-    }
-    if (provider === "chat") {
-      body.chat_url = $("chatSiteSelect").value || $("chatUrlInput").value.trim();
-    }
-    return body;
-  }
-
-  // ---------------------------------------------------------------------
-  // Actions
-  // ---------------------------------------------------------------------
-
-  async function startTask() {
-    const body = collectTaskBody();
-    $("formError").textContent = "";
-    if (!body.goal) {
-      $("formError").textContent = "اكتب هدف المهمة أولًا.";
-      return;
-    }
-    const btn = $("startBtn");
-    btn.disabled = true;
-    btn.textContent = "جارٍ البدء...";
-    try {
-      const data = await api("/api/tasks", "POST", body);
-      if (data.engine) {
-        snapshot = data.engine;
-        render();
+/** Keep nodes whose content did not change, so that opened steps stay open. */
+function reconcile(parent, items) {
+  const old = new Map(Array.from(parent.children).map((node) => [node.dataset.key, node]));
+  let at = parent.firstElementChild;
+  for (const { key, sign, make } of items) {
+    let node = old.get(key);
+    if (!node || node.dataset.sign !== sign) {
+      const fresh = make();
+      fresh.dataset.key = key;
+      fresh.dataset.sign = sign;
+      if (node) {
+        if (node.open) fresh.open = true;
+        if (at === node) at = fresh;
+        node.replaceWith(fresh);
       }
-      $("apiKeyInput").value = "";
-      toast("بدأت المهمة.");
-    } catch (e) {
-      $("formError").textContent = e.message;
-      toast(e.message, true);
-      if (snapshot) render();
-    } finally {
-      btn.textContent = "ابدأ المهمة";
-      if (snapshot) renderFormState(snapshot);
+      node = fresh;
     }
+    old.delete(key);
+    if (node === at) at = at.nextElementSibling;
+    else parent.insertBefore(node, at);
   }
+  old.forEach((node) => node.remove());
+}
 
-  async function stopTask() {
-    try {
-      await api("/api/tasks/stop", "POST", {});
-      toast("تم إرسال طلب الإيقاف.");
-    } catch (e) {
-      toast(e.message, true);
-    }
-  }
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
 
-  async function sendControl(action) {
-    try {
-      await api("/api/control/" + action, "POST", {});
-      scheduleRefresh(60);
-    } catch (e) {
-      toast(e.message, true);
-    }
-  }
+const S = {
+  sessions: [], projects: [], settings: {}, browser: { chats: [] }, sites: [], running: null, sandboxed: false,
+  id: null,        // the open session; null while a new one is being written
+  session: null,
+  live: null,      // what the running task is doing, when it is in this session
+  folder: null,    // project of the next new session
+  panel: null,     // browser, changes, plan, or null
+  page: null,      // { chat: id } | { tab: id } | null for the start page
+  info: null,      // address and title of the page in the panel
+  wanted: null,    // origin of the chat that was just picked
+  signingIn: null, // origin of the chat the user is connecting
+  drafts: {},
+  handled: new Set(),
+};
 
-  async function sendIntervention() {
-    const kind = $("interveneKind").value;
-    const text = $("interveneText").value.trim();
-    if (kind === "instruction" || kind === "correction" || kind === "answer") {
-      if (!text) {
-        toast("اكتب نص التدخل أولًا.", true);
-        return;
-      }
-    }
-    try {
-      await api("/api/intervene", "POST", { kind: kind, text: text });
-      $("interveneText").value = "";
-      toast("تم إرسال التدخل — سيُطبَّق في بداية الدورة التالية.");
-    } catch (e) {
-      toast(e.message, true);
-    }
-  }
+const model = () => S.settings.model;
+const modelChat = () => (model() && model().kind === 'chat'
+  ? S.browser.chats.find((c) => originOf(c.url) === originOf(model().url)) : null);
+const usable = (status) => status === 'ready' || status === 'guest';
+const working = () => !!S.live;
+const agentBusy = () => !!S.live && ['analyzing', 'planning', 'running', 'starting'].includes(S.live.phase);
 
-  async function resolveApproval(approved) {
-    const pending = snapshot && snapshot.pending_approval;
-    if (!pending) return;
-    $("approvalError").textContent = "";
-    try {
-      await api("/api/approvals", "POST", {
-        id: pending.id,
-        approved: approved,
-        note: $("approvalNote").value.trim(),
-        nonce: snapshot.turn_nonce || null,
-      });
-      $("approvalNote").value = "";
-      lastApprovalId = null;
-      scheduleRefresh(60);
-    } catch (e) {
-      $("approvalError").textContent = e.message;
-    }
-  }
-
-  async function sendPromptAnswer() {
-    const pending = snapshot && snapshot.pending_prompt;
-    if (!pending) return;
-    $("promptError").textContent = "";
-    try {
-      await api("/api/prompts", "POST", {
-        id: pending.id,
-        answer: $("promptAnswer").value,
-        nonce: snapshot.turn_nonce || null,
-      });
-      $("promptAnswer").value = "";
-      lastPromptId = null;
-      scheduleRefresh(60);
-    } catch (e) {
-      $("promptError").textContent = e.message;
-    }
-  }
-
-  // ---------------------------------------------------------------------
-  // Rendering
-  // ---------------------------------------------------------------------
-
-  function scheduleRefresh(delay) {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refreshState, delay == null ? 140 : delay);
-  }
-
-  async function refreshState() {
-    try {
-      const data = await api("/api/state");
-      if (data.config) config = data.config;
-      initForm();
-      snapshot = data.engine || null;
-      render();
-    } catch (e) {
-      // The connection pill reflects SSE state; ignore transient fetch errors.
-    }
-  }
-
-  function setConn(on) {
-    const el = $("connPill");
-    el.textContent = on ? "متصل مباشرة" : "غير متصل";
-    el.className = "pill conn " + (on ? "on" : "off");
-  }
-
-  function render() {
-    renderFormState(snapshot);
-    renderStatus(snapshot);
-    renderApproval(snapshot);
-    renderPrompt(snapshot);
-    renderResult(snapshot);
-    renderWorld(snapshot);
-    renderTimeline(snapshot);
-    renderScreenshots(snapshot);
-  }
-
-  function isActive(s) {
-    return !!s && !["idle", "completed", "failed", "stopped"].includes(s.phase);
-  }
-
-  function renderFormState(s) {
-    const active = isActive(s);
-    $("startBtn").disabled = active;
-    $("stopBtn").disabled = !active;
-    document.querySelectorAll("[data-control]").forEach((b) => {
-      b.disabled = !active;
-    });
-    $("interveneBtn").disabled = !active;
-    if (!active) {
-      $("approvalCard").classList.add("hidden");
-      $("promptCard").classList.add("hidden");
-    }
-  }
-
-  function renderStatus(s) {
-    const phase = s ? s.phase : "idle";
-    const pill = $("phasePill");
-    pill.textContent = PHASE_LABELS[phase] || phase;
-    pill.className = "pill phase " + phase;
-    $("cyclePill").textContent = "الدورة " + (s ? s.cycle || 0 : 0);
-    $("brainPill").textContent = "الدماغ: " + (s && s.brain_name ? s.brain_name : "—");
-  }
-
-  function renderApproval(s) {
-    const card = $("approvalCard");
-    const pending = s && s.phase === "waiting_for_approval" ? s.pending_approval : null;
-    if (!pending) {
-      card.classList.add("hidden");
-      lastApprovalId = null;
-      return;
-    }
-    card.classList.remove("hidden");
-    if (lastApprovalId !== pending.id) {
-      lastApprovalId = pending.id;
-      $("approvalNote").value = "";
-      $("approvalError").textContent = "";
-    }
-    $("approvalCycle").textContent = "الدورة " + pending.cycle;
-    $("approvalReason").textContent = pending.reason;
-    $("approvalPurpose").textContent = pending.purpose ? "الغرض: " + pending.purpose : "";
-    $("approvalAction").textContent = JSON.stringify(pending.action, null, 2);
-  }
-
-  function renderPrompt(s) {
-    const card = $("promptCard");
-    const pending = s && s.phase === "waiting_for_user" ? s.pending_prompt : null;
-    if (!pending) {
-      card.classList.add("hidden");
-      lastPromptId = null;
-      return;
-    }
-    card.classList.remove("hidden");
-    if (lastPromptId !== pending.id) {
-      lastPromptId = pending.id;
-      $("promptAnswer").value = "";
-      $("promptError").textContent = "";
-    }
-    $("promptReason").textContent = REASON_LABELS[pending.reason] || pending.reason || "سؤال";
-    const brain = BRAIN_PROMPTS[pending.reason];
-    $("promptMessage").textContent = brain ? brain.text : pending.message;
-    $("promptAnswerField").classList.toggle("hidden", !!brain);
-    $("promptSendBtn").textContent = brain ? brain.button : "إرسال الرد";
-  }
-
-  function renderResult(s) {
-    const card = $("resultCard");
-    if (!s || (!s.completion && !s.final_message && !s.error && !isTerminal(s.phase))) {
-      card.classList.add("hidden");
-      return;
-    }
-    card.classList.remove("hidden");
-    const comp = s.completion;
-    const pill = $("completionPill");
-    if (comp) {
-      pill.textContent = COMPLETION_LABELS[comp.status] || comp.status;
-      pill.className =
-        "pill " +
-        (comp.status === "verified_complete" ? "ok" : comp.status === "blocked" ? "bad" : "warn");
-    } else {
-      pill.textContent = PHASE_LABELS[s.phase] || s.phase;
-      pill.className = "pill " + (s.phase === "completed" ? "ok" : "dim");
-    }
-    const parts = [];
-    if (s.final_message) {
-      parts.push('<div class="result-message">' + esc(s.final_message) + "</div>");
-    }
-    if (s.error) {
-      parts.push('<div class="result-error">' + esc(s.error) + "</div>");
-    }
-    if (comp) {
-      parts.push('<div class="item-desc">' + esc(comp.summary || "") + "</div>");
-      const kv = [];
-      if (comp.unsatisfied_requirements && comp.unsatisfied_requirements.length) {
-        kv.push(["متطلبات غير مستوفاة", comp.unsatisfied_requirements.join("؛ ")]);
-      }
-      if (comp.claimed_only && comp.claimed_only.length) {
-        kv.push(["متطلبات بكلام النموذج فقط", comp.claimed_only.join("؛ ")]);
-      }
-      if (comp.missing_deliverables && comp.missing_deliverables.length) {
-        kv.push(["مخرجات ناقصة", comp.missing_deliverables.join("؛ ")]);
-      }
-      if (comp.open_blockers && comp.open_blockers.length) {
-        kv.push(["عوائق مفتوحة", comp.open_blockers.join("؛ ")]);
-      }
-      if (comp.limitations && comp.limitations.length) {
-        kv.push(["قيود", comp.limitations.join("؛ ")]);
-      }
-      if (comp.evidence_ids && comp.evidence_ids.length) {
-        kv.push(["عدد الأدلة", String(comp.evidence_ids.length)]);
-      }
-      if (kv.length) {
-        parts.push(
-          '<dl class="kv">' +
-            kv.map((p) => "<dt>" + esc(p[0]) + "</dt><dd>" + esc(p[1]) + "</dd>").join("") +
-            "</dl>"
-        );
-      }
-    }
-    $("resultBody").innerHTML = parts.join("");
-  }
-
-  function isTerminal(phase) {
-    return ["completed", "failed", "stopped"].includes(phase);
-  }
-
-  function badge(text, cls) {
-    return '<span class="pill badge ' + (cls || "dim") + '">' + esc(text) + "</span>";
-  }
-
-  function renderWorld(s) {
-    const w = s && s.world;
-    if (!w) {
-      $("specBox").className = "empty";
-      $("specBox").textContent = "لم يبدأ التحليل بعد.";
-      ["requirementsList", "deliverablesList", "planList", "factsList", "blockersList", "evidenceList", "artifactsList", "tabsList"].forEach(
-        (id) => ($(id).innerHTML = "")
-      );
-      $("subgoalHint").textContent = "";
-      return;
-    }
-    const spec = w.spec || {};
-
-    // Spec overview
-    const chips = [];
-    if (spec.constraints && spec.constraints.length) chips.push("قيود: " + spec.constraints.length);
-    if (spec.preferences && spec.preferences.length) chips.push("تفضيلات: " + spec.preferences.length);
-    if (spec.prohibited_actions && spec.prohibited_actions.length) chips.push("ممنوعات: " + spec.prohibited_actions.length);
-    if (spec.assumptions && spec.assumptions.length) chips.push("افتراضات: " + spec.assumptions.length);
-    if (spec.unknowns && spec.unknowns.length) chips.push("مجهولات: " + spec.unknowns.length);
-    const extra = [];
-    (spec.constraints || []).forEach((c) => extra.push("قيد: " + c.description));
-    (spec.preferences || []).forEach((p) => extra.push("تفضيل: " + p));
-    (spec.prohibited_actions || []).forEach((p) => extra.push("ممنوع: " + p));
-    (spec.assumptions || []).forEach((a) => extra.push("افتراض: " + (a.statement || a)));
-    $("specBox").className = "";
-    $("specBox").innerHTML =
-      '<div class="spec-objective">' + esc(spec.objective || w.goal || "") + "</div>" +
-      (spec.intent_summary ? '<div class="spec-summary">' + esc(spec.intent_summary) + "</div>" : "") +
-      (chips.length ? '<div class="chips">' + chips.map((c) => badge(c, "dim")).join("") + "</div>" : "") +
-      (extra.length ? '<div class="item-meta">' + extra.map(esc).join(" · ") + "</div>" : "");
-
-    const active = (w.plan && w.plan.steps || []).find((x) => x.id === w.current_subgoal) ||
-      (w.plan && w.plan.steps || []).find((x) => x.status === "in_progress");
-    $("subgoalHint").textContent = active ? "التركيز الحالي: " + active.title : "";
-
-    // Requirements
-    const reqs = [].concat(spec.explicit_requirements || [], spec.implicit_requirements || []).filter((r) => !r.removed);
-    $("requirementsList").innerHTML = reqs.length
-      ? reqs
-          .map(
-            (r) =>
-              '<li><div class="item-main"><div class="item-desc">' +
-              esc(r.description) +
-              '</div><div class="item-meta">' +
-              esc(r.id) +
-              (r.explicit ? " · صريح" : " · ضمني") +
-              (r.evidence_ids && r.evidence_ids.length ? " · أدلة: " + r.evidence_ids.length : "") +
-              "</div></div>" +
-              (r.satisfied ? badge("مستوفى", "ok") : badge("مفتوح", "dim")) +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد متطلبات مسجّلة.</li>';
-
-    // Deliverables
-    const dels = spec.deliverables || [];
-    $("deliverablesList").innerHTML = dels.length
-      ? dels
-          .map(
-            (d) =>
-              '<li><div class="item-main"><div class="item-desc">' +
-              esc(d.description) +
-              '</div><div class="item-meta">' +
-              esc(d.id) +
-              (d.kind ? " · " + esc(d.kind) : "") +
-              (d.artifact_id ? " · ملف مرتبط" : "") +
-              "</div></div>" +
-              (d.completed ? badge("مكتمل", "ok") : badge("ناقص", "dim")) +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد مخرجات محددة.</li>';
-
-    // Plan
-    const steps = (w.plan && w.plan.steps) || [];
-    $("planList").innerHTML = steps.length
-      ? steps
-          .map(
-            (st, i) =>
-              '<li class="' +
-              esc(st.status) +
-              '"><div class="step-num">' +
-              (i + 1) +
-              '</div><div class="item-main"><div class="item-desc">' +
-              esc(st.title) +
-              (st.description ? '</div><div class="item-meta">' + esc(st.description) : "") +
-              (st.attempts ? " · محاولات: " + st.attempts : "") +
-              '</div></div><div class="item-main" style="flex:0 0 auto;text-align:left">' +
-              badge(STEP_LABELS[st.status] || st.status, st.status === "completed" ? "ok" : st.status === "failed" || st.status === "blocked" ? "bad" : st.status === "in_progress" ? "info" : "dim") +
-              "</div></li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد خطة بعد.</li>';
-
-    // Facts
-    const facts = (w.knowledge && w.knowledge.facts) || [];
-    $("factsList").innerHTML = facts.length
-      ? facts
-          .map(
-            (f) =>
-              '<li class="' +
-              esc(f.status) +
-              '"><div class="item-main"><div class="item-desc">' +
-              esc(f.statement) +
-              '</div><div class="item-meta">' +
-              esc(f.source || "مصدر غير محدد") +
-              (f.evidence_id ? " · دليل: " + esc(f.evidence_id) : "") +
-              "</div></div>" +
-              badge(FACT_LABELS[f.status] || f.status, f.status === "confirmed" ? "ok" : f.status === "conflicting" ? "bad" : "dim") +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لم تُسجَّل حقائق بعد.</li>';
-
-    // Blockers
-    const blockers = w.blockers || [];
-    $("blockersList").innerHTML = blockers.length
-      ? blockers
-          .slice()
-          .reverse()
-          .map(
-            (b) =>
-              '<li class="' +
-              (b.resolved ? "resolved" : "open") +
-              '"><div class="item-main"><div class="item-desc">' +
-              esc(b.description) +
-              '</div><div class="item-meta">' +
-              esc(BLOCKER_LABELS[b.kind] || b.kind) +
-              (b.requires_user ? " · يتطلب المستخدم" : "") +
-              (b.tab_id ? " · تبويب: " + esc(b.tab_id) : "") +
-              "</div></div>" +
-              (b.resolved ? badge("محلول", "ok") : badge("مفتوح", "bad")) +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد عوائق.</li>';
-
-    // Evidence
-    const evidence = (w.knowledge && w.knowledge.evidence) || [];
-    $("evidenceList").innerHTML = evidence.length
-      ? evidence
-          .slice(-25)
-          .reverse()
-          .map(
-            (ev) =>
-              '<li><div class="item-main"><div class="item-desc">' +
-              esc(ev.description) +
-              '</div><div class="item-meta">' +
-              esc(ev.source) +
-              " · " +
-              esc(fmtTime(ev.observed_at)) +
-              "</div></div>" +
-              (ev.verified ? badge("موثّق", "ok") : badge("غير موثّق", "dim")) +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد أدلة بعد.</li>';
-
-    // Artifacts
-    const artifacts = w.artifacts || [];
-    const files = (w.environment && w.environment.files) || [];
-    const artHtml = artifacts.map((a) => {
-      const rel = String(a.path || "").startsWith("/")
-        ? a.path
-        : a.path;
-      return (
-        '<li><div class="item-main"><div class="item-desc"><a href="/api/files?path=' +
-        encodeURIComponent(rel) +
-        '" target="_blank" rel="noopener">' +
-        esc(a.name) +
-        '</a></div><div class="item-meta">' +
-        esc(a.kind) +
-        " · " +
-        esc(a.bytes) +
-        " بايت · " +
-        esc(rel) +
-        "</div></div>" +
-        badge("مخرج", "ok") +
-        "</li>"
-      );
-    });
-    files.forEach((f) => {
-      artHtml.push(
-        '<li><div class="item-main"><div class="item-desc"><a href="/api/files?path=' +
-          encodeURIComponent(f) +
-          '" target="_blank" rel="noopener">' +
-          esc(f) +
-          "</a></div></div>" +
-          badge("ملف في مساحة العمل", "dim") +
-          "</li>"
-      );
-    });
-    $("artifactsList").innerHTML = artHtml.length ? artHtml.join("") : '<li class="empty">لا توجد مخرجات بعد.</li>';
-
-    // Tabs
-    const tabs = (w.permissions && w.permissions.tabs) || [];
-    $("tabsList").innerHTML = tabs.length
-      ? tabs
-          .map(
-            (t) =>
-              '<li><div class="item-main"><div class="item-desc">' +
-              esc(t.name || t.tab_id) +
-              '</div><div class="item-meta" dir="ltr" style="text-align:right">' +
-              esc((t.origins || []).join(", ")) +
-              "</div></div>" +
-              (t.is_brain_tab ? badge("تبويب الدماغ", "info") : t.authorized ? badge("مصرّح", "ok") : badge("غير مصرّح", "bad")) +
-              "</li>"
-          )
-          .join("")
-      : '<li class="empty">لا توجد تبويبات مسجّلة.</li>';
-  }
-
-  function renderTimeline(s) {
-    const timeline = (s && s.timeline) || [];
-    $("timelineCount").textContent = timeline.length ? timeline.length + " حدثًا" : "";
-    const last = timeline.length ? timeline[timeline.length - 1] : null;
-    const key = timeline.length + ":" + (last ? last.id : "");
-    if (key === lastTimelineKey) return;
-    lastTimelineKey = key;
-    const box = $("timeline");
-    if (!timeline.length) {
-      box.innerHTML = '<div class="empty">ستظهر هنا خطوات التحليل والتنفيذ والتحقق لحظة بلحظة.</div>';
-      return;
-    }
-    const items = timeline.slice(-220).reverse();
-    box.innerHTML = items
-      .map(
-        (ev) =>
-          '<div class="tl-item kind-' +
-          esc(ev.kind) +
-          '"><div class="tl-head"><span class="tl-title">' +
-          esc(ev.title) +
-          '</span><span class="tl-meta">#' +
-          esc(ev.cycle) +
-          " · " +
-          esc(fmtTime(ev.at)) +
-          '</span></div><div class="tl-detail">' +
-          esc(ev.detail) +
-          "</div></div>"
-      )
-      .join("");
-  }
-
-  function renderScreenshots(s) {
-    const shots = (s && s.screenshots) || [];
-    const key = shots.join("|");
-    if (key === lastShotsKey) return;
-    lastShotsKey = key;
-    const box = $("shotsBox");
-    if (!shots.length) {
-      box.innerHTML = '<div class="empty">لا توجد لقطات شاشة بعد (تظهر عند استخدام Chrome الحقيقي).</div>';
-      return;
-    }
-    box.innerHTML = shots
-      .slice()
-      .reverse()
-      .map((rel) => {
-        const name = String(rel).split("/").pop();
-        return (
-          '<a class="shot" href="/api/screenshots/' +
-          encodeURIComponent(name) +
-          '" target="_blank" rel="noopener"><img loading="lazy" src="/api/screenshots/' +
-          encodeURIComponent(name) +
-          '" alt="' +
-          esc(name) +
-          '" /><span>' +
-          esc(name) +
-          "</span></a>"
-        );
-      })
-      .join("");
-  }
-
-  // ---------------------------------------------------------------------
-  // Wiring
-  // ---------------------------------------------------------------------
-
-  function wire() {
-    $("startBtn").addEventListener("click", startTask);
-    $("stopBtn").addEventListener("click", stopTask);
-    $("providerSelect").addEventListener("change", toggleProviderFields);
-    $("chatSiteSelect").addEventListener("change", toggleChatUrl);
-    $("interveneBtn").addEventListener("click", sendIntervention);
-    $("approveBtn").addEventListener("click", () => resolveApproval(true));
-    $("denyBtn").addEventListener("click", () => resolveApproval(false));
-    $("promptSendBtn").addEventListener("click", sendPromptAnswer);
-    document.querySelectorAll("[data-control]").forEach((btn) => {
-      btn.addEventListener("click", () => sendControl(btn.getAttribute("data-control")));
-    });
-    $("goalInput").addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") startTask();
-    });
-
-    const es = new EventSource("/api/events");
-    es.onopen = () => setConn(true);
-    es.onerror = () => setConn(false);
-    es.onmessage = (msg) => {
-      let evt;
-      try {
-        evt = JSON.parse(msg.data);
-      } catch (e) {
-        return;
-      }
-      if (evt.kind === "engine") {
-        const d = evt.data || {};
-        if (d.engine) {
-          snapshot = d.engine;
-          render();
-        } else {
-          scheduleRefresh();
-        }
-      } else {
-        scheduleRefresh();
-      }
-    };
-  }
-
-  document.addEventListener("DOMContentLoaded", () => {
-    wire();
-    refreshState();
+async function loadState() {
+  const state = await api('/api/state');
+  Object.assign(S, {
+    sessions: state.sessions, projects: state.projects, settings: state.settings, browser: state.browser,
+    sites: state.chat_sites, running: state.running, sandboxed: state.sandboxed, version: state.version,
   });
-})();
+  if (!S.folder || !S.projects.includes(S.folder)) S.folder = S.projects[0];
+}
+
+async function loadSession(id) {
+  const session = await api('/api/sessions/' + encodeURIComponent(id));
+  if (S.id !== id) return;
+  S.session = session;
+  S.live = session.live;
+}
+
+async function openSession(id) {
+  S.drafts[S.id || 'new'] = $('goalInput').value;
+  S.id = id;
+  S.session = null;
+  S.live = null;
+  $('goalInput').value = S.drafts[id || 'new'] || '';
+  $('talk').replaceChildren();
+  $('changeCount').textContent = '';
+  history.replaceState(null, '', id ? '#' + id : location.pathname);
+  if (id) {
+    try {
+      await loadSession(id);
+    } catch (problem) {
+      if (S.id === id) await openSession(null);
+      return;
+    }
+    if (S.id !== id) return;
+    S.folder = S.session.workspace;
+  }
+  drawAll();
+  grow();
+  toEnd();
+  loadChanges();
+  $('goalInput').focus();
+}
+
+// ---------------------------------------------------------------------------
+// Sessions list
+// ---------------------------------------------------------------------------
+
+function drawSessions() {
+  $('projects').replaceChildren(...S.projects.map((path, i) => {
+    const mine = S.sessions.filter((s) => s.workspace === path);
+    return el('div.project', null,
+      el('div.project-head', { title: path },
+        el('span', { dir: 'auto' }, nameOf(path)),
+        i > 0 && !mine.length && iconButton(CROSS, t('forget'), () => forgetProject(path)),
+        iconButton(PLUS, t('new_session'), () => { S.folder = path; openSession(null); })),
+      ...mine.map((s) => el('div.session' + (s.id === S.id ? '.on' : ''), null,
+        el('button', { type: 'button', title: s.title, onclick: () => openSession(s.id) },
+          s.id === S.running && el('i.spin'), el('span', { dir: 'auto' }, s.title)),
+        iconButton(CROSS, t('delete_session'), () => deleteSession(s)))));
+  }));
+}
+
+function forgetProject(path) {
+  attempt(async () => {
+    S.projects = (await api('/api/projects/forget', { path })).projects;
+    if (S.folder === path) S.folder = S.projects[0];
+    drawAll();
+  });
+}
+
+function deleteSession(session) {
+  confirmFirst(t('confirm_delete', { title: session.title }), t('delete_session'), () => attempt(async () => {
+    await api('/api/sessions/' + encodeURIComponent(session.id), undefined, 'DELETE');
+    await loadState();
+    if (S.id === session.id) await openSession(null); else drawSessions();
+  }));
+}
+
+function confirmFirst(text, yes, action) {
+  const dialog = $('settingsDialog');
+  dialog.replaceChildren(el('p', { dir: 'auto' }, text), el('div.row', null,
+    button(t('cancel'), () => dialog.close()),
+    button(yes, () => { dialog.close(); action(); }, true)));
+  dialog.showModal();
+}
+
+// ---------------------------------------------------------------------------
+// Conversation
+// ---------------------------------------------------------------------------
+
+const SILENT_TOOLS = ['finish', 'ask_user', 'update_state'];
+const COMMANDS = ['terminal_exec', 'terminal_spawn'];
+/** Steps whose target is words from a page rather than a path or a command. */
+const WORD_TARGETS = ['click', 'type_text', 'select_option', 'extract_text', 'scroll', 'download'];
+
+function targetOf(tool, input) {
+  input = input || {};
+  switch (tool) {
+    case 'read_file': case 'write_file': case 'edit_file': case 'upload_file': return input.path || '';
+    case 'search_files': return input.path ? input.query + ' · ' + input.path : input.query || '';
+    case 'terminal_exec': case 'terminal_spawn': return input.command || '';
+    case 'terminal_read': case 'terminal_kill': case 'terminal_write': return input.job_id || '';
+    case 'open_tab': case 'navigate': return input.url || '';
+    case 'click': case 'extract_text': case 'scroll': return input.element || '';
+    case 'type_text': return [input.text, input.element].filter(Boolean).join(' → ');
+    case 'select_option': return [input.value, input.element].filter(Boolean).join(' → ');
+    case 'press': return input.key || '';
+    case 'download': return input.filename || input.element || '';
+    case 'wait': return input.ms ? input.ms / 1000 + ' s' : '';
+    default: return '';
+  }
+}
+
+function diffView(diff) {
+  const rows = diff.lines.map((l) => {
+    if (l.kind === '@') return el('div.gap', null, '⋯');
+    const kind = l.kind === '+' ? '.p' : l.kind === '-' ? '.m' : '';
+    return el('div' + kind, null, el('i', null, String(l.old || '')), el('i', null, String(l.new || '')),
+      el('span', null, l.kind + ' ' + l.text));
+  });
+  if (diff.cut) rows.push(el('div.gap', null, t('more_cut')));
+  return el('div.diff', { tabIndex: 0 }, ...rows);
+}
+
+const counts = (diff) => [el('span.stat.plus', null, '+' + diff.added), el('span.stat.minus', null, '−' + diff.removed)];
+
+/** A step: what was done, on what, and the result when it is opened. */
+function stepView(event, state) {
+  const data = event.data || {};
+  const tool = data.tool;
+  const result = data.result || {};
+  const target = targetOf(tool, data.input);
+  const line = el('summary', null, el('b', null, t(tool)));
+  const stat = (text) => line.append(el('span.stat.bad', null, text));
+  if (target) line.append(el('span.on-what' + (WORD_TARGETS.includes(tool) ? '.words' : ''), { title: target }, target.split('\n')[0]));
+  if (result.diff) line.append(...counts(result.diff));
+  if (typeof result.lines === 'number') line.append(el('span.stat.muted', null, t('lines', { n: result.lines })));
+  if (state === 'policy_denied') stat(t('not_allowed'));
+  else if (state === 'approval_denied') stat(t('you_refused'));
+  else if (result.exit_code) stat(result.timed_out ? t('failed') : t('exit', { n: result.exit_code }));
+  else if (state === 'action_failed') stat(t('failed'));
+
+  const body = [];
+  if (COMMANDS.includes(tool) && target.includes('\n')) body.push(el('pre', { tabIndex: 0 }, target));
+  if (result.diff && result.diff.lines.length) body.push(diffView(result.diff));
+  if (result.output) body.push(el('pre', { tabIndex: 0 }, result.output));
+  else if (state === 'action_failed') body.push(el('pre', { tabIndex: 0 }, data.error || event.detail));
+  else if (state === 'policy_denied') body.push(el('p.note', { dir: 'auto' }, data.reason || event.detail));
+  else if (tool === 'terminal_exec' && state === 'action') body.push(el('p.note', null, t('no_output')));
+  if (!body.length) {
+    line.onclick = (e) => e.preventDefault();
+    line.tabIndex = -1;
+  }
+  return el('details.step' + (body.length ? '' : '.flat') + (state === 'now' ? '.now' : ''), null, line, ...body);
+}
+
+const OUTCOMES = ['action', 'action_failed', 'policy_denied', 'approval_denied'];
+const EMPTY_ANSWER = /^\((confirmed|continue|no extra details)\)$/;
+
+function turnItems(turn, live) {
+  const items = [];
+  const add = (key, make, sign) => items.push({ key, sign: sign || lang, make });
+  const words = (kind, text) => () => el(kind, { dir: 'auto' }, text);
+  add('said', words('div.said', turn.prompt));
+  const events = turn.timeline || [];
+  const settled = new Set(events.filter((e) => OUTCOMES.includes(e.kind)).map((e) => e.cycle));
+  let open = false;
+  let tool = '';
+  events.forEach((event) => {
+    const data = event.data || {};
+    switch (event.kind) {
+      case 'decision': {
+        const purpose = (data.purpose || '').trim();
+        if (data.tool !== 'finish' && purpose) add(event.id, words('p.told', purpose));
+        if (live && data.has_action && !SILENT_TOOLS.includes(data.tool) && !settled.has(event.cycle)) {
+          open = true;
+          add(event.id + '-now', () => stepView(event, 'now'));
+        }
+        break;
+      }
+      case 'action': case 'action_failed': case 'policy_denied': case 'approval_denied':
+        tool = data.tool;
+        add(event.id, () => stepView(event, event.kind));
+        break;
+      case 'artifact':
+        if (!['write_file', 'edit_file'].includes(tool)) {
+          const href = '/api/files?path=' + encodeURIComponent(data.path) + '&session=' + encodeURIComponent(S.id);
+          add(event.id, () => el('p.note', null, el('a', { href, target: '_blank', rel: 'noopener' }, data.name)));
+        }
+        break;
+      case 'ask_user': case 'clarification': case 'recovery_ask_user': case 'recovery_pause':
+        add(event.id, words('p.told', event.detail));
+        break;
+      case 'user_reply': case 'clarification_answered': case 'intervention':
+        if (event.detail && !EMPTY_ANSWER.test(event.detail)) add(event.id, words('div.said', event.detail));
+        break;
+      case 'handoff': case 'brain_handoff': case 'brain_error': case 'observation_failed': case 'tab_open_failed':
+        add(event.id, words('p.note.warn', event.detail));
+        break;
+      default:
+    }
+  });
+  if (live) {
+    if (!open && agentBusy()) {
+      const text = live.phase === 'starting' ? t('busy_starting') : t('busy_think', { model: turn.model });
+      add('busy', () => el('div.busy', null, el('span.spin'), text, el('span', null, '· ' + t('esc'))), text);
+    }
+    return items;
+  }
+  if (turn.answer) add('answer', () => markdown(turn.answer), String(turn.answer.length));
+  if (turn.status === 'failed') add('error', words('div.problem', turn.error || t('failed')));
+  if (turn.status === 'stopped') add('stopped', words('p.note', t('stopped')));
+  add('meta', () => metaLine(turn));
+  return items;
+}
+
+function metaLine(turn) {
+  const seconds = turn.finished_at ? Math.max(0, (new Date(turn.finished_at) - new Date(turn.started_at)) / 1000) : 0;
+  const time = seconds >= 60 ? Math.floor(seconds / 60) + ' min ' + Math.round(seconds % 60) + ' s' : seconds.toFixed(1) + ' s';
+  const claimed = (turn.completion && turn.completion.claimed_only) || [];
+  return el('div.meta', null, el('span', { dir: 'ltr' }, turn.model + ' · ' + time),
+    turn.status === 'completed' && claimed.length > 0
+      && el('div.warn', { dir: 'auto' }, t('unconfirmed', { what: claimed.join('; ') })));
+}
+
+const atEnd = () => { const s = $('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 90; };
+const toEnd = () => { const s = $('scroll'); s.scrollTop = s.scrollHeight; $('downBtn').hidden = true; };
+
+function drawTalk() {
+  const follow = atEnd();
+  const turns = (S.session && S.session.turns) || [];
+  $('empty').hidden = !!S.id;
+  $('emptyHint').textContent = model() ? t('hint_ready', { folder: nameOf(S.folder) }) : t('hint_model');
+  const old = new Map(Array.from($('talk').children).map((n) => [n.dataset.id, n]));
+  turns.forEach((turn, i) => {
+    let box = old.get(turn.id);
+    if (!box) {
+      box = el('div.turn');
+      box.dataset.id = turn.id;
+      $('talk').append(box);
+    }
+    old.delete(turn.id);
+    reconcile(box, turnItems(turn, i === turns.length - 1 ? S.live : null));
+  });
+  old.forEach((n) => n.remove());
+  if (follow) toEnd();
+  else $('downBtn').hidden = atEnd();
+}
+
+// ---------------------------------------------------------------------------
+// Markdown: enough for what chats write. Builds nodes, never HTML text.
+// ---------------------------------------------------------------------------
+
+function inline(text) {
+  const parts = [];
+  const rule = /(`+)([\s\S]+?)\1|\*\*([\s\S]+?)\*\*|(^|[^\w*])\*([^*\s][^*]*?)\*(?![\w*])|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()"']*[^\s<>()"'.,;:!?])/g;
+  let from = 0;
+  for (const m of text.matchAll(rule)) {
+    if (m.index > from) parts.push(text.slice(from, m.index));
+    if (m[2] !== undefined) parts.push(el('code', null, m[2].trim()));
+    else if (m[3] !== undefined) parts.push(el('strong', null, ...inline(m[3])));
+    else if (m[5] !== undefined) parts.push(m[4], el('em', null, ...inline(m[5])));
+    else parts.push(el('a', { href: m[7] || m[8], target: '_blank', rel: 'noopener noreferrer' }, m[6] || m[8]));
+    from = m.index + m[0].length;
+  }
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
+}
+
+const LIST_LINE = /^(\s*)([-*+•]|\d+[.)])\s+(.*)$/;
+const RULE_LINE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const TABLE_LINE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+function markdown(source) {
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const box = el('div.answer', { dir: 'auto' });
+  const cells = (row) => row.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+  const isTable = (at) => lines[at].includes('|') && (lines[at + 1] || '').includes('-') && TABLE_LINE.test(lines[at + 1] || '');
+  const starts = (at) => /^\s*(```|~~~|>)|^#{1,6}\s/.test(lines[at]) || LIST_LINE.test(lines[at]) || RULE_LINE.test(lines[at]) || isTable(at);
+  let i = 0;
+
+  function list(indent) {
+    const marker = LIST_LINE.exec(lines[i])[2];
+    const numbered = /\d/.test(marker);
+    const node = el(numbered ? 'ol' : 'ul', { dir: 'auto' });
+    if (numbered) node.start = parseInt(marker, 10);
+    let item = null;
+    while (i < lines.length) {
+      const m = LIST_LINE.exec(lines[i]);
+      if (m && item && m[1].length > indent + 1) item.append(list(m[1].length));
+      else if (m && m[1].length >= indent - 1 && /\d/.test(m[2]) === numbered) {
+        item = el('li', null, ...inline(m[3]));
+        node.append(item);
+        i += 1;
+      } else if (!m && item && /^\s+\S/.test(lines[i])) {
+        item.append(' ', ...inline(lines[i].trim()));
+        i += 1;
+      } else break;
+    }
+    return node;
+  }
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^\s*(```+|~~~+)/.exec(line);
+    const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
+    if (!line.trim()) i += 1;
+    else if (fence) {
+      const body = [];
+      for (i += 1; i < lines.length && !lines[i].trim().startsWith(fence[1]); i += 1) body.push(lines[i]);
+      i += 1;
+      box.append(el('pre', { tabIndex: 0 }, el('code', null, body.join('\n'))));
+    } else if (heading) {
+      box.append(el('h' + Math.min(heading[1].length, 4), { dir: 'auto' }, ...inline(heading[2])));
+      i += 1;
+    } else if (RULE_LINE.test(line)) {
+      box.append(el('hr'));
+      i += 1;
+    } else if (/^\s*>/.test(line)) {
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i += 1) body.push(lines[i].replace(/^\s*>\s?/, ''));
+      box.append(el('blockquote', { dir: 'auto' }, ...inline(body.join('\n'))));
+    } else if (LIST_LINE.test(line)) {
+      box.append(list(LIST_LINE.exec(line)[1].length));
+    } else if (isTable(i)) {
+      const row = (kind, text) => el('tr', null, ...cells(text).map((c) => el(kind, { dir: 'auto' }, ...inline(c))));
+      const table = el('table', null, row('th', line));
+      for (i += 2; i < lines.length && lines[i].includes('|'); i += 1) table.append(row('td', lines[i]));
+      box.append(table);
+    } else {
+      const text = el('p', { dir: 'auto' }, ...inline(line));
+      for (i += 1; i < lines.length && lines[i].trim() && !starts(i); i += 1) text.append(el('br'), ...inline(lines[i]));
+      box.append(text);
+    }
+  }
+  return box;
+}
+
+// ---------------------------------------------------------------------------
+// Decisions the user has to make
+// ---------------------------------------------------------------------------
+
+function drawAsk() {
+  const box = $('ask');
+  const { pending_approval: approval, pending_prompt: prompt, nonce } = S.live || {};
+  const key = (approval || prompt || { id: '' }).id + lang;
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren(...(approval ? [approvalCard(approval, nonce)] : prompt ? [promptCard(prompt, nonce)] : []));
+}
+
+function approvalCard(approval, nonce) {
+  const action = approval.action;
+  const command = COMMANDS.includes(action.tool);
+  const why = el('input', { type: 'text', placeholder: t('deny_why'), dir: 'auto' });
+  const reply = (approved) => attempt(() => api('/api/approvals', { id: approval.id, approved, note: approved ? '' : why.value, nonce }));
+  why.onkeydown = (e) => { if (e.key === 'Enter') reply(false); };
+  const target = command ? '' : targetOf(action.tool, action);
+  const card = el('div.card', { role: 'alertdialog', 'aria-label': t('allow_title') },
+    el('h3', null, t(action.tool) + ' ', target && el('bdi.mono', null, target)));
+  if (approval.purpose) card.append(el('p', { dir: 'auto' }, approval.purpose));
+  if (command) card.append(el('pre', { tabIndex: 0 }, action.command));
+  if (action.tool === 'terminal_write') card.append(el('pre', { tabIndex: 0 }, action.text));
+  if (action.tool === 'write_file') card.append(el('pre', { tabIndex: 0 }, action.content));
+  if (action.tool === 'edit_file') {
+    const rows = (kind, text) => text.split('\n').map((line) => ({ kind, text: line }));
+    card.append(diffView({ lines: rows('-', action.old_text).concat(rows('+', action.new_text)) }));
+  }
+  card.append(el('p.note', { dir: 'auto' }, approval.reason),
+    el('div.row', null, button(t('allow'), () => reply(true), true), button(t('deny'), () => reply(false)), why));
+  return card;
+}
+
+function promptCard(prompt, nonce) {
+  const brain = prompt.reason.startsWith('brain:');
+  const go = () => attempt(() => api('/api/prompts', { id: prompt.id, answer: '', nonce }));
+  const row = el('div.row');
+  if (brain) {
+    row.append(button(t('open_browser'), showModelChat, true),
+      button(t(prompt.reason.endsWith('_optional') ? 'continue_guest' : 'done'), go));
+  } else {
+    if (agentTab()) row.append(button(t('open_browser'), () => openPanel('browser', { tab: agentTab() })));
+    row.append(button(t('done'), go, true));
+  }
+  // The question itself is already the last thing in the conversation.
+  return el('div.card', null, el('h3', null, t(brain ? 'chat_needs_you' : 'waiting_title')), row);
+}
+
+// ---------------------------------------------------------------------------
+// Message box
+// ---------------------------------------------------------------------------
+
+function grow() {
+  const box = $('goalInput');
+  box.style.height = 'auto';
+  box.style.height = box.scrollHeight + 'px';
+  drawSend();
+}
+
+function drawSend() {
+  const empty = !$('goalInput').value.trim();
+  const stops = working() && empty;
+  const label = t(stops ? 'stop' : 'send');
+  $('startBtn').classList.toggle('stop', stops);
+  $('startBtn').disabled = empty && !stops;
+  $('startBtn').setAttribute('aria-label', label);
+  $('startBtn').title = label;
+}
+
+function mode() {
+  if (S.settings.approval_mode === 'review') return 'ask';
+  return S.settings.auto_approve_terminal ? 'full' : 'auto';
+}
+
+function modelState() {
+  if (!model()) return '';
+  if (model().kind !== 'chat') return 'ready';
+  const chat = modelChat();
+  if (chat) return chat.status;
+  return S.browser.busy ? 'opening' : S.browser.error ? 'closed' : '';
+}
+
+function drawDock() {
+  const prompt = (S.live || {}).pending_prompt;
+  const question = prompt && !prompt.reason.startsWith('brain:');
+  const folder = S.session ? S.session.workspace : S.folder;
+  $('goalInput').placeholder = t(question ? 'answer_here' : working() ? 'steer' : 'ask_anything');
+  $('modeBtn').firstElementChild.textContent = t('mode_' + mode());
+  $('modelBtn').children[0].className = 'dot ' + modelState();
+  $('modelBtn').children[1].textContent = model() ? model().name : t('choose_model');
+  $('modelBtn').title = modelChat() ? t('st_' + modelState()) : S.browser.error || '';
+  $('folderBtn').firstElementChild.textContent = nameOf(folder);
+  $('folderBtn').title = folder || '';
+  $('folderBtn').disabled = !!S.id;
+  drawSend();
+}
+
+async function send() {
+  const box = $('goalInput');
+  const text = box.value.trim();
+  if (!text) {
+    if (working()) stop();
+    return;
+  }
+  if (!model()) {
+    openPanel('browser', null);
+    return;
+  }
+  box.value = '';
+  grow();
+  try {
+    const sent = await api('/api/messages', { text, session_id: S.id, folder: S.id ? undefined : S.folder });
+    if (sent.session_id !== S.id) {
+      S.drafts.new = '';
+      S.id = sent.session_id;
+      history.replaceState(null, '', '#' + S.id);
+    }
+    await Promise.all([loadSession(S.id), loadState()]);
+    drawAll();
+    toEnd();
+  } catch (problem) {
+    if (!box.value) box.value = text;
+    grow();
+    if (problem.code === 'choose_model') openPanel('browser', null);
+    else toast(problem.message, true);
+  }
+}
+
+const stop = () => attempt(() => api('/api/control/stop', {}));
+const control = (action) => attempt(() => api('/api/control/' + action, {}));
+
+function openMenu(anchor, entries) {
+  const menu = $('menu');
+  menu.replaceChildren(...entries.map((entry) => el('button' + (entry.on ? '.on' : ''), {
+    type: 'button', onclick: () => { menu.hidden = true; entry.pick(); },
+  }, entry.name, el('small', null, entry.about))));
+  menu.hidden = false;
+  const at = anchor.getBoundingClientRect();
+  const size = menu.getBoundingClientRect();
+  const above = at.top > size.height + 12;
+  menu.style.top = (above ? at.top - size.height - 6 : at.bottom + 6) + 'px';
+  menu.style.left = Math.max(8, Math.min(at.left, innerWidth - size.width - 8)) + 'px';
+  menu.querySelector('button').focus();
+}
+
+function modeMenu() {
+  const set = (approval_mode, auto_approve_terminal) => () => attempt(async () => {
+    S.settings = await api('/api/permissions', { approval_mode, auto_approve_terminal });
+    drawDock();
+  });
+  openMenu($('modeBtn'), [
+    { name: t('mode_auto'), about: t('mode_auto_d'), on: mode() === 'auto', pick: set('automatic', false) },
+    { name: t('mode_ask'), about: t('mode_ask_d'), on: mode() === 'ask', pick: set('review', false) },
+    { name: t('mode_full'), about: t('mode_full_d') + (S.sandboxed ? '' : ' ' + t('mode_full_open')), on: mode() === 'full', pick: set('automatic', true) },
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Panel: changes and plan
+// ---------------------------------------------------------------------------
+
+function openPanel(tab, page) {
+  S.panel = tab;
+  if (tab === 'browser' && page !== undefined) S.page = page;
+  drawPanel();
+}
+
+function closePanel() {
+  S.panel = null;
+  S.signingIn = null;
+  drawPanel();
+}
+
+function drawPanel() {
+  document.body.classList.toggle('with-panel', !!S.panel);
+  $('panel').hidden = !S.panel;
+  document.querySelectorAll('[data-panel]').forEach((b) => b.classList.toggle('on', b.dataset.panel === S.panel));
+  $('browserPane').hidden = S.panel !== 'browser';
+  $('changesPane').hidden = S.panel !== 'changes';
+  $('planPane').hidden = S.panel !== 'plan';
+  if (S.panel === 'plan') drawPlan();
+  drawBrowser();
+}
+
+function drawPlan() {
+  const turn = S.session && S.session.turns[S.session.turns.length - 1];
+  const steps = (S.live && S.live.plan) || (turn && turn.plan) || [];
+  $('planPane').replaceChildren(steps.length
+    ? el('ol', null, ...steps.map((s) => el('li.' + s.status, { dir: 'auto' }, s.title)))
+    : el('p.void', null, t('no_plan')));
+}
+
+async function loadChanges() {
+  const id = S.id;
+  let changes = [];
+  if (id) {
+    try {
+      changes = (await api('/api/sessions/' + encodeURIComponent(id) + '/changes')).changes;
+    } catch (problem) { /* the session was deleted meanwhile */ }
+  }
+  if (S.id !== id) return;
+  $('changeCount').textContent = changes.length ? String(changes.length) : '';
+  const pane = $('changesPane');
+  if (!changes.length) {
+    pane.replaceChildren(el('p.void', null, t('no_changes')));
+    return;
+  }
+  pane.querySelectorAll('.void').forEach((n) => n.remove());
+  reconcile(pane, changes.map((change) => ({
+    key: change.path,
+    sign: lang + JSON.stringify(change),
+    make: () => el('details.file', { open: changes.length < 4 },
+      el('summary', null, el('span.path', { title: change.path }, change.path), el('span.kind', null, t(change.status)),
+        ...(change.diff ? counts(change.diff) : [])),
+      change.diff ? diffView(change.diff) : el('p.void', null, t('no_diff'))),
+  })));
+}
+
+// ---------------------------------------------------------------------------
+// Panel: the mini browser
+// ---------------------------------------------------------------------------
+
+const viewedChat = () => (S.page && S.page.chat ? S.browser.chats.find((c) => c.id === S.page.chat) : null);
+const agentTab = () => (S.live && S.live.active_tab) || null;
+
+/** The model button: straight to the chat, or to the start page. */
+function showModelChat() {
+  const chat = modelChat();
+  if (chat && chat.status !== 'closed') openPanel('browser', { chat: chat.id });
+  else if (model() && model().kind === 'chat') pickChat(model().url);
+  else openPanel('browser', null);
+}
+
+async function pickChat(url) {
+  S.wanted = 'any';
+  openPanel('browser', null);
+  try {
+    S.settings = await api('/api/model', { kind: 'chat', url });
+    S.wanted = originOf(S.settings.model.url);
+    S.signingIn = S.wanted;
+    followWanted();
+  } catch (problem) {
+    S.wanted = null;
+    toast(problem.message, true);
+  }
+  drawDock();
+  drawTalk();
+  drawBrowser();
+}
+
+/** Show the chat that was picked as soon as its window exists. */
+function followWanted() {
+  const chat = S.browser.chats.find((c) => originOf(c.url) === S.wanted && c.status !== 'closed');
+  if (chat) {
+    S.wanted = null;
+    S.page = { chat: chat.id };
+  } else if (S.browser.error && !S.browser.busy) {
+    S.wanted = null;
+  }
+}
+
+/** The user signed in: the browser goes to the background. */
+function noticeSignIn() {
+  const chat = S.browser.chats.find((c) => originOf(c.url) === S.signingIn);
+  if (!chat || chat.status !== 'ready') return;
+  S.signingIn = null;
+  toast(t('connected', { name: chat.name }));
+  if (S.panel === 'browser' && S.page && S.page.chat === chat.id) {
+    closePanel();
+    $('goalInput').focus();
+  }
+}
+
+function onBrowser(view) {
+  S.browser = view;
+  if (S.wanted) followWanted();
+  if (S.page && S.page.chat && !viewedChat()) S.page = null;
+  noticeSignIn();
+  drawDock();
+  if (S.panel === 'browser') drawBrowser();
+}
+
+function drawPages() {
+  const tab = (name, on, dot, open, shut) => el('div.page-tab' + (on ? '.on' : ''), null,
+    el('button', { type: 'button', onclick: open }, dot && el('b.dot.' + dot), el('span', null, name)),
+    shut && iconButton(CROSS, t('close'), shut));
+  const pages = S.browser.chats.map((c) => tab(c.name, !!S.page && S.page.chat === c.id, c.status,
+    () => openPanel('browser', { chat: c.id }),
+    !S.running && (() => attempt(() => api('/api/browser/chats/' + c.id, undefined, 'DELETE')))));
+  if (agentTab()) pages.push(tab(t('agent_page'), !!S.page && !!S.page.tab, null, () => openPanel('browser', { tab: agentTab() })));
+  pages.push(tab('+', !S.page, null, () => { S.wanted = null; openPanel('browser', null); }));
+  $('pages').replaceChildren(...pages);
+}
+
+function drawNotice() {
+  const chat = viewedChat();
+  const box = $('notice');
+  const parts = [];
+  if (S.page) {
+    if (S.info && S.info.popup) parts.push(el('span', null, t('n_popup')), button(t('close_window'), () => go('close_popup')));
+    else if (S.page.tab && S.live && S.live.phase === 'user_control') parts.push(el('span', null, t('ph_user_control')), button(t('give_back'), () => control('return')));
+    else if (agentBusy()) {
+      parts.push(el('span', null, t('n_working')));
+      if (S.page.tab) parts.push(button(t('take_over'), () => control('take')));
+    } else if (chat && ['sign_in', 'guest', 'challenge'].includes(chat.status)) {
+      parts.push(el('b.dot.' + chat.status), el('span', null, t('n_' + chat.status) + (S.browser.windowless && !usable(chat.status) ? ' ' + t('n_windowless') : '')));
+    } else if (S.browser.separate_window) parts.push(el('span', null, t('in_window')));
+  }
+  box.hidden = !parts.length;
+  box.replaceChildren(...parts);
+}
+
+function drawStart() {
+  const state = (url) => {
+    const chat = S.browser.chats.find((c) => originOf(c.url) === originOf(url));
+    if (!chat) return '';
+    return chat === modelChat() && usable(chat.status) ? t('st_in_use') : t('st_' + chat.status);
+  };
+  const others = S.browser.chats.filter((c) => !S.sites.some((s) => originOf(s.url) === originOf(c.url)));
+  const demo = () => attempt(async () => {
+    S.settings = await api('/api/model', { kind: 'demo' });
+    closePanel();
+    drawAll();
+  });
+  $('startPage').replaceChildren(
+    el('h2', null, t('start_title')), el('p.muted', null, t('start_text')),
+    el('div.sites', null, ...S.sites.concat(others).map((site) => el('button.site', { type: 'button', onclick: () => pickChat(site.url) },
+      el('span', null, site.name), el('small', null, new URL(site.url).host), el('span.state', null, state(site.url))))),
+    ...(S.browser.error ? [el('div.problem', { dir: 'auto' }, S.browser.error)] : []),
+    el('div.links', null,
+      el('button.link', { type: 'button', onclick: settingsDialog }, t('use_key')),
+      el('button.link', { type: 'button', onclick: demo }, t('use_demo'))));
+}
+
+function drawBrowser() {
+  const shown = S.panel === 'browser';
+  if (shown) {
+    if (S.page && S.page.tab && agentTab() && S.page.tab !== agentTab()) S.page = { tab: agentTab() };
+    const starting = !S.page && !!S.wanted;
+    drawPages();
+    drawNotice();
+    $('startPage').hidden = !!S.page || starting;
+    $('stage').className = S.page ? (S.page.tab ? 'dim' : '') : 'start';
+    if (!S.page && !starting) drawStart();
+    $('loading').hidden = !starting && (!S.page || !$('picture').hidden);
+    $('loading').lastElementChild.textContent = t('busy_starting');
+    $('address').placeholder = t(S.page ? 'address' : 'other_chat');
+    if (!S.page && document.activeElement !== $('address')) $('address').value = '';
+    $('backBtn').disabled = $('reloadBtn').disabled = !S.page;
+    const label = t(S.browser.separate_window ? 'separate_off' : 'separate_on');
+    $('windowBtn').title = label;
+    $('windowBtn').setAttribute('aria-label', label);
+  }
+  watchPage(shown ? S.page : null);
+}
+
+/* Pictures of the page. One loop runs per shown page. */
+let watching = null;
+
+function stageSize() {
+  const box = $('stage').getBoundingClientRect();
+  return { width: Math.round(box.width), height: Math.round(box.height) };
+}
+
+function watchPage(page) {
+  const key = page ? JSON.stringify(page) : '';
+  if ((watching ? watching.key : '') === key) return;
+  if (watching) watching.on = false;
+  const image = $('picture');
+  if (image.src) URL.revokeObjectURL(image.src);
+  image.removeAttribute('src');
+  image.hidden = true;
+  $('choices').hidden = true;
+  S.info = null;
+  if (!page) {
+    watching = null;
+    api('/api/browser/hide', {}).catch(() => {});
+    return;
+  }
+  $('loading').hidden = false;
+  watching = { key, page, on: true, last: 0 };
+  pictureLoop(watching);
+  infoLoop(watching);
+}
+
+async function pictureLoop(run) {
+  let connected = false;
+  const image = $('picture');
+  while (run.on) {
+    try {
+      if (!connected) {
+        await api('/api/browser/view', { ...run.page, ...stageSize() });
+        connected = true;
+      }
+      const response = await fetch('/api/browser/picture?after=' + run.last);
+      if (response.status === 204) continue;
+      if (!response.ok) throw new Error('no picture');
+      const number = Number(response.headers.get('x-picture'));
+      const url = URL.createObjectURL(await response.blob());
+      if (!run.on) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      run.last = number;
+      const before = image.src;
+      image.src = url;
+      await image.decode().catch(() => {});
+      if (before) URL.revokeObjectURL(before);
+      if (!run.on) return;
+      image.hidden = false;
+      $('loading').hidden = true;
+    } catch (problem) {
+      connected = false;
+      await pause(700);
+    }
+  }
+}
+
+async function infoLoop(run) {
+  while (run.on) {
+    try {
+      const info = await api('/api/browser/page');
+      if (!run.on) return;
+      const changed = JSON.stringify(info) !== JSON.stringify(S.info);
+      S.info = info;
+      if (changed) {
+        if (document.activeElement !== $('address')) $('address').value = info.url;
+        drawNotice();
+      }
+    } catch (problem) { /* the picture loop connects again */ }
+    await pause(900);
+  }
+}
+
+const go = (action, url) => attempt(() => api('/api/browser/go', { action, url }));
+
+function openAddress(raw) {
+  const text = raw.trim();
+  if (!text) return;
+  // On a page the address moves inside its site. Anywhere else it names a chat.
+  const url = text.includes('://') ? text : 'https://' + text;
+  const chat = viewedChat();
+  if (S.page && (S.page.tab || (chat && originOf(url) === originOf(chat.url)))) go('open', url);
+  else pickChat(text);
+}
+
+/* Mouse and keyboard, sent in order and one request at a time. */
+let queue = [];
+let sending = false;
+
+function pass(event) {
+  const last = queue[queue.length - 1];
+  if (last && last.type === 'move' && event.type === 'move') queue[queue.length - 1] = event;
+  else if (last && last.type === 'wheel' && event.type === 'wheel') {
+    last.dx += event.dx;
+    last.dy += event.dy;
+  } else queue.push(event);
+  flush();
+}
+
+async function flush() {
+  if (sending) return;
+  sending = true;
+  while (queue.length) {
+    const events = queue;
+    queue = [];
+    try {
+      const answer = await api('/api/browser/input', { events });
+      if (answer.list) showChoices(answer.list);
+      if (answer.copied && navigator.clipboard) navigator.clipboard.writeText(answer.copied).then(() => toast(t('copied')), () => {});
+    } catch (problem) {
+      // Moving the mouse over a page that is in use is no reason to complain.
+      if (problem.status === 409 && events.some((e) => e.type === 'down' || e.type === 'key')) toast(problem.message);
+      queue = [];
+    }
+  }
+  sending = false;
+}
+
+const modifiers = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+const BUTTONS = ['left', 'middle', 'right'];
+
+function spot(e) {
+  const box = $('picture').getBoundingClientRect();
+  return { x: (e.clientX - box.left) / box.width, y: (e.clientY - box.top) / box.height, modifiers: modifiers(e) };
+}
+
+/** The list of a select field, which is not part of the picture. */
+function showChoices(list) {
+  const box = $('choices');
+  const picture = $('picture').getBoundingClientRect();
+  box.replaceChildren(...list.options.map((option, index) => el('button' + (index === list.selected ? '.on' : ''), {
+    type: 'button', disabled: option.disabled, dir: 'auto',
+    onclick: () => {
+      box.hidden = true;
+      pass({ type: 'pick', index });
+      $('keys').focus();
+    },
+  }, option.label || '\u00a0')));
+  box.hidden = false;
+  box.style.left = list.x * picture.width + 'px';
+  box.style.minWidth = list.width * picture.width + 'px';
+  box.style.top = Math.max(0, Math.min(list.y * picture.height, $('stage').clientHeight - box.offsetHeight)) + 'px';
+  const on = box.querySelector('.on') || box.querySelector('button');
+  if (on) on.focus();
+}
+
+function wireStage() {
+  const stage = $('stage');
+  const keys = $('keys');
+  const live = () => !!S.page && !$('picture').hidden;
+  const onPage = (e) => live() && (e.target === stage || e.target === $('picture'));
+  const press = { count: 1, time: 0 };
+
+  stage.addEventListener('pointermove', (e) => { if (onPage(e)) pass({ type: 'move', buttons: e.buttons, ...spot(e) }); });
+  stage.addEventListener('pointerdown', (e) => {
+    if (!onPage(e)) return;
+    e.preventDefault();
+    $('choices').hidden = true;
+    keys.focus();
+    stage.setPointerCapture(e.pointerId);
+    press.count = performance.now() - press.time < 420 ? press.count + 1 : 1;
+    press.time = performance.now();
+    pass({ type: 'down', button: BUTTONS[e.button] || 'left', clicks: press.count, ...spot(e) });
+  });
+  stage.addEventListener('pointerup', (e) => {
+    if (onPage(e)) pass({ type: 'up', button: BUTTONS[e.button] || 'left', clicks: press.count, ...spot(e) });
+  });
+  stage.addEventListener('contextmenu', (e) => { if (onPage(e)) e.preventDefault(); });
+  stage.addEventListener('wheel', (e) => {
+    if (!onPage(e)) return;
+    e.preventDefault();
+    const scale = e.deltaMode === 1 ? 32 : 1;
+    pass({ type: 'wheel', dx: e.deltaX * scale, dy: e.deltaY * scale, ...spot(e) });
+  }, { passive: false });
+
+  const key = (e, down) => {
+    // AltGr types characters like @ on many keyboards; it is no shortcut.
+    const altGr = e.getModifierState('AltGraph');
+    const shortcut = (e.ctrlKey || e.metaKey) && !altGr;
+    const text = e.key === 'Enter' ? '\r' : e.key.length === 1 && !shortcut ? e.key : undefined;
+    pass({ type: 'key', down, key: e.key, code: e.code, key_code: e.keyCode, text, modifiers: altGr ? 0 : modifiers(e) });
+  };
+  const composing = (e) => e.isComposing || ['Dead', 'Process', 'Unidentified'].includes(e.key);
+  keys.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (!live() || composing(e)) return;
+    const shortcut = (e.ctrlKey || e.metaKey) && !e.shiftKey ? e.key.toLowerCase() : '';
+    if (shortcut === 'v') return; // arrives as a paste
+    if (shortcut === 'c' || shortcut === 'x') pass({ type: 'copy' });
+    e.preventDefault();
+    if (shortcut !== 'c') key(e, true);
+  });
+  keys.addEventListener('keyup', (e) => { if (live() && !composing(e)) key(e, false); });
+  keys.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData.getData('text/plain');
+    if (text && live()) pass({ type: 'text', text });
+  });
+  // Accents and other input methods write into the field first.
+  const drain = () => {
+    if (keys.value && live()) pass({ type: 'text', text: keys.value });
+    keys.value = '';
+  };
+  keys.addEventListener('compositionend', () => setTimeout(drain));
+  keys.addEventListener('input', (e) => { if (!e.isComposing) drain(); });
+
+  let timer = 0;
+  new ResizeObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (watching && watching.page.chat) api('/api/browser/view', { ...watching.page, ...stageSize() }).catch(() => {});
+    }, 350);
+  }).observe(stage);
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+function folderDialog() {
+  const dialog = $('folderDialog');
+  const path = el('input', { type: 'text', dir: 'ltr', spellcheck: false, 'aria-label': t('open_folder') });
+  const list = el('div.folders');
+  const show = async (to) => {
+    const found = await attempt(() => api('/api/folders?path=' + encodeURIComponent(to || '')));
+    if (!found) return;
+    path.value = found.path;
+    const base = found.path.replace(/\/$/, '') + '/';
+    list.replaceChildren(
+      ...(found.parent ? [el('button.muted', { type: 'button', onclick: () => show(found.parent) }, '..  ' + t('up'))] : []),
+      ...found.folders.map((name) => el('button', { type: 'button', onclick: () => show(base + name) }, name)));
+    list.scrollTop = 0;
+  };
+  const choose = () => attempt(async () => {
+    const opened = await api('/api/projects', { path: path.value });
+    S.projects = opened.projects;
+    S.folder = opened.path;
+    dialog.close();
+    await openSession(null);
+  });
+  path.style.width = '100%';
+  path.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); show(path.value); } };
+  dialog.replaceChildren(el('h2', null, t('open_folder')), path, list,
+    el('div.row', null, button(t('cancel'), () => dialog.close()), button(t('open'), choose, true)));
+  dialog.showModal();
+  show(S.folder);
+}
+
+function settingsDialog() {
+  const dialog = $('settingsDialog');
+  const http = model() && model().kind === 'http' ? model() : {};
+  const language = el('select', null, el('option', { value: 'en' }, 'English'), el('option', { value: 'ar' }, 'العربية'));
+  language.value = lang;
+  language.onchange = () => {
+    lang = language.value;
+    localStorage.setItem('lang', lang);
+    speak();
+    drawAll();
+    loadChanges();
+    settingsDialog();
+  };
+  const base = el('input', { type: 'text', dir: 'ltr', value: http.base_url || 'https://api.openai.com/v1' });
+  const name = el('input', { type: 'text', dir: 'ltr', value: http.model || '', placeholder: 'gpt-4o-mini' });
+  const secret = el('input', { type: 'password', dir: 'ltr', autocomplete: 'off', placeholder: http.has_api_key ? t('key_saved') : '' });
+  const use = () => attempt(async () => {
+    S.settings = await api('/api/model', { kind: 'http', base_url: base.value, model: name.value, api_key: secret.value || undefined });
+    dialog.close();
+    closePanel();
+    drawAll();
+  });
+  dialog.replaceChildren(
+    el('h2', null, t('settings')),
+    el('label', null, t('language'), language),
+    el('p.note', null, t(S.sandboxed ? 'sandbox_yes' : 'sandbox_no')),
+    el('h3', null, t('api_title')), el('p.muted', null, t('api_text')),
+    el('label', null, t('base_url'), base), el('label', null, t('model'), name), el('label', null, t('api_key'), secret),
+    el('div.row', null, el('span.note', { dir: 'ltr' }, 'Teachflow ' + (S.version || '')), el('span.grow'),
+      button(t('use_model'), use), button(t('close'), () => dialog.close(), true)));
+  if (!dialog.open) dialog.showModal();
+}
+
+// ---------------------------------------------------------------------------
+// Drawing everything, events, start
+// ---------------------------------------------------------------------------
+
+function drawTop() {
+  const phase = S.live ? S.live.phase : 'idle';
+  const needs = phase.startsWith('waiting') || phase === 'user_control' || phase === 'paused';
+  $('title').textContent = S.session ? S.session.title : t('new_session');
+  $('where').textContent = S.session ? S.session.workspace : '';
+  $('phasePill').textContent = t('ph_' + phase);
+  $('phasePill').className = 'pill' + (needs ? ' need' : S.live ? ' work' : '');
+  document.title = (needs ? '● ' : '') + 'Teachflow';
+}
+
+function drawAll() {
+  drawSessions();
+  drawTop();
+  drawTalk();
+  drawAsk();
+  drawDock();
+  drawPanel();
+}
+
+/** Put the words of the chosen language on the fixed parts of the page. */
+function speak() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  document.querySelectorAll('[data-t]').forEach((n) => { n.textContent = t(n.dataset.t); });
+  document.querySelectorAll('[data-label]').forEach((n) => {
+    n.setAttribute('aria-label', t(n.dataset.label));
+    if (n.tagName === 'BUTTON') n.title = t(n.dataset.label);
+  });
+}
+
+let drawing = 0;
+function drawSoon() {
+  if (drawing) return;
+  drawing = requestAnimationFrame(() => {
+    drawing = 0;
+    drawTop();
+    drawTalk();
+    drawAsk();
+    drawDock();
+    if (S.panel === 'plan') drawPlan();
+    if (S.panel === 'browser') drawBrowser();
+  });
+}
+
+function onTurn(data) {
+  if (data.session_id !== S.id || !S.session) return;
+  const turn = S.session.turns.find((x) => x.id === data.turn_id);
+  if (!turn) return;
+  const event = data.event;
+  if (event && !turn.timeline.some((e) => e.id === event.id)) turn.timeline.push(event);
+  S.live = data.live;
+  const prompt = S.live.pending_prompt;
+  if (prompt && prompt.reason.startsWith('brain:') && modelChat() && !S.handled.has(data.turn_id + prompt.reason)) {
+    // The chat needs the user: bring its page forward, once.
+    S.handled.add(data.turn_id + prompt.reason);
+    S.signingIn = originOf(modelChat().url);
+    openPanel('browser', { chat: modelChat().id });
+  }
+  if (event && event.kind === 'action' && ['write_file', 'edit_file'].includes(event.data.tool)) loadChanges();
+  drawSoon();
+}
+
+async function refresh(sessionId) {
+  await loadState();
+  if (S.id && (!sessionId || sessionId === S.id)) {
+    await loadSession(S.id).catch(() => {});
+    loadChanges();
+  }
+  drawAll();
+}
+
+function listen() {
+  const events = new EventSource('/api/events');
+  let lost = false;
+  events.onopen = () => {
+    if (!lost) return;
+    lost = false;
+    $('toast').hidden = true;
+    refresh().catch(() => {});
+  };
+  events.onerror = () => {
+    if (!lost) toast(t('lost'), true);
+    lost = true;
+  };
+  events.onmessage = (message) => {
+    const { kind, data } = JSON.parse(message.data);
+    if (kind === 'turn') onTurn(data);
+    else if (kind === 'browser') onBrowser(data);
+    else if (kind === 'settings') {
+      S.settings = data;
+      drawDock();
+      drawTalk();
+    } else if (kind === 'session') refresh(data.session_id).catch(() => {});
+    else refresh().catch(() => {});
+  };
+}
+
+function wire() {
+  $('composer').onsubmit = (e) => { e.preventDefault(); send(); };
+  $('goalInput').oninput = grow;
+  $('goalInput').onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (e.target.value.trim()) send();
+  };
+  $('newBtn').onclick = () => openSession(null);
+  $('openFolderBtn').onclick = folderDialog;
+  $('folderBtn').onclick = folderDialog;
+  $('settingsBtn').onclick = settingsDialog;
+  $('modeBtn').onclick = modeMenu;
+  $('modelBtn').onclick = () => {
+    // A second click puts the browser away again.
+    const already = S.panel === 'browser' && (S.page ? !!viewedChat() && viewedChat() === modelChat() : !model());
+    if (already) closePanel(); else showModelChat();
+  };
+  $('downBtn').onclick = toEnd;
+  $('scroll').onscroll = () => { $('downBtn').hidden = atEnd(); };
+  $('closePanel').onclick = closePanel;
+  document.querySelectorAll('[data-panel]').forEach((b) => {
+    b.onclick = () => {
+      const tab = b.dataset.panel;
+      if (S.panel === tab && b.closest('#topbar')) closePanel();
+      else if (tab !== 'browser' || S.page) openPanel(tab);
+      else if (agentTab()) openPanel(tab, { tab: agentTab() });
+      else openPanel(tab, modelChat() ? { chat: modelChat().id } : null);
+    };
+  });
+  $('addressBar').onsubmit = (e) => { e.preventDefault(); openAddress($('address').value); $('address').blur(); };
+  $('address').onfocus = (e) => e.target.select();
+  $('backBtn').onclick = () => go('back');
+  $('reloadBtn').onclick = () => go('reload');
+  $('windowBtn').onclick = () => attempt(() => api('/api/browser/separate', { on: !S.browser.separate_window }));
+  wireStage();
+
+  document.addEventListener('pointerdown', (e) => { if (!$('menu').contains(e.target)) $('menu').hidden = true; });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    if (!$('menu').hidden) $('menu').hidden = true;
+    else if (!$('choices').hidden) $('choices').hidden = true;
+    else if (working()) stop();
+    else if (S.panel) closePanel();
+  });
+  addEventListener('hashchange', () => {
+    const id = location.hash.slice(1) || null;
+    if (id !== S.id) openSession(id);
+  });
+
+  const split = $('split');
+  split.onpointerdown = (e) => {
+    split.setPointerCapture(e.pointerId);
+    split.onpointermove = (move) => {
+      const width = document.documentElement.dir === 'rtl' ? move.clientX : innerWidth - move.clientX;
+      const size = Math.max(380, Math.min(width, innerWidth - 360)) + 'px';
+      document.documentElement.style.setProperty('--panel', size);
+      localStorage.setItem('panel', size);
+    };
+    split.onpointerup = () => { split.onpointermove = null; };
+  };
+  const size = localStorage.getItem('panel');
+  if (size) document.documentElement.style.setProperty('--panel', size);
+}
+
+async function start() {
+  speak();
+  wire();
+  await loadState();
+  listen();
+  await openSession(location.hash.slice(1) || null);
+}
+
+start().catch((problem) => toast(problem.message, true));

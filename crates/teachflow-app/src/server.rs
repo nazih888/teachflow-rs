@@ -38,6 +38,7 @@ use tokio::sync::broadcast;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
+const WORDS_JS: &str = include_str!("../ui/words.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -183,7 +184,8 @@ fn body_bool(body: &Value, key: &str) -> Option<bool> {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
-        .route("/app.js", get(app_js))
+        .route("/app.js", get(|| script(APP_JS)))
+        .route("/words.js", get(|| script(WORDS_JS)))
         .route("/styles.css", get(styles_css))
         .route("/api/state", get(api_state))
         .route("/api/messages", post(api_message))
@@ -284,13 +286,13 @@ async fn index(
         .into_response()
 }
 
-async fn app_js() -> Response {
+async fn script(source: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        APP_JS,
+        source,
     )
         .into_response()
 }
