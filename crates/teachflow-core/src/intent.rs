@@ -168,6 +168,12 @@ pub fn baseline_spec(raw_goal: &str) -> TaskSpec {
     }
     spec.prohibited_actions = prohibited;
 
+    // Does it sound like the computer itself is needed? Only a hint: the
+    // engine asks the user before anything outside the project is touched.
+    if crate::desktop::wants_computer(raw) {
+        spec.unknowns.push(UnknownInfo::new(COMPUTER_QUESTION, true, false));
+    }
+
     // Deliverables inferred from the requested output shape.
     fn ensure_deliverable(list: &mut Vec<Deliverable>, kind: &str, description: &str) {
         if !list.iter().any(|d| d.kind == kind) {
@@ -284,6 +290,14 @@ fn merge_requirement_list(
     merged
 }
 
+/// Is "the computer itself is needed?" one of the open questions?
+pub fn asks_for_computer(spec: &TaskSpec) -> bool {
+    spec.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION))
+}
+
+/// Start of the question that [`asks_for_computer`] looks for.
+pub const COMPUTER_QUESTION: &str = "Needs the computer itself";
+
 /// Combine the deterministic baseline with the brain's analysis.
 /// Explicit constraints extracted by the host cannot disappear.
 pub fn merge_specs(baseline: TaskSpec, analyzed: TaskSpec) -> TaskSpec {
@@ -323,6 +337,18 @@ pub fn merge_specs(baseline: TaskSpec, analyzed: TaskSpec) -> TaskSpec {
             }
         }
     };
+    // The host's own hint about the computer is not something the chat was
+    // asked; it stays only when it was in the baseline.
+    if !baseline.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION)) {
+        merged.unknowns.retain(|u| !u.question.starts_with(COMPUTER_QUESTION));
+    }
+    for unknown in &baseline.unknowns {
+        if unknown.question.starts_with(COMPUTER_QUESTION)
+            && !merged.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION))
+        {
+            merged.unknowns.push(unknown.clone());
+        }
+    }
     add_unique(&mut merged.preferences, &baseline.preferences);
     add_unique(&mut merged.prohibited_actions, &baseline.prohibited_actions);
 
@@ -463,6 +489,7 @@ pub fn questions_requiring_user(spec: &TaskSpec) -> Vec<String> {
             )
         })
         .map(|item| item.question)
+        .filter(|q| !q.starts_with(COMPUTER_QUESTION))
         .collect()
 }
 

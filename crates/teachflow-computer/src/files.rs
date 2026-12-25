@@ -180,6 +180,141 @@ impl FileAdapter {
         Ok(entries)
     }
 
+    /// The entries of one folder, a few levels deep.
+    pub fn list_dir(&self, raw: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
+        let dir = self.resolve(raw, allow_outside)?.path().to_path_buf();
+        if !dir.is_dir() {
+            return Err(ComputerError::File(format!("{} is not a folder", dir.display())));
+        }
+        const MAX: usize = 400;
+        let mut entries = Vec::new();
+        let mut stack = vec![(dir.clone(), 0usize)];
+        while let Some((folder, depth)) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&folder) else { continue };
+            let mut children: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            children.sort();
+            for path in children {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if name == STATE_DIR || name == ".git" {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let shown = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy().to_string();
+                if meta.is_dir() {
+                    entries.push(FileEntry { path: format!("{shown}/"), name, kind: "dir".into(), bytes: 0 });
+                    if depth < 1 {
+                        stack.push((path, depth + 1));
+                    }
+                } else if meta.is_file() {
+                    entries.push(FileEntry { path: shown, name, kind: guess_kind(&path.to_string_lossy()), bytes: meta.len() });
+                }
+                if entries.len() >= MAX {
+                    break;
+                }
+            }
+            if entries.len() >= MAX {
+                break;
+            }
+        }
+        let shown = dir.display().to_string();
+        let mut result = ActionResult::ok(format!("{} entries in {shown}", entries.len()));
+        result.data = json!({ "folder": shown, "entries": entries });
+        Ok(result)
+    }
+
+    fn target_of(&self, from: &Path, to_raw: &str, allow_outside: bool) -> ComputerResult<PathBuf> {
+        let target = self.resolve(to_raw, allow_outside)?.path().to_path_buf();
+        // A folder as the target keeps the name the file had.
+        if target.is_dir() {
+            if let Some(name) = from.file_name() {
+                return Ok(target.join(name));
+            }
+        }
+        Ok(target)
+    }
+
+    /// Copy a file or a folder.
+    pub fn copy_path(&self, from: &str, to: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
+        let source = self.resolve(from, allow_outside)?.path().to_path_buf();
+        if !source.exists() {
+            return Err(ComputerError::File(format!("{from} does not exist")));
+        }
+        let target = self.target_of(&source, to, allow_outside)?;
+        if target.starts_with(&source) && source.is_dir() {
+            return Err(ComputerError::File("a folder cannot be copied into itself".into()));
+        }
+        copy_tree(&source, &target)?;
+        let mut result = ActionResult::ok(format!("Copied {} to {}", source.display(), target.display()));
+        result.mutated = true;
+        result.data = json!({ "from": source.display().to_string(), "to": target.display().to_string() });
+        Ok(result)
+    }
+
+    /// Move or rename a file or a folder.
+    pub fn move_path(&self, from: &str, to: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
+        let source = self.resolve(from, allow_outside)?.path().to_path_buf();
+        if !source.exists() {
+            return Err(ComputerError::File(format!("{from} does not exist")));
+        }
+        let target = self.target_of(&source, to, allow_outside)?;
+        if target.exists() {
+            return Err(ComputerError::File(format!(
+                "{} already exists; choose another name",
+                target.display()
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ComputerError::File(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        if std::fs::rename(&source, &target).is_err() {
+            // Another disk: copy, then remove the original.
+            copy_tree(&source, &target)?;
+            remove_tree(&source)?;
+        }
+        let mut result = ActionResult::ok(format!("Moved {} to {}", source.display(), target.display()));
+        result.mutated = true;
+        result.data = json!({ "from": source.display().to_string(), "to": target.display().to_string() });
+        Ok(result)
+    }
+
+    /// Move a file or a folder to Teachflow's wastebasket. Returns where it
+    /// went, so that the user can get it back.
+    pub fn delete_path(&self, raw: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
+        let source = self.resolve(raw, allow_outside)?.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&source).map_err(|_| ComputerError::File(format!("{raw} does not exist")))?;
+        if source == self.workspace {
+            return Err(ComputerError::File("the project folder itself cannot be deleted".into()));
+        }
+        let bin = self.state_dir()?.join("wastebasket");
+        std::fs::create_dir_all(&bin).map_err(|e| ComputerError::File(format!("cannot make the wastebasket: {e}")))?;
+        let name = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "item".into());
+        let mut target = bin.join(format!("{}-{name}", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+        let mut n = 1;
+        while target.exists() {
+            target = bin.join(format!("{}-{n}-{name}", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+            n += 1;
+        }
+        if std::fs::rename(&source, &target).is_err() {
+            if meta.file_type().is_symlink() {
+                return Err(ComputerError::File(format!("{} is a link and cannot be moved", source.display())));
+            }
+            copy_tree(&source, &target)?;
+            remove_tree(&source)?;
+        }
+        // Where it came from, so that it can be put back.
+        let _ = std::fs::write(target.with_extension("origin"), source.to_string_lossy().as_bytes());
+        let mut result = ActionResult::ok(format!(
+            "Moved {} to the wastebasket (it can be got back from there)",
+            source.display()
+        ));
+        result.mutated = true;
+        result.data = json!({ "path": source.display().to_string(), "wastebasket": target.display().to_string() });
+        Ok(result)
+    }
+
     pub fn read_file(&self, raw: &str, allow_outside: bool) -> ComputerResult<(String, PathBuf)> {
         let resolved = self.resolve(raw, allow_outside)?;
         let path = resolved.path().to_path_buf();
@@ -492,6 +627,36 @@ pub fn sanitize_filename(name: &str, fallback: &str) -> String {
 }
 
 /// Human readable byte size.
+fn copy_tree(from: &Path, to: &Path) -> ComputerResult<()> {
+    let meta = std::fs::symlink_metadata(from).map_err(|e| ComputerError::File(format!("cannot read {}: {e}", from.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(ComputerError::File(format!("{} is a link; links are not copied", from.display())));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|e| ComputerError::File(format!("cannot create {}: {e}", to.display())))?;
+        let entries = std::fs::read_dir(from).map_err(|e| ComputerError::File(format!("cannot list {}: {e}", from.display())))?;
+        for entry in entries.flatten() {
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ComputerError::File(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::copy(from, to).map(|_| ()).map_err(|e| ComputerError::File(format!("cannot copy {}: {e}", from.display())))
+    }
+}
+
+fn remove_tree(path: &Path) -> ComputerResult<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| ComputerError::File(e.to_string()))?;
+    let done = if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    done.map_err(|e| ComputerError::File(format!("cannot remove {}: {e}", path.display())))
+}
+
 pub fn human_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")

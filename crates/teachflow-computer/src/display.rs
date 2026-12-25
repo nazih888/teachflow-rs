@@ -14,8 +14,9 @@ use tokio::process::{Child, Command};
 const SCREEN: &str = "2200x1700x24";
 
 pub struct HiddenDisplay {
-    /// Stops the display when this is dropped.
-    _server: Child,
+    /// Stops the display when this is dropped; `None` for a display that
+    /// belongs to somebody else.
+    _server: Option<Child>,
     number: u32,
     key_file: PathBuf,
 }
@@ -44,7 +45,17 @@ fn authority_entry(key: &[u8; 16]) -> Vec<u8> {
 impl HiddenDisplay {
     /// Start it, or say why that is not possible.
     pub async fn start(state_dir: &Path) -> Result<Self, String> {
+        Self::start_sized(state_dir, 2200, 1700).await
+    }
+
+    /// A display of this size, for programs that open windows on it.
+    pub async fn start_sized(state_dir: &Path, width: u32, height: u32) -> Result<Self, String> {
         let program = find_xvfb().ok_or("Xvfb is not installed")?;
+        let screen = if (width, height) == (2200, 1700) {
+            SCREEN.to_string()
+        } else {
+            format!("{width}x{height}x24")
+        };
         // Without a key, every program of every user here could look at the
         // display and type into it.
         let key_file = state_dir.join("display-key");
@@ -52,7 +63,7 @@ impl HiddenDisplay {
             .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
         let mut command = Command::new(program);
         command
-            .args(["-displayfd", "1", "-screen", "0", SCREEN, "-nolisten", "tcp", "-noreset", "-auth"])
+            .args(["-displayfd", "1", "-screen", "0", &screen, "-nolisten", "tcp", "-noreset", "-auth"])
             .arg(&key_file)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -72,10 +83,23 @@ impl HiddenDisplay {
             .parse()
             .map_err(|_| "Xvfb ended before it had a display".to_string())?;
         Ok(Self {
-            _server: server,
+            _server: Some(server),
             number,
             key_file,
         })
+    }
+
+    /// A display that somebody else started (the browser's own).
+    pub fn adopted(number: u32, key_file: PathBuf) -> Self {
+        Self { _server: None, number, key_file }
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub fn key_file(&self) -> &Path {
+        &self.key_file
     }
 
     /// Make a program use this display.

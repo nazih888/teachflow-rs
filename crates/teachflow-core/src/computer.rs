@@ -89,6 +89,30 @@ pub trait AgentComputer: Send + Sync {
     /// workspace policy; adapters that enforce a process-wide flag override it.
     fn set_allow_outside(&self, _allow: bool) {}
 
+    /// Teachflow's own screen, when this computer has one.
+    fn screen(&self) -> Option<std::sync::Arc<dyn Screen>> {
+        None
+    }
+
+    /// Type into a field of a page, also a secret one when `secret` is set.
+    /// Only the sign-in flow calls this, after the user approved that very
+    /// sign-in. The result never contains the text.
+    async fn type_secret(
+        &self,
+        _tab_id: &str,
+        _ref_id: &str,
+        _text: &str,
+        _secret: bool,
+    ) -> ComputerResult<ActionResult> {
+        Err(ComputerError::Unsupported("typing into a field".into()))
+    }
+
+    /// Press the button that sends a login form, and say where the page is
+    /// afterwards. Part of the sign-in flow.
+    async fn submit_form(&self, _tab_id: &str, _ref_id: &str) -> ComputerResult<ActionResult> {
+        Err(ComputerError::Unsupported("sending a form".into()))
+    }
+
     async fn shutdown(&self) {}
 }
 

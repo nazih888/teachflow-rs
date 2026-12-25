@@ -473,6 +473,21 @@ impl AgentComputer for MockComputer {
                 let entries = self.files.list_files()?;
                 Ok(list_files_result(&entries))
             }
+            ComputerAction::ListDir { path } => self.files.list_dir(path.as_deref().unwrap_or("."), false),
+            ComputerAction::CopyFile { from, to } => self.files.copy_path(from, to, false),
+            ComputerAction::MoveFile { from, to } => self.files.move_path(from, to, false),
+            ComputerAction::DeletePath { path } => self.files.delete_path(path, false),
+            ComputerAction::ObserveScreen
+            | ComputerAction::ClickAt { .. }
+            | ComputerAction::TypeOnScreen { .. }
+            | ComputerAction::PressOnScreen { .. }
+            | ComputerAction::LaunchApp { .. } => Err(ComputerError::Unsupported(format!(
+                "this computer has no screen and no programs ({})",
+                action.tool_name()
+            ))),
+            ComputerAction::SignIn { .. } | ComputerAction::SignUp { .. } => Err(ComputerError::Unsupported(
+                "signing in is done by Teachflow itself".into(),
+            )),
             ComputerAction::TerminalExec {
                 command,
                 timeout_ms,

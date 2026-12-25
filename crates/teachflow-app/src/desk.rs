@@ -352,6 +352,12 @@ impl Desk {
         })
     }
 
+    /// Is the user being asked to sign in by hand? Then the page is theirs to
+    /// click in, also while the task waits for it.
+    pub fn sign_in_waits_for_hand(&self) -> bool {
+        self.engine().is_some_and(|e| e.waiting_for_hand_sign_in())
+    }
+
     pub fn stop(&self) -> bool {
         let mut active = self.active();
         let Some(active) = active.as_mut() else { return false };

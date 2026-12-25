@@ -13,6 +13,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use crate::signin::{self, SignInAnswer, SignInReport};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +27,8 @@ use teachflow_core::intent;
 use teachflow_core::intervention::{
     ApprovalResponse, Intervention, InterventionKind, PendingApproval, UserPrompt,
 };
+use teachflow_core::credentials::SignInMaterial;
+use teachflow_core::desktop;
 use teachflow_core::permissions::{self, PolicyDecision};
 use teachflow_core::planner;
 use teachflow_core::progress::{self, ProgressEvaluation, ProgressTracker};
@@ -34,6 +37,7 @@ use teachflow_core::recovery::{self, RecoveryAction, RecoveryContext};
 use teachflow_core::types::*;
 use teachflow_core::world::{self, ObservedLog, WorldUpdateSummary};
 use tokio::sync::broadcast;
+use tokio::sync::watch;
 
 // ---------------------------------------------------------------------------
 // Options, phases, snapshot and wire types
@@ -64,6 +68,19 @@ pub struct EngineOptions {
     pub auto_approve_terminal: bool,
     /// What was asked and done earlier in the same conversation.
     pub session_history: String,
+    /// How far the agent may reach: the project folder, or the computer.
+    pub work_scope: WorkScope,
+    /// Teachflow may sign in to sites with saved logins and the sign-in card.
+    pub allow_sign_in: bool,
+    /// Opening sites and following links is ordinary work, not something to
+    /// approve every time.
+    pub allow_browsing: bool,
+    /// Folders the agent must never read, write or mention.
+    pub private_paths: Vec<PathBuf>,
+    /// Teachflow may make a new account on a site that asks for one.
+    pub allow_sign_up: bool,
+    /// The folder of the user's home, for the agent's own words about it.
+    pub home: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -89,6 +106,12 @@ impl Default for EngineOptions {
             trusted_origins: Vec::new(),
             auto_approve_terminal: false,
             session_history: String::new(),
+            work_scope: WorkScope::Project,
+            allow_sign_in: true,
+            allow_browsing: true,
+            private_paths: Vec::new(),
+            allow_sign_up: true,
+            home: None,
         }
     }
 }
@@ -291,6 +314,61 @@ pub struct Engine {
     running: AtomicBool,
     /// Everything read from pages and tools; decides which evidence is real.
     observed: Mutex<ObservedLog>,
+    /// Saved sign-ins, when the dashboard lends them.
+    vault: Option<crate::signin::SharedVault>,
+    /// The sign-in card that is waiting for the user.
+    sign_in_request: Mutex<Option<crate::signin::SignInRequest>>,
+    sign_in_answer: Mutex<Option<crate::signin::SignInAnswer>>,
+    /// The card about the computer that is waiting for the user.
+    computer_request: Mutex<Option<ComputerRequest>>,
+    computer_answer: Mutex<Option<ComputerAnswer>>,
+    /// Something the user should see: a page that did not load, a program.
+    notice: Mutex<Option<Value>>,
+}
+
+/// The question "may Teachflow use this computer?", as the dashboard shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerRequest {
+    pub id: String,
+    pub why: String,
+    pub goal: String,
+    pub workspace: String,
+    /// What is missing for the screen to work, if anything.
+    pub screen: ScreenSupport,
+    pub home: Option<String>,
+}
+
+/// What a sign-in step of the engine came to.
+enum SignInOutcomeOfAction {
+    Report(crate::signin::SignInReport),
+    Stopped,
+    Refresh,
+}
+
+/// Does the user's answer to "may I use the computer" mean no?
+fn said_no(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    ["no", "not", "don't", "dont", "deny", "denied", "stop", "cancel", "لا", "كلا", "ارفض"].iter().any(|w| {
+        lower == *w || lower.starts_with(&format!("{w} ")) || lower.starts_with(&format!("{w},"))
+    })
+}
+
+/// "Already allowed", in words the user reads.
+fn granted_text(action: &ComputerAction) -> Option<String> {
+    let what = match action {
+        ComputerAction::ClickAt { .. } => "clicking on Teachflow's screen",
+        ComputerAction::TypeOnScreen { .. } => "typing on Teachflow's screen",
+        ComputerAction::PressOnScreen { .. } => "pressing keys on Teachflow's screen",
+        ComputerAction::ObserveScreen => "looking at Teachflow's screen",
+        _ => return None,
+    };
+    Some(format!("{what} was allowed for this task, so it was done without asking again"))
+}
+
+/// Origin of a web address, for sites in the trusted list.
+fn origin_of_url(url: &str) -> Option<String> {
+    let origin = origin_of(url);
+    (!origin.is_empty()).then_some(origin)
 }
 
 impl Engine {
@@ -337,6 +415,12 @@ impl Engine {
             seq: AtomicU64::new(0),
             running: AtomicBool::new(false),
             observed: Mutex::new(ObservedLog::default()),
+            vault: None,
+            sign_in_request: Mutex::new(None),
+            sign_in_answer: Mutex::new(None),
+            computer_request: Mutex::new(None),
+            computer_answer: Mutex::new(None),
+            notice: Mutex::new(None),
         }
     }
 
@@ -366,6 +450,11 @@ impl Engine {
             "nonce": s.turn_nonce,
             "plan": crate::sessions::plan_view(&s),
             "active_tab": s.world.as_ref().and_then(|w| w.environment.active_tab_id.clone()),
+            "sign_in": self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            "computer_request": self.computer_request.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            "notice": self.notice.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            "work_scope": s.world.as_ref().map(|w| if w.permissions.may_use_computer() { "computer" } else { "project" }),
+            "screen": s.world.as_ref().map(|w| w.permissions.may_use_computer()).unwrap_or(false),
         })
     }
 
@@ -468,6 +557,678 @@ impl Engine {
         let nonce = format!("n-{}", short_id());
         self.with_state(|s| s.turn_nonce = Some(nonce.clone()));
         nonce
+    }
+
+    // -- Signing in to a site ----------------------------------------------
+
+    /// The dashboard lends the saved sign-ins.
+    pub fn set_vault(&mut self, vault: crate::signin::SharedVault) {
+        self.vault = Some(vault);
+    }
+
+    /// The user answered the sign-in card.
+    pub fn answer_sign_in(&self, answer: SignInAnswer) -> Result<(), String> {
+        let pending = self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(pending) = pending else {
+            return Err("no site is waiting for a sign-in answer".to_string());
+        };
+        if !answer.request_id.is_empty() && answer.request_id != pending.id {
+            return Err("this sign-in question was already answered".to_string());
+        }
+        *self.sign_in_answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+        Ok(())
+    }
+
+    /// The user answered the card about the computer.
+    pub fn answer_computer(&self, request_id: &str, answer: ComputerAnswer) -> Result<(), String> {
+        let pending = self.computer_request.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(pending) = pending else {
+            return Err("Teachflow is not asking for the computer now".to_string());
+        };
+        if !request_id.is_empty() && request_id != pending.id {
+            return Err("this question was already answered".to_string());
+        }
+        *self.computer_answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+        Ok(())
+    }
+
+    /// Is a sign-in card open where the user signs in by hand?
+    pub fn waiting_for_hand_sign_in(&self) -> bool {
+        self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// The user looked at the notice (a page that did not load, a program).
+    pub fn clear_notice(&self) {
+        self.notice.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+
+    /// A page that did not load, or a program that was started, is worth a
+    /// line in the browser panel.
+    fn note_page_notice(&self, action: &ComputerAction, result: &ActionResult) {
+        let data = &result.data;
+        let notice = match action {
+            ComputerAction::OpenTab { .. } | ComputerAction::Navigate { .. } => {
+                let details = data.get("details").and_then(|v| v.as_str()).unwrap_or("");
+                let address = data
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| data.get("requested_url").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let title = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(said) = details.strip_prefix("; the page says: ") {
+                    Some(json!({ "kind": "problem", "text": said.trim_matches('"'), "url": address }))
+                } else if details.starts_with("; the page is empty") {
+                    Some(json!({ "kind": "empty", "text": "", "url": address, "title": title }))
+                } else if details.starts_with("; the page is still loading") {
+                    Some(json!({ "kind": "loading", "text": "", "url": address, "title": title }))
+                } else {
+                    self.notice.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    None
+                }
+            }
+            ComputerAction::LaunchApp { command, .. } => {
+                let on_screen = data.get("on_screen").and_then(|v| v.as_bool()).unwrap_or(false);
+                let program = data
+                    .get("program")
+                    .and_then(|v| v.as_str())
+                    .and_then(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()))
+                    .unwrap_or_else(|| command.clone());
+                Some(json!({ "kind": "program", "text": program, "on_screen": on_screen }))
+            }
+            _ => None,
+        };
+        if let Some(notice) = notice {
+            *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(notice);
+            self.emit("notice", None);
+        }
+    }
+
+    /// Typing into a login form is Teachflow's job, not the agent's.
+    fn login_form_refusal(&self, action: &ComputerAction, world: &WorldState) -> Option<String> {
+        let (tab_id, ref_id) = match action {
+            ComputerAction::TypeText { tab_id, ref_id, .. } => (tab_id, ref_id),
+            _ => return None,
+        };
+        let seen = world.last_observation.as_ref()?;
+        if &seen.tab_id != tab_id {
+            return None;
+        }
+        if signin::login_field(seen, ref_id) {
+            return Some(
+                "This is a field of a login form, or a secret one. Use sign_in: Teachflow asks the user once and fills it in, and never shows you what was typed."
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    fn stop_sign_in_wait(&self) {
+        self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.sign_in_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.with_state(|s| {
+            s.pending_prompt = None;
+            s.phase = EnginePhase::Running;
+        });
+        self.emit("sign_in", None);
+    }
+
+    /// Ask the sign-in card and wait for it. `None`: the user pressed stop.
+    async fn ask_sign_in_card(&self, request: signin::SignInRequest, nonce: &str) -> Option<SignInAnswer> {
+        let prompt = UserPrompt::new(
+            format!("Sign in to {} — choose how, or sign in by hand in the browser panel.", request.site),
+            "sign_in",
+        );
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = Some(prompt.clone());
+            c.prompt_nonce = Some(nonce.to_string());
+            c.prompt_answer = None;
+        }
+        self.sign_in_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        *self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()) = Some(request);
+        self.with_state(|s| {
+            s.pending_prompt = Some(prompt);
+            s.turn_nonce = Some(nonce.to_string());
+            s.phase = EnginePhase::WaitingForUser;
+        });
+        self.emit("sign_in", None);
+        loop {
+            if self.stop_requested() {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = None;
+                c.prompt_nonce = None;
+                c.prompt_answer = None;
+                drop(c);
+                self.stop_sign_in_wait();
+                return None;
+            }
+            let typed = self.control.lock().unwrap_or_else(|p| p.into_inner()).prompt_answer.take();
+            let chosen = self.sign_in_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let answer = match (chosen, typed) {
+                (Some(answer), _) => Some(answer),
+                (None, Some(words)) => {
+                    // The user wrote into the message box instead.
+                    let lower = words.to_lowercase();
+                    let choice = if ["skip", "without", "لا", "تخط"].iter().any(|w| lower.contains(w)) {
+                        "skip"
+                    } else if ["done", "signed in", "تم", "دخلت"].iter().any(|w| lower.contains(w)) {
+                        "by_hand_done"
+                    } else if ["new account", "sign up", "جديد"].iter().any(|w| lower.contains(w)) {
+                        "new_account"
+                    } else {
+                        "by_hand"
+                    };
+                    Some(SignInAnswer { choice: choice.into(), ..Default::default() })
+                }
+                (None, None) => None,
+            };
+            if let Some(answer) = answer {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = None;
+                c.prompt_nonce = None;
+                drop(c);
+                self.stop_sign_in_wait();
+                return Some(answer);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    /// Sign in to what the tab shows: the saved login without a question when
+    /// the user allowed that, otherwise the sign-in card. The result goes to
+    /// the agent as a note. `None`: stopped.
+    async fn sign_in_step(
+        &self,
+        world: &mut WorldState,
+        tab_hint: Option<String>,
+        cycle: u32,
+        why: &str,
+        from_blocker: bool,
+        notes: &mut Vec<String>,
+    ) -> Option<()> {
+        let Some(tab_id) = tab_hint.or_else(|| world.active_or_first_tab()) else {
+            notes.push("A sign-in was needed, but no page is open. Open the page with open_tab, then sign in.".to_string());
+            return Some(());
+        };
+        let seen = match self.computer.observe(Some(&tab_id), ObserveMode::Compact).await {
+            Ok(seen) => seen,
+            Err(e) => {
+                notes.push(format!("The page could not be read for the sign-in: {e}"));
+                return Some(());
+            }
+        };
+        if !seen.url.starts_with("http") {
+            notes.push("The open page is not a website, so there is nothing to sign in to.".to_string());
+            return Some(());
+        }
+        let origin = origin_of(&seen.url);
+        let site = desktop::site_name(&origin);
+        let form = seen.auth_form.clone().or_else(|| {
+            teachflow_computer::perception::detect_auth_form(&tab_id, &seen.url, &seen.elements, &seen.state)
+        });
+        let sign_up = form.as_ref().is_some_and(|f| f.kind == AuthFormKind::SignUp);
+        let saved = match &self.vault {
+            Some(vault) => signin::saved_for(vault, &origin),
+            None => Vec::new(),
+        };
+        // Agreed earlier, for this task or by setting: use the saved login
+        // without a question.
+        let mut report: Option<SignInReport> = None;
+        let mut used_login: Option<String> = None;
+        if let (Some(form), Some(vault)) = (&form, &self.vault) {
+            if signin::hand_reason(&seen, form).is_none() && !sign_up {
+                let plan = world.permissions.sign_in_for(&origin).cloned();
+                let wanted = plan.as_ref().and_then(|p| p.login_id.clone());
+                let automatic = self.options.allow_sign_in && world.permissions.approval_mode == ApprovalMode::Automatic;
+                let sign_in = match wanted {
+                    Some(id) => vault.lock().unwrap_or_else(|p| p.into_inner()).get(&id),
+                    None if plan.is_some() => signin::first_saved(vault, &origin),
+                    None if automatic => saved.first().and_then(|s| vault.lock().unwrap_or_else(|p| p.into_inner()).get(&s.id)),
+                    None => None,
+                };
+                if let Some(sign_in) = sign_in.filter(|s| !s.password.is_empty()) {
+                    self.push_timeline(
+                        cycle,
+                        "sign_in",
+                        format!("Signing in to {site}"),
+                        format!("With the saved login of {}.", sign_in.who()),
+                        json!({ "origin": origin, "saved": true }),
+                    );
+                    report = Some(signin::fill_and_send(&self.computer, &seen, form, &sign_in.material(), false).await);
+                    if report.as_ref().is_some_and(|r| r.ok) {
+                        used_login = Some(sign_in.id.clone());
+                        vault.lock().unwrap_or_else(|p| p.into_inner()).touch(&sign_in.id);
+                    }
+                }
+            }
+        }
+        if report.is_none() {
+            let asked_in_words = {
+                let lower = why.to_lowercase();
+                !from_blocker && ["sign up", "new account", "register"].iter().any(|w| lower.contains(w))
+            };
+            let kind = match (&form, sign_up || asked_in_words) {
+                (Some(f), true) if f.kind == AuthFormKind::Login && f.signup_ref.is_some() => AuthFormKind::Either,
+                (Some(f), _) => f.kind,
+                (None, true) => AuthFormKind::SignUp,
+                (None, false) => AuthFormKind::Either,
+            };
+            let shown_form = form.clone().unwrap_or_else(|| AuthForm {
+                tab_id: tab_id.clone(),
+                origin: origin.clone(),
+                kind,
+                user_refs: Vec::new(),
+                password_refs: Vec::new(),
+                new_password_refs: Vec::new(),
+                name_refs: Vec::new(),
+                phone_refs: Vec::new(),
+                code_refs: Vec::new(),
+                submit_ref: None,
+                signup_ref: None,
+                login_ref: None,
+                captcha: seen.state.auth_challenge,
+            });
+            let request = signin::request_for(
+                &format!("si-{}", short_id()),
+                &shown_form,
+                &seen.url,
+                why,
+                &saved,
+                self.options.allow_sign_up && self.vault.is_some(),
+            );
+            self.push_timeline(
+                cycle,
+                "sign_in_requested",
+                format!("{site} asks for a sign-in"),
+                "The user is offered the saved login, typing it once, a new account, or signing in by hand.".to_string(),
+                json!({ "origin": origin, "kind": request.kind }),
+            );
+            let _ = self.computer.bring_to_front(&tab_id).await;
+            let nonce = self.new_turn_nonce();
+            let answer = self.ask_sign_in_card(request, &nonce).await?;
+            match answer.choice.as_str() {
+                "by_hand_done" => {
+                    let done = signin::signed_in_now(&self.computer, &tab_id).await;
+                    report = Some(SignInReport {
+                        ok: done,
+                        outcome: if done { "signed_in_by_hand".into() } else { "still_asking".into() },
+                        message: if done {
+                            format!("The user says they signed in to {site}, and the page no longer shows a login form. Go on with the task.")
+                        } else {
+                            format!("{site} still shows a login form. The sign-in did not finish yet; ask the user with ask_user if it is still needed.")
+                        },
+                        origin: origin.clone(),
+                        who: None,
+                        saved: false,
+                        url: seen.url.clone(),
+                    });
+                }
+                "by_hand" => {
+                    self.push_timeline(
+                        cycle,
+                        "sign_in_by_hand",
+                        format!("The user signs in to {site}"),
+                        "In the browser panel. The task goes on when the page lets it.".to_string(),
+                        json!({ "origin": origin }),
+                    );
+                    let still_open = || !self.stop_requested();
+                    report = Some(signin::wait_for_hand_sign_in(&self.computer, &tab_id, &origin, still_open).await);
+                    if self.stop_requested() {
+                        return None;
+                    }
+                }
+                "skip" => {
+                    report = Some(SignInReport {
+                        ok: false,
+                        outcome: "skipped".into(),
+                        message: format!("The user chose not to sign in to {site}. Go on without an account if the task allows it, or say what cannot be done."),
+                        origin: origin.clone(),
+                        who: None,
+                        saved: false,
+                        url: seen.url.clone(),
+                    });
+                }
+                _ => {
+                    if let Some(vault) = &self.vault {
+                        report = Some(
+                            signin::carry_out(vault, &self.computer, &tab_id, &seen.url, &answer, self.options.allow_sign_up).await,
+                        );
+                        if answer.choice == "use_saved" && !answer.login_id.is_empty() {
+                            used_login = Some(answer.login_id.clone());
+                        }
+                        if self.stop_requested() {
+                            return None;
+                        }
+                    } else {
+                        report = Some(SignInReport {
+                            ok: false,
+                            outcome: "no_vault".into(),
+                            message: "Saved sign-ins are not available in this run. The user can sign in by hand.".into(),
+                            origin: origin.clone(),
+                            who: None,
+                            saved: false,
+                            url: seen.url.clone(),
+                        });
+                    }
+                }
+            }
+            // What the user agreed to holds for this site for the rest of the task.
+            if let Some(done) = &report {
+                let choice = match answer.choice.as_str() {
+                    "use_saved" => SignInChoice::UseSaved,
+                    "provided" => SignInChoice::Provided,
+                    "new_account" => SignInChoice::NewAccount,
+                    "by_hand" | "by_hand_done" => SignInChoice::ByHand,
+                    _ => SignInChoice::Skip,
+                };
+                if (done.ok || choice == SignInChoice::Skip) && choice != SignInChoice::ByHand {
+                    world.permissions.sign_in_grants.retain(|p| !desktop::same_site(&p.origin, &origin));
+                    world.permissions.sign_in_grants.push(SignInPlan {
+                        origin: origin.clone(),
+                        choice,
+                        login_id: used_login.clone(),
+                        label: done.who.clone().unwrap_or_default(),
+                    });
+                    if choice == SignInChoice::NewAccount && !world.permissions.sign_up_grants.contains(&origin) {
+                        world.permissions.sign_up_grants.push(origin.clone());
+                    }
+                }
+            }
+        }
+        let Some(report) = report else { return None };
+        if report.ok {
+            world::authorize_origin(world, &tab_id, &seen.url);
+            if let Some(who) = &report.who {
+                world.add_evidence(Evidence::new(
+                    format!("Signed in to {site} as {who}"),
+                    "sign-in card",
+                    true,
+                ));
+            }
+        }
+        self.push_timeline(
+            cycle,
+            if report.ok { "signed_in" } else { "sign_in_failed" },
+            if report.ok { format!("Signed in to {site}") } else { format!("Not signed in to {site}") },
+            report.message.clone(),
+            json!({ "origin": report.origin, "outcome": report.outcome, "account": report.who, "saved": report.saved }),
+        );
+        notes.push(format!("SIGN-IN RESULT: {}", report.message));
+        if !from_blocker && report.outcome == "skipped" {
+            world.push_feedback(format!("The user chose not to sign in to {site}."));
+        }
+        world::mark_observations_stale(world, "a sign-in was handled");
+        if let Ok(tabs) = self.computer.list_tabs().await {
+            sync_tabs(world, &tabs, &self.options, false);
+        }
+        if let Ok(obs) = self.observe_tab(world, &tab_id, cycle, &mut Vec::new()).await {
+            notes.push(format!(
+                "The page is now {} — \\"{}\\".",
+                obs.url,
+                truncate_chars(&obs.title, 80)
+            ));
+        }
+        Some(())
+    }
+
+    /// The agent asked for `sign_in` or `sign_up`.
+    async fn sign_in_action(
+        &self,
+        world: &mut WorldState,
+        tab_hint: Option<String>,
+        cycle: u32,
+        why: &str,
+        sign_up: bool,
+        notes: &mut Vec<String>,
+    ) -> SignInOutcomeOfAction {
+        let refuse = |outcome: &str, message: String| {
+            SignInOutcomeOfAction::Report(SignInReport {
+                ok: false,
+                outcome: outcome.into(),
+                message,
+                origin: String::new(),
+                who: None,
+                saved: false,
+                url: String::new(),
+            })
+        };
+        let Some(tab_id) = tab_hint.clone().or_else(|| world.active_or_first_tab()) else {
+            return refuse("no_tab", "No page is open to sign in to. Open the site with open_tab first.".into());
+        };
+        if !world.is_authorized_tab(&tab_id) {
+            return refuse(
+                "tab_not_allowed",
+                "This page is not yours to use (it belongs to the AI chat, or was not opened for this task). Open the site in a new tab with open_tab.".into(),
+            );
+        }
+        let latest = world.last_observation.as_ref().filter(|o| o.tab_id == tab_id);
+        let seen_url = latest.map(|o| o.url.clone()).unwrap_or_default();
+        let has_form = latest.is_some_and(|o| {
+            o.auth_form.is_some()
+                || teachflow_computer::perception::detect_auth_form(&tab_id, &o.url, &o.elements, &o.state).is_some()
+        });
+        // Asked on a page that was looked at and has no form: say so instead of
+        // bothering the user. The browser may be signed in already.
+        if !sign_up && !has_form && !seen_url.is_empty() && !latest.is_some_and(|o| o.state.auth_challenge) {
+            let lower_why = why.to_lowercase();
+            let wants_account = ["sign up", "new account", "register", "create an account", "create account", "حساب جديد"]
+                .iter()
+                .any(|w| lower_why.contains(w));
+            if !wants_account && !desktop::looks_like_login_url(&seen_url.to_lowercase()) {
+                let site_here = desktop::site_name(&origin_of(&seen_url));
+                return SignInOutcomeOfAction::Report(SignInReport {
+                    ok: false,
+                    outcome: "no_form".into(),
+                    message: format!(
+                        "The page that was looked at last ({seen_url}) has no login form. The browser may be signed in to {site_here} already: go on, or observe the page and call sign_in again if it shows a login form."
+                    ),
+                    origin: origin_of(&seen_url),
+                    who: None,
+                    saved: false,
+                    url: seen_url,
+                });
+            }
+        }
+        if latest.is_none() {
+            // The page was not looked at lately: look, then let the agent decide.
+            if self.observe_tab(world, &tab_id, cycle, &mut Vec::new()).await.is_ok() {
+                notes.push("The page was read again. If it shows a login form, call sign_in now.".to_string());
+                return SignInOutcomeOfAction::Refresh;
+            }
+        }
+        let words = if why.trim().is_empty() {
+            "Sign in to go on with the task".to_string()
+        } else if sign_up {
+            format!("Make an account to go on: {}", why.trim())
+        } else {
+            why.trim().to_string()
+        };
+        if self.sign_in_step(world, Some(tab_id.clone()), cycle, &words, false, notes).await.is_none() {
+            return SignInOutcomeOfAction::Stopped;
+        }
+        let latest_words = notes.iter().rev().find_map(|n| n.strip_prefix("SIGN-IN RESULT: ")).map(str::to_string);
+        let url_now = world
+            .environment
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let origin = origin_of(&url_now);
+        let message = latest_words.unwrap_or_else(|| "The sign-in was handled.".to_string());
+        let ok = ["Signed in to ", "Made an account", "The user signed in to ", "The browser is signed in"]
+            .iter()
+            .any(|start| message.starts_with(start));
+        SignInOutcomeOfAction::Report(SignInReport {
+            ok,
+            outcome: if ok { "signed_in".into() } else { "not_signed_in".into() },
+            message,
+            origin,
+            who: None,
+            saved: false,
+            url: url_now,
+        })
+    }
+
+    // -- The computer itself -----------------------------------------------
+
+    /// Ask the user whether the agent may use the computer. Returns false
+    /// when they said no; `None` when the task was stopped.
+    async fn ask_for_computer(
+        &self,
+        world: &mut WorldState,
+        why: &str,
+        cycle: u32,
+        notes: &mut Vec<String>,
+    ) -> Option<bool> {
+        let request = ComputerRequest {
+            id: format!("cp-{}", short_id()),
+            why: why.to_string(),
+            goal: world.goal.clone(),
+            workspace: self.files.workspace().display().to_string(),
+            screen: self.computer.screen().map(|s| s.support()).unwrap_or(ScreenSupport {
+                available: false,
+                missing: vec!["the computer adapter of this run".into()],
+                reason: Some("this run has no screen".into()),
+            }),
+            home: self.options.home.as_ref().map(|h| h.display().to_string()),
+        };
+        let prompt = UserPrompt::new(
+            "This task needs the computer itself: files outside the project folder, programs and the screen. Allow it?",
+            "computer_access",
+        );
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = Some(prompt.clone());
+            c.prompt_nonce = Some(prompt.id.clone());
+            c.prompt_answer = None;
+        }
+        self.computer_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        *self.computer_request.lock().unwrap_or_else(|p| p.into_inner()) = Some(request);
+        self.with_state(|s| {
+            s.pending_prompt = Some(prompt.clone());
+            s.turn_nonce = Some(prompt.id.clone());
+            s.phase = EnginePhase::WaitingForUser;
+        });
+        self.push_timeline(
+            cycle,
+            "computer_requested",
+            "Asking for the computer",
+            why.to_string(),
+            json!({ "workspace": self.files.workspace().display().to_string() }),
+        );
+        self.emit("computer_request", None);
+        let mut typed: Option<String> = None;
+        let answer = loop {
+            if self.stop_requested() {
+                let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.pending_prompt = None;
+                c.prompt_nonce = None;
+                c.prompt_answer = None;
+                drop(c);
+                self.end_computer_wait();
+                return None;
+            }
+            let chosen = self.computer_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let words = self.control.lock().unwrap_or_else(|p| p.into_inner()).prompt_answer.take();
+            if let Some(chosen) = chosen {
+                break chosen;
+            }
+            if let Some(words) = words {
+                let denied = said_no(&words);
+                typed = Some(words);
+                break if denied { ComputerAnswer::Deny } else { ComputerAnswer::Allow };
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        };
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = None;
+            c.prompt_nonce = None;
+        }
+        self.end_computer_wait();
+        let note = typed.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let allowed = answer != ComputerAnswer::Deny;
+        if allowed {
+            world.permissions.allow_outside_workspace = true;
+            self.computer.set_allow_outside(true);
+            if answer == ComputerAnswer::Allow {
+                world.permissions.computer_granted = true;
+                // The folders the agent may look into, as they really are.
+                let homes = [self.options.home.clone(), std::env::var_os("HOME").map(PathBuf::from)];
+                for folder in homes.into_iter().flatten() {
+                    let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+                    for path in [real, folder] {
+                        if !world.permissions.private_paths.contains(&path) {
+                            world.permissions.private_paths.push(path);
+                        }
+                    }
+                }
+            } else if let Some(tool) = world.last_action_for_grant {
+                // Once: the screen step that was asked about, no other.
+                if !world.permissions.desktop_grants.contains(&tool) {
+                    world.permissions.desktop_grants.push(tool);
+                }
+            }
+        } else {
+            world.permissions.allow_outside_workspace = self.options.allow_outside_workspace;
+            self.computer.set_allow_outside(self.options.allow_outside_workspace);
+        }
+        world.last_action_for_grant = None;
+        if let Some(words) = &note {
+            world.push_feedback(format!("The user said about using the computer: {words}"));
+        }
+        let (title, detail) = match answer {
+            ComputerAnswer::Allow => (
+                "Computer access allowed",
+                "The agent may use files outside the project, programs and the screen for this task.",
+            ),
+            ComputerAnswer::Once => (
+                "Computer access allowed once",
+                "For this step only. The agent is asked again the next time.",
+            ),
+            ComputerAnswer::Deny => ("Computer access denied", "The work stays inside the project folder."),
+        };
+        self.push_timeline(
+            cycle,
+            if allowed { "computer_granted" } else { "computer_denied" },
+            title,
+            detail.to_string(),
+            json!({ "answer": answer, "note": note }),
+        );
+        notes.push(match answer {
+            ComputerAnswer::Allow => "The user allowed the computer for this task: folders anywhere, programs and the screen. Say in your final message what was done on the computer.".to_string(),
+            ComputerAnswer::Once => "The user allowed the computer for this one step. Do it now; for the next one, set needs_computer again.".to_string(),
+            ComputerAnswer::Deny => "The user said no to using the computer. Keep the work inside the project folder and say what could not be done without it.".to_string(),
+        });
+        if allowed {
+            if let Some(screen) = self.computer.screen() {
+                let support = screen.support();
+                if !support.available {
+                    notes.push(format!(
+                        "The screen cannot be used on this computer: {}. Programs without a window and files still work.",
+                        support.reason.clone().unwrap_or_else(|| "something is missing".into())
+                    ));
+                }
+            }
+        }
+        Some(allowed)
+    }
+
+    fn end_computer_wait(&self) {
+        self.computer_request.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.computer_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.with_state(|s| {
+            s.pending_prompt = None;
+            s.phase = EnginePhase::Running;
+        });
+        self.emit("computer_answered", None);
+    }
+
+    /// Note which screen step is waiting for the user's "allow once".
+    fn note_last_action_grant(&self, world: &mut WorldState, action: &ComputerAction) {
+        world.last_action_for_grant = permissions::desktop_tool(action);
     }
 
     // -- Live controls ------------------------------------------------------
@@ -589,7 +1350,15 @@ impl Engine {
         if c.prompt_answer.is_some() {
             return Err("an answer was already submitted for this question".to_string());
         }
-        c.prompt_answer = Some(answer.trim().to_string());
+        let answer = answer.trim().to_string();
+        if let Some(computer) = &*self.computer_request.lock().unwrap_or_else(|p| p.into_inner()) {
+            if computer.id == prompt_id {
+                // Typed instead of a button: the words say yes or no.
+                let parsed = if said_no(&answer) { ComputerAnswer::Deny } else { ComputerAnswer::Allow };
+                *self.computer_answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(parsed);
+            }
+        }
+        c.prompt_answer = Some(answer);
         Ok(())
     }
 
@@ -1091,11 +1860,16 @@ impl Engine {
                 };
                 let hash: String = obs.content_hash.chars().take(12).collect();
                 let detail = format!(
-                    "{} — {} element(s), {} text chars, hash {}",
+                    "{} \"{}\" — {} element(s), {} text chars, hash {}{}",
                     obs.url,
+                    truncate_chars(&obs.title, 60),
                     obs.elements.len(),
                     obs.document_text_length,
-                    hash
+                    hash,
+                    obs.auth_form
+                        .as_ref()
+                        .map(|f| format!(" | login form ({:?}) for {}", f.kind, f.origin))
+                        .unwrap_or_default()
                 );
                 if let Some(path) = &obs.screenshot_path {
                     if path.contains("screenshots") {
@@ -1594,6 +2368,9 @@ impl Engine {
             for q in intent::questions_requiring_user(&merged) {
                 push_question(&mut questions, &q);
             }
+            // "Needs the computer itself?" is asked in a card of its own, when
+            // the work starts, rather than in this list of questions.
+            let computer_likely = intent::asks_for_computer(&merged);
             if analysis.needs_clarification && questions.is_empty() {
                 push_question(
                     &mut questions,
@@ -1616,12 +2393,21 @@ impl Engine {
             permissions.allow_outside_workspace = self.options.allow_outside_workspace;
             permissions.auto_approve_terminal = self.options.auto_approve_terminal;
             permissions.trusted_origins = self.options.trusted_origins.clone();
+            permissions.work_scope = self.options.work_scope;
+            permissions.allow_sign_in = self.options.allow_sign_in;
+            permissions.allow_browsing = self.options.allow_browsing;
+            permissions.private_paths = self.options.private_paths.clone();
             let named = self
                 .options
                 .initial_urls
                 .iter()
                 .map(|url| origin_of(url))
-                .chain(origins_in_text(&raw_goal));
+                .chain(origins_in_text(&raw_goal))
+                .chain(
+                    desktop::wants_browser(&raw_goal)
+                        .then(|| raw_goal.split_whitespace().find_map(origin_of_url))
+                        .flatten(),
+                );
             for origin in named {
                 if !origin.is_empty() && !permissions.trusted_origins.contains(&origin) {
                     permissions.trusted_origins.push(origin);
@@ -1785,9 +2571,27 @@ impl Engine {
                 }
             } else {
                 notes.push(
-                    "No authorized tab is open yet; open one with open_tab before interacting with pages."
+                    "No authorized tab is open yet. For anything on the web, open a page with open_tab first; that is ordinary work and needs no approval."
                         .to_string(),
                 );
+            }
+            if self.options.home.is_some() || w.permissions.may_use_computer() {
+                let home = self
+                    .options
+                    .home
+                    .as_ref()
+                    .map(|h| h.display().to_string())
+                    .unwrap_or_else(|| "(unknown)".into());
+                let reach = if w.permissions.may_use_computer() {
+                    "You have access to the computer: folders anywhere (list_dir, copy_file, move_file, delete_path), launch_app and the screen."
+                } else {
+                    "Your files and commands stay inside the project folder. For programs, the screen or folders outside it, set \"needs_computer\": true in your decision, with a short \"needs_computer_reason\"; the user is asked once."
+                };
+                notes.push(format!("The user's home folder is {home}. {reach}"));
+            }
+            if computer_likely && !w.permissions.may_use_computer() {
+                let why = "This looks like a task on the computer itself".to_string();
+                w.add_blocker(why, BlockerKind::ComputerAccess, true, None);
             }
             self.set_phase(EnginePhase::Running);
             self.push_timeline(
@@ -2003,11 +2807,71 @@ impl Engine {
                 self.sync_world(&world, cycle);
             }
 
-            // Human handoff points (login, CAPTCHA, permission, missing info...).
+            // The site wants a sign-in: the sign-in card, not a handoff.
+            let sign_in_blocker = world
+                .open_blockers()
+                .into_iter()
+                .find(|b| b.kind.is_sign_in())
+                .cloned();
+            if let Some(blocker) = sign_in_blocker {
+                match self
+                    .sign_in_step(
+                        &mut world,
+                        blocker.tab_id.clone(),
+                        cycle,
+                        &blocker.description,
+                        true,
+                        &mut notes,
+                    )
+                    .await
+                {
+                    None => {
+                        terminal = Some(EnginePhase::Stopped);
+                        break;
+                    }
+                    Some(()) => {
+                        world.resolve_blocker(&blocker.id);
+                        tracker.reset();
+                        recovery_attempts = 0;
+                        world.execution.consecutive_failures = 0;
+                        self.sync_world(&world, cycle);
+                        continue;
+                    }
+                }
+            }
+
+            // May the computer itself be used? Asked once, in a card.
+            let computer_blocker = world
+                .open_blockers()
+                .into_iter()
+                .find(|b| b.kind == BlockerKind::ComputerAccess)
+                .cloned();
+            if let Some(blocker) = computer_blocker {
+                if world.permissions.may_use_computer() {
+                    world.resolve_blocker(&blocker.id);
+                } else {
+                    match self.ask_for_computer(&mut world, &blocker.description, cycle, &mut notes).await {
+                        None => {
+                            terminal = Some(EnginePhase::Stopped);
+                            break;
+                        }
+                        Some(_) => {
+                            world.resolve_blocker(&blocker.id);
+                            tracker.reset();
+                            recovery_attempts = 0;
+                            world.execution.consecutive_failures = 0;
+                            self.sync_world(&world, cycle);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Human handoff points (CAPTCHA, permission, missing info...).
             let human_blocker = world
                 .open_blockers()
                 .into_iter()
-                .find(|b| b.requires_user || b.kind.requires_human())
+                .find(|b| b.kind != BlockerKind::ComputerAccess && (b.requires_user || b.kind.requires_human()))
                 .cloned();
             if let Some(blocker) = human_blocker {
                 let message = human_blocker_message(&blocker);
@@ -2206,6 +3070,7 @@ impl Engine {
                 json!({
                     "tool": tool_name,
                     "has_action": decision.action.is_some(),
+                    "needs_computer": decision.needs_computer,
                     "purpose": decision.purpose,
                     "input": input,
                     "new_facts": summary.new_facts,
@@ -2351,6 +3216,12 @@ impl Engine {
                                 if text.is_empty() { "(confirmed)".to_string() } else { text },
                                 json!({ "reason": reason_key, "resolved_blockers": resolved }),
                             );
+                            if reason == AskReason::Login && world.permissions.allow_sign_in {
+                                notes.push(
+                                    "If the page shows a login form, use sign_in: Teachflow offers the saved login or asks the user once and fills it in."
+                                        .to_string(),
+                                );
+                            }
                             let needs_refresh = matches!(
                                 reason,
                                 AskReason::Login
@@ -2398,13 +3269,20 @@ impl Engine {
                     } else {
                         decision.purpose.trim().to_string()
                     };
-                    let policy = permissions::check_action(
+                    let login_refused = self.login_form_refusal(&action, &world);
+                    let policy = match login_refused {
+                        Some(reason) => PolicyDecision::Deny { reason },
+                        None => permissions::check_action(
                         &action,
                         &world.permissions,
                         &world,
                         self.files.workspace(),
                         &purpose_owned,
-                    );
+                    ),
+                    };
+                    if matches!(policy, PolicyDecision::RequireApproval { .. }) {
+                        self.note_last_action_grant(&mut world, &action);
+                    }
                     match &policy {
                         PolicyDecision::Allow => {}
                         PolicyDecision::Deny { reason } => {
@@ -2546,7 +3424,47 @@ impl Engine {
 
                     // What the user can open to see the result of this step.
                     let mut shown = json!({});
-                    let outcome = if let ComputerAction::Observe { tab_id, .. } = &action {
+                    // Signing in is done by Teachflow itself, with the sign-in card.
+                    let mut own_result: Option<Option<ActionResult>> = None;
+                    if let ComputerAction::SignIn { tab_id, .. } | ComputerAction::SignUp { tab_id } = &action {
+                        let tab = tab_id.clone();
+                        let why = purpose_owned.clone();
+                        let sign_up = matches!(action, ComputerAction::SignUp { .. });
+                        match self.sign_in_action(&mut world, tab, cycle, &why, sign_up, &mut notes).await {
+                            SignInOutcomeOfAction::Report(report) => own_result = Some(Some(report.to_result())),
+                            SignInOutcomeOfAction::Refresh => {
+                                // The page was read again: decide afresh.
+                                world::record_action(&mut world, &action, "looked at the page again", cycle);
+                                self.sync_world(&world, cycle);
+                                continue;
+                            }
+                            SignInOutcomeOfAction::Stopped => own_result = Some(None),
+                        }
+                        if own_result == Some(None) {
+                            terminal = Some(EnginePhase::Stopped);
+                            break;
+                        }
+                        if let Some(tab) = action.tab_id().map(str::to_string).or_else(|| world.active_or_first_tab()) {
+                            if world.is_authorized_tab(&tab) {
+                                if let Ok(obs) = self.observe_tab(&mut world, &tab, cycle, &mut notes).await {
+                                    obs_cache.insert(tab, obs);
+                                }
+                            }
+                        }
+                    }
+                    let outcome = if let Some(done) = own_result {
+                        match done {
+                            Some(res) if res.ok => {
+                                shown = shown_result(&action, &res);
+                                ExecOutcome::Success(res)
+                            }
+                            Some(res) => {
+                                shown = shown_result(&action, &res);
+                                ExecOutcome::Failure(res.summary)
+                            }
+                            None => ExecOutcome::Failure("stopped".to_string()),
+                        }
+                    } else if let ComputerAction::Observe { tab_id, .. } = &action {
                         let resolved = tab_id.clone().or_else(|| world.active_or_first_tab());
                         match resolved {
                             None => ExecOutcome::Failure(
@@ -2607,6 +3525,10 @@ impl Engine {
                             Err(e) => ExecOutcome::Failure(e.to_string()),
                         }
                     };
+
+                    if let ExecOutcome::Success(res) = &outcome {
+                        self.note_page_notice(&action, res);
+                    }
 
                     let result = match outcome {
                         ExecOutcome::Failure(err_text) => {
@@ -3161,7 +4083,14 @@ fn shown_result(action: &ComputerAction, result: &ActionResult) -> Value {
         }
         ComputerAction::WriteFile { .. } | ComputerAction::EditFile { .. } => json!({ "diff": data["diff"] }),
         ComputerAction::ReadFile { .. } => json!({ "lines": text("content").lines().count() }),
+        ComputerAction::SignIn { .. } | ComputerAction::SignUp { .. } => json!({ "signed_in": data["signed_in"], "account": data["account"], "site": data["site"], "saved": data["saved_for_next_time"] }),
         ComputerAction::ExtractText { .. } => json!({ "output": truncate_chars(text("text"), MAX) }),
+        ComputerAction::ListDir { .. } => json!({ "output": tool_output_text(action, result).map(|t| truncate_chars(&t, MAX)) }),
+        ComputerAction::ObserveScreen
+        | ComputerAction::ClickAt { .. }
+        | ComputerAction::TypeOnScreen { .. }
+        | ComputerAction::PressOnScreen { .. } => json!({ "picture": data["path"], "screen": true }),
+        ComputerAction::LaunchApp { .. } => json!({ "program": data["program"], "pid": data["pid"], "on_screen": data["on_screen"] }),
         ComputerAction::SearchFiles { .. } | ComputerAction::ListFiles => {
             json!({ "output": tool_output_text(action, result).map(|t| truncate_chars(&t, MAX)) })
         }
@@ -3263,6 +4192,32 @@ fn tool_output_text(action: &ComputerAction, result: &ActionResult) -> Option<St
                 notes.push(format!("Workspace files:\n{shown}"));
             }
         }
+        ComputerAction::ListDir { .. } => {
+            if let Some(entries) = data.get("entries").and_then(|v| v.as_array()) {
+                let folder = data.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+                let lines: Vec<String> = entries
+                    .iter()
+                    .take(120)
+                    .map(|f| {
+                        format!(
+                            "- {} ({}, {} bytes)",
+                            f.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
+                            f.get("kind").and_then(|v| v.as_str()).unwrap_or("file"),
+                            f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                notes.push(format!("Folder {folder}:\n{}", lines.join("\n")));
+            }
+        }
+        ComputerAction::ObserveScreen
+        | ComputerAction::ClickAt { .. }
+        | ComputerAction::TypeOnScreen { .. }
+        | ComputerAction::PressOnScreen { .. } => {
+            if let Some(grid) = data.pointer("/screen/grid").and_then(|v| v.as_str()) {
+                notes.push(grid.to_string());
+            }
+        }
         ComputerAction::TerminalExec { .. } | ComputerAction::TerminalRead { .. } => {
             let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-");
             let exit = data
@@ -3321,6 +4276,14 @@ fn tool_output_text(action: &ComputerAction, result: &ActionResult) -> Option<St
 
 fn human_blocker_message(blocker: &Blocker) -> String {
     match blocker.kind {
+        BlockerKind::ComputerAccess => format!(
+            "This task needs the computer itself.\n\n{}\n\nYou decide: allow it, allow it this once, or keep the work inside the project folder.",
+            blocker.description
+        ),
+        BlockerKind::Authentication => format!(
+            "This site asks you to sign in.\n\n{}\n\nSign in in the browser panel, or tell me how to proceed.",
+            blocker.description
+        ),
         BlockerKind::Authentication => format!(
             "I need you to sign in before I can continue.\n\n{}\n\nPlease complete the sign-in in the browser (I never handle passwords or one-time codes), then confirm here — or tell me how you would like to proceed.",
             blocker.description
@@ -3356,6 +4319,7 @@ fn ask_reason_key(reason: AskReason) -> &'static str {
         AskReason::MissingTab => "missing_tab",
         AskReason::UserChoice => "user_choice",
         AskReason::UiNavigation => "ui_navigation",
+        AskReason::ComputerAccess => "computer_access",
     }
 }
 
@@ -3367,6 +4331,7 @@ fn resolve_blockers_for_ask(world: &mut WorldState, reason: AskReason) -> Vec<St
         AskReason::MissingTab => &[BlockerKind::MissingApplication],
         AskReason::UserChoice => &[BlockerKind::MissingInformation, BlockerKind::Other],
         AskReason::UiNavigation => &[BlockerKind::UnexpectedDialog, BlockerKind::Other],
+        AskReason::ComputerAccess => &[BlockerKind::ComputerAccess],
     };
     let ids: Vec<String> = world
         .open_blockers()

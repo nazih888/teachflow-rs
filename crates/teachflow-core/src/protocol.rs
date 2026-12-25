@@ -470,7 +470,10 @@ fn canonical_tool(tool: &str) -> String {
         "read" | "read_text_file" | "open_file" => "read_file",
         "write" | "write_text_file" | "save_file_content" => "write_file",
         "edit" | "replace" | "str_replace" | "replace_in_file" | "modify_file" => "edit_file",
-        "ls" | "list_dir" | "list_directory" | "dir" => "list_files",
+        "ls" | "list_directory" | "dir" | "list_folder" => "list_dir",
+        "cp" | "copy" | "copy_path" => "copy_file",
+        "mv" | "move" | "rename" | "rename_file" | "move_path" => "move_file",
+        "delete" | "remove" | "remove_file" | "delete_file" | "delete_folder" | "trash" => "delete_path",
         "grep" | "search" | "find" | "find_in_files" | "search_code" => "search_files",
         "bash" | "shell" | "run" | "exec" | "execute" | "execute_command" | "terminal"
         | "run_command" | "shell_command" => "terminal_exec",
@@ -803,10 +806,33 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             }
             required_string(map, "key");
         }
+        "list_dir" => {
+            if map.get("path").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(path) = take_string(map, &["folder", "dir", "directory", "file"]) {
+                    map.insert("path".to_string(), Value::String(path));
+                }
+            }
+        }
+        "copy_file" | "move_file" => {
+            if let Some(from) = take_string(map, &["from", "source", "src", "path", "old_path"]) {
+                map.insert("from".to_string(), Value::String(from));
+            }
+            if let Some(to) = take_string(map, &["to", "destination", "dest", "dst", "new_path", "new_name", "target"]) {
+                map.insert("to".to_string(), Value::String(to));
+            }
+            required_string(map, "from");
+            required_string(map, "to");
+        }
+        "delete_path" => {
+            if let Some(path) = take_string(map, &["path", "file", "folder", "target", "name"]) {
+                map.insert("path".to_string(), Value::String(path));
+            }
+            required_string(map, "path");
+        }
         "list_tabs" | "list_files" | "terminal_list_jobs" => {}
         other => {
             return Err(format!(
-                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, list_dir, copy_file, move_file, delete_path, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
             ));
         }
     }

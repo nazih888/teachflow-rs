@@ -202,7 +202,7 @@ fn build_http_brain(settings: &BrainSettings) -> anyhow::Result<Arc<dyn BrainPro
 /// * `mock` or the `demo` provider → `MockComputer` + `DemoBrain` (offline).
 /// * `http` → real Chrome + any OpenAI-compatible endpoint.
 /// * `chat` → real Chrome + a signed-in web chat as the brain (no API key).
-pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
+pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> anyhow::Result<Runtime> {
     let workspace = req.workspace.clone();
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("cannot create workspace {}", workspace.display()))?;
@@ -293,6 +293,12 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
         workspace,
         files,
     })
+}
+
+/// Sign-ins that are gone when the run ends: the command line never saves a
+/// login to disk unless the dashboard asks it to.
+pub fn in_memory_vault() -> SharedVault {
+    Arc::new(std::sync::Mutex::new(crate::vault::Vault::in_memory()))
 }
 
 /// Resolve a Chrome path or report a helpful error.

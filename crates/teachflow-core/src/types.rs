@@ -255,6 +255,9 @@ pub struct Contradiction {
 #[serde(rename_all = "snake_case")]
 pub enum BlockerKind {
     Authentication,
+    /// The agent needs the computer itself: files and programs outside the
+    /// project folder, the screen. The user is asked once.
+    ComputerAccess,
     Captcha,
     Permission,
     MissingApplication,
@@ -1135,7 +1138,7 @@ impl PermissionState {
         self.work_scope == WorkScope::Computer || self.computer_granted
     }
     pub fn sign_in_for(&self, origin: &str) -> Option<&SignInPlan> {
-        self.sign_in_grants.iter().rev().find(|p| p.origin == origin)
+        self.sign_in_grants.iter().rev().find(|p| crate::desktop::same_site(&p.origin, origin))
     }
     pub fn knows_origin(&self, origin: &str) -> bool {
         self.trusted_origins.iter().any(|o| o == origin)
@@ -1244,6 +1247,26 @@ pub enum ComputerAction {
         query: String,
         #[serde(default)]
         path: Option<String>,
+    },
+    /// The files in one folder (default: the project).
+    ListDir {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Copy a file or a folder. `to` may be a folder or the new name.
+    CopyFile {
+        from: String,
+        to: String,
+    },
+    /// Move or rename a file or a folder.
+    MoveFile {
+        from: String,
+        to: String,
+    },
+    /// Move a file or a folder to the wastebasket of Teachflow, where the
+    /// user can get it back. Nothing is erased at once.
+    DeletePath {
+        path: String,
     },
     TerminalExec {
         command: String,
@@ -1363,6 +1386,10 @@ impl ComputerAction {
             ComputerAction::EditFile { .. } => "edit_file",
             ComputerAction::ListFiles => "list_files",
             ComputerAction::SearchFiles { .. } => "search_files",
+            ComputerAction::ListDir { .. } => "list_dir",
+            ComputerAction::CopyFile { .. } => "copy_file",
+            ComputerAction::MoveFile { .. } => "move_file",
+            ComputerAction::DeletePath { .. } => "delete_path",
             ComputerAction::TerminalExec { .. } => "terminal_exec",
             ComputerAction::TerminalSpawn { .. } => "terminal_spawn",
             ComputerAction::TerminalWrite { .. } => "terminal_write",
@@ -1446,6 +1473,10 @@ impl ComputerAction {
             // Reading ten files is not doing the same thing ten times.
             ComputerAction::ReadFile { path } => format!("read:{path}"),
             ComputerAction::SearchFiles { query, path } => format!("search:{query}:{path:?}"),
+            ComputerAction::ListDir { path } => format!("ls:{path:?}"),
+            ComputerAction::CopyFile { from, to } => format!("copy:{from}:{to}"),
+            ComputerAction::MoveFile { from, to } => format!("move:{from}:{to}"),
+            ComputerAction::DeletePath { path } => format!("delete:{path}"),
             ComputerAction::EditFile { path, old_text, .. } => {
                 let preview: String = old_text.chars().take(60).collect();
                 format!("edit:{path}:{preview}")
@@ -1549,6 +1580,10 @@ impl ActionResult {
             download_path: None,
         }
     }
+
+    pub fn fail(summary: impl Into<String>) -> Self {
+        Self { ok: false, ..Self::ok(summary) }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1639,6 +1674,9 @@ pub struct WorldState {
     pub last_observation: Option<Observation>,
     #[serde(default)]
     pub cycle: u32,
+    /// The screen step that is waiting for the user's "allow once".
+    #[serde(default)]
+    pub last_action_for_grant: Option<DesktopTool>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1667,6 +1705,7 @@ impl WorldState {
             feedback: Vec::new(),
             last_observation: None,
             cycle: 0,
+            last_action_for_grant: None,
             created_at: now,
             updated_at: now,
         }
@@ -1899,6 +1938,9 @@ pub struct BrainDecision {
     /// folder. The user is asked once before it gets them.
     #[serde(default)]
     pub needs_computer: bool,
+    /// Why, in a few words, for the question to the user.
+    #[serde(default)]
+    pub needs_computer_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2013,6 +2055,19 @@ pub trait Screen: Send + Sync {
     async fn click(&self, x: f64, y: f64, button: &str, double: bool) -> Result<(), String>;
     async fn type_text(&self, text: &str, submit: bool) -> Result<(), String>;
     async fn press_key(&self, key: &str) -> Result<(), String>;
+}
+
+/// What the user wants done about access to the computer itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerAnswer {
+    /// Let the agent use files outside the project, programs and the screen.
+    Allow,
+    /// Only for this one time it asked.
+    Once,
+    /// Keep the work inside the project folder.
+    #[default]
+    Deny,
 }
 
 /// Make a strong password from random bytes. 24 characters that every site

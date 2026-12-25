@@ -4,6 +4,7 @@
 
 use crate::browser::BrowserAdapter;
 use crate::files::{list_files_result, FileAdapter};
+use crate::screen::{save_screen_picture, screen_state_json, ScreenDesk};
 use crate::terminal::TerminalManager;
 use async_trait::async_trait;
 use serde_json::json;
@@ -21,17 +22,20 @@ pub struct ComputerController {
     terminal: TerminalManager,
     allow_outside: AtomicBool,
     keep_browser: bool,
+    screen: Arc<ScreenDesk>,
 }
 
 impl ComputerController {
     pub fn new(browser: Option<Arc<BrowserAdapter>>, files: FileAdapter) -> Self {
         let workspace = files.workspace().to_path_buf();
+        let state_dir = workspace.join(teachflow_core::permissions::STATE_DIR);
         Self {
             browser,
             files,
-            terminal: TerminalManager::new(workspace),
+            terminal: TerminalManager::new(workspace.clone()),
             allow_outside: AtomicBool::new(false),
             keep_browser: false,
+            screen: Arc::new(ScreenDesk::new(state_dir, workspace)),
         }
     }
 
@@ -59,6 +63,22 @@ impl ComputerController {
         &self.terminal
     }
 
+    /// Teachflow's own screen, where programs can be started for the user.
+    pub fn screen(&self) -> Arc<ScreenDesk> {
+        self.screen.clone()
+    }
+
+    /// Share one screen between tasks, instead of having one each.
+    pub fn use_screen(mut self, screen: Arc<ScreenDesk>) -> Self {
+        self.screen = screen;
+        self
+    }
+
+    /// Run terminal commands in `dir` when `dir` is not inside the project.
+    pub fn run_terminal_in(&mut self, dir: PathBuf) {
+        self.terminal.set_workspace(dir);
+    }
+
     /// Engine sets this from `world.permissions.allow_outside_workspace` after
     /// the permission engine has approved (or allowed) the action.
     pub fn set_allow_outside(&self, allow: bool) {
@@ -75,6 +95,21 @@ impl ComputerController {
                 "no browser is configured for this run (start without --no-browser)".into(),
             )
         })
+    }
+
+    /// A picture of the screen after a step there, when it can be had.
+    async fn after_screen_step(&self, summary: String, mutated: bool) -> ComputerResult<ActionResult> {
+        let mut result = ActionResult::ok(summary);
+        result.mutated = mutated;
+        result.data = json!({ "screen_step": true });
+        if let Ok(picture) = self.screen.picture().await {
+            let windows = self.screen.windows().await;
+            if let Ok(artifact) = save_screen_picture(&self.files, &picture) {
+                result.data = json!({ "screen": screen_state_json(&picture, &windows), "path": artifact.path, "picture": "screen" });
+                result.artifact = Some(artifact);
+            }
+        }
+        Ok(result)
     }
 
     async fn execute_browser(&self, action: &ComputerAction) -> ComputerResult<ActionResult> {
@@ -134,6 +169,18 @@ impl ComputerController {
             other => browser.execute(other).await,
         }
     }
+}
+
+fn describe_windows(windows: &[(String, bool)]) -> String {
+    if windows.is_empty() {
+        return "; no window is open on the screen".to_string();
+    }
+    let names: Vec<String> = windows
+        .iter()
+        .take(8)
+        .map(|(t, f)| format!("\"{}\"{}", t.chars().take(60).collect::<String>(), if *f { " (focused)" } else { "" }))
+        .collect();
+    format!("; windows on the screen: {}", names.join(", "))
 }
 
 #[async_trait]
@@ -244,6 +291,15 @@ impl AgentComputer for ComputerController {
                 let entries = self.files.list_files()?;
                 Ok(list_files_result(&entries))
             }
+            ComputerAction::ListDir { path } => {
+                self.files.list_dir(path.as_deref().unwrap_or("."), self.allow_outside())
+            }
+            ComputerAction::CopyFile { from, to } => self.files.copy_path(from, to, self.allow_outside()),
+            ComputerAction::MoveFile { from, to } => self.files.move_path(from, to, self.allow_outside()),
+            ComputerAction::DeletePath { path } => self.files.delete_path(path, self.allow_outside()),
+            ComputerAction::SignIn { .. } | ComputerAction::SignUp { .. } => Err(ComputerError::Unsupported(
+                "signing in is done by Teachflow itself, not by the computer adapter".into(),
+            )),
 
             ComputerAction::TerminalExec {
                 command,
@@ -276,10 +332,111 @@ impl AgentComputer for ComputerController {
             ComputerAction::TerminalListJobs => self.terminal.list_jobs().await,
             ComputerAction::TerminalKill { job_id } => self.terminal.kill(job_id).await,
 
+            ComputerAction::LaunchApp { command, args } => {
+                let (program, from_system) = self
+                    .screen
+                    .find_launchable(command)
+                    .map_err(ComputerError::Other)?;
+                let on_screen = teachflow_core::permissions::is_program(command)
+                    && self.screen.support().available;
+                let pid = if on_screen {
+                    self.screen.launch_on_screen(&program, args).await
+                } else {
+                    self.screen.launch_plain(&program, args)
+                }
+                .map_err(ComputerError::Other)?;
+                let windows = if on_screen { self.screen.windows().await } else { Vec::new() };
+                let name = program.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mut result = ActionResult::ok(if on_screen {
+                    format!("Started {name} (process {pid}) on Teachflow's screen{}", describe_windows(&windows))
+                } else {
+                    format!("Started {name} (process {pid}){}", describe_windows(&windows))
+                });
+                result.mutated = true;
+                result.data = json!({
+                    "program": program.display().to_string(),
+                    "from_system": from_system,
+                    "pid": pid,
+                    "on_screen": on_screen,
+                    "windows": windows.iter().map(|(t, f)| json!({ "title": t, "focused": f })).collect::<Vec<_>>(),
+                });
+                Ok(result)
+            }
+            ComputerAction::ObserveScreen => {
+                let screen = self.screen.as_ref();
+                let picture = screen.picture().await.map_err(ComputerError::Other)?;
+                let windows = screen.windows().await;
+                let artifact = save_screen_picture(&self.files, &picture).map_err(ComputerError::File)?;
+                let mut result = ActionResult::ok(format!(
+                    "Looked at the screen: {}{}",
+                    picture
+                        .focused_window
+                        .as_deref()
+                        .map(|t| format!("\"{}\"", t.chars().take(80).collect::<String>()))
+                        .unwrap_or_else(|| "no window is open".into()),
+                    describe_windows(&windows)
+                ));
+                result.artifact = Some(artifact.clone());
+                result.data = json!({ "screen": screen_state_json(&picture, &windows), "path": artifact.path, "picture": "screen" });
+                Ok(result)
+            }
+            ComputerAction::ClickAt { x, y, cell, button, double } => {
+                let (fx, fy) = match (cell.as_deref().and_then(crate::screen::cell_center), x, y) {
+                    (Some((cx, cy)), _, _) => (cx, cy),
+                    (None, Some(x), Some(y)) => (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
+                    _ => {
+                        return Err(ComputerError::Other(
+                            "click_at needs a grid cell from the last screen picture or x and y".into(),
+                        ))
+                    }
+                };
+                let button = button.as_deref().unwrap_or("left");
+                self.screen.click(fx, fy, button, *double).await.map_err(ComputerError::Other)?;
+                let what = if *double { "Double-clicked" } else { "Clicked" };
+                self.after_screen_step(format!("{what} at {:.0}%, {:.0}%", fx * 100.0, fy * 100.0), true).await
+            }
+            ComputerAction::TypeOnScreen { text, submit } => {
+                self.screen.type_text(text, *submit).await.map_err(ComputerError::Other)?;
+                let preview: String = text.chars().take(60).collect();
+                let summary = if *submit {
+                    format!("Typed \"{preview}\" and pressed Enter")
+                } else {
+                    format!("Typed \"{preview}\" on the screen")
+                };
+                self.after_screen_step(summary, true).await
+            }
+            ComputerAction::PressOnScreen { key } => {
+                self.screen.press_key(key).await.map_err(ComputerError::Other)?;
+                self.after_screen_step(format!("Pressed {key} on the screen"), true).await
+            }
+
             ComputerAction::AskUser { .. } | ComputerAction::Finish { .. } => Err(
                 ComputerError::Unsupported(action.tool_name().to_string()),
             ),
         }
+    }
+
+    fn screen(&self) -> Option<Arc<dyn Screen>> {
+        Some(self.screen.clone())
+    }
+
+    async fn type_secret(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+        text: &str,
+        secret: bool,
+    ) -> ComputerResult<ActionResult> {
+        self.browser_ref()?.type_into(tab_id, ref_id, text, secret).await
+    }
+
+    async fn submit_form(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
+        let browser = self.browser_ref()?;
+        browser.bring_to_front(tab_id).await;
+        let result = browser
+            .execute(&ComputerAction::Click { tab_id: tab_id.to_string(), ref_id: ref_id.to_string() })
+            .await?;
+        Ok(result)
     }
 
     async fn shutdown(&self) {

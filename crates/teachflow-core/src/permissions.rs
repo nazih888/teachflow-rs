@@ -536,6 +536,7 @@ pub fn action_is_mutating(action: &ComputerAction) -> bool {
             | ComputerAction::ReadFile { .. }
             | ComputerAction::ListFiles
             | ComputerAction::SearchFiles { .. }
+            | ComputerAction::ListDir { .. }
             | ComputerAction::TerminalRead { .. }
             | ComputerAction::TerminalListJobs
             | ComputerAction::AskUser { .. }
@@ -1171,6 +1172,56 @@ pub fn check_action(
         }
 
         ComputerAction::SearchFiles { path: None, .. } => {}
+        ComputerAction::ListDir { path: None } => {}
+        ComputerAction::ListDir { path: Some(path) } => {
+            match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
+                Ok(WorkspacePath::Inside(_)) => {}
+                Ok(WorkspacePath::Outside(real)) => {
+                    if !permissions.may_use_computer() {
+                        b.needs_approval(format!("looking into a folder outside the project ({})", real.display()));
+                    }
+                }
+                Err(err) => b.deny(format!("folder rejected: {err}")),
+            }
+        }
+        ComputerAction::CopyFile { from, to } | ComputerAction::MoveFile { from, to } => {
+            for path in [from, to] {
+                match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
+                    Ok(WorkspacePath::Inside(_)) => {}
+                    Ok(WorkspacePath::Outside(real)) => {
+                        if !permissions.may_use_computer() {
+                            b.needs_approval(format!("{} {} outside the project ({})", action.tool_name(), path, real.display()));
+                        }
+                    }
+                    Err(err) => b.deny(format!("path rejected: {err}")),
+                }
+            }
+            if matches!(action, ComputerAction::MoveFile { .. }) && !permissions.may_use_computer() {
+                // Moving changes things elsewhere in the project than the file itself.
+                let inside = [from, to].iter().all(|p| is_inside_workspace(workspace, p));
+                if !inside {
+                    b.needs_approval("moving something in or out of the project");
+                }
+            }
+        }
+        ComputerAction::DeletePath { path } => {
+            match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
+                Ok(WorkspacePath::Inside(real)) => {
+                    if real == canonical_workspace(workspace) || real.parent().is_none() {
+                        b.deny("the project folder itself cannot be deleted");
+                    }
+                }
+                Ok(WorkspacePath::Outside(real)) => {
+                    if !permissions.may_use_computer() {
+                        b.needs_approval(format!("deleting {} outside the project", real.display()));
+                    }
+                }
+                Err(err) => b.deny(format!("path rejected: {err}")),
+            }
+            // It goes to a wastebasket, so it can be undone, but it is still a
+            // deletion.
+            b.needs_approval(format!("moving {path} to the wastebasket"));
+        }
         ComputerAction::ReadFile { path }
         | ComputerAction::SearchFiles { path: Some(path), .. } => {
             match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {

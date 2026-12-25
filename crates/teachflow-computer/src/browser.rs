@@ -254,6 +254,11 @@ impl BrowserAdapter {
         locked(&self.display).is_some()
     }
 
+    /// The hidden display Chrome runs on, if it has one.
+    pub fn display_number(&self) -> Option<u32> {
+        locked(&self.display).as_ref().map(|d| d.number())
+    }
+
     #[allow(unused_assignments)]
     async fn wait_for_version(&self, timeout: Duration) -> ComputerResult<()> {
         let deadline = Instant::now() + timeout;
@@ -546,6 +551,32 @@ impl BrowserAdapter {
         let _ = self.call_cdp(tab_id, "Page.bringToFront", json!({})).await;
     }
 
+    /// Sign out of a site that the user signed in to by hand: the browser
+    /// forgets its cookies, its storage and what the site may keep.
+    pub async fn forget_site(&self, origin: &str) {
+        let Ok(url) = url::Url::parse(origin) else { return };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let Ok(version) = self.version().await else { return };
+        let Some(ws) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).map(str::to_string) else {
+            return;
+        };
+        let Ok(mut client) = CdpClient::connect(&ws).await else { return };
+        for method in [
+            "Storage.clearDataForOrigin",
+            "Storage.clearCookies",
+        ] {
+            let params = if method == "Storage.clearDataForOrigin" {
+                json!({ "origin": url.origin().ascii_serialization(), "storageTypes": "all" })
+            } else {
+                json!({ "browserContextId": "default" })
+            };
+            let _ = client.call(method, params).await;
+        }
+        client.close().await;
+    }
+
     pub async fn close_tab(&self, tab_id: &str) -> ComputerResult<()> {
         if self.is_brain_tab(tab_id, "") {
             return Err(ComputerError::Policy(
@@ -605,6 +636,26 @@ impl BrowserAdapter {
                 ready
             }
             Err(_) => false,
+        }
+    }
+
+    /// What the page says when it did not arrive: a net error, a refused
+    /// certificate, an empty body.
+    async fn page_details(client: &mut CdpClient) -> PageDetails {
+        let value = client
+            .evaluate(
+                r#"(() => ({
+                    text: String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+                    ready: document.readyState,
+                    blank: !document.body || document.body.children.length === 0
+                }))()"#,
+            )
+            .await
+            .unwrap_or(Value::Null);
+        PageDetails {
+            text: value["text"].as_str().unwrap_or("").to_string(),
+            ready: value["ready"].as_str().unwrap_or("").to_string(),
+            blank: value["blank"].as_bool().unwrap_or(false),
         }
     }
 
@@ -748,12 +799,19 @@ impl BrowserAdapter {
         }
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(15)).await;
         let (final_url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
         let mut out = ActionResult::ok(format!(
-            "Navigated to {} — \"{}\"{}",
+            "Opened {}{} — \"{}\"{}{}",
             if final_url.is_empty() { url } else { &final_url },
+            if final_url.is_empty() || same_address(url, &final_url) {
+                String::new()
+            } else {
+                format!(" (forwarded from {url})")
+            },
             title,
-            if ready { "" } else { " (page still loading)" }
+            if ready { "" } else { " (page still loading)" },
+            details.summary()
         ));
         out.mutated = true;
         out.navigated = true;
@@ -761,7 +819,8 @@ impl BrowserAdapter {
             "requested_url": url,
             "url": final_url,
             "title": title,
-            "ready": ready
+            "ready": ready,
+            "details": details.summary()
         });
         Ok(out)
     }
@@ -861,20 +920,45 @@ impl BrowserAdapter {
         sleep(Duration::from_millis(260)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(8)).await;
         let (url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
         let mut out = ActionResult::ok(format!(
-            "Clicked [{ref_id}] {} \"{}\" at ({x:.0}, {y:.0})",
-            role, label
+            "Clicked [{ref_id}] {} \"{}\"; now on {} — \"{}\"{}",
+            role,
+            label,
+            if url.is_empty() { "(unknown address)" } else { &url },
+            title,
+            details.summary()
         ));
         out.mutated = true;
+        out.navigated = true;
         out.data = json!({
             "ref": ref_id, "label": label, "role": role,
-            "url": url, "title": title, "ready": ready
+            "url": url, "title": title, "ready": ready, "details": details.summary()
         });
         Ok(out)
     }
 
+    /// Type into a field by real key events, so that pages built like
+    /// Google's sign-in forms (which ignore text that is set by script) take
+    /// it too. Secret fields only when `secret` is set: the caller has checked
+    /// that the user agreed to this very sign-in.
+    pub async fn type_into(&self, tab_id: &str, ref_id: &str, text: &str, secret: bool) -> ComputerResult<ActionResult> {
+        self.type_field(tab_id, ref_id, text, secret, true).await
+    }
+
     async fn action_type(&self, tab_id: &str, ref_id: &str, text: &str) -> ComputerResult<ActionResult> {
+        self.type_field(tab_id, ref_id, text, false, false).await
+    }
+
+    async fn type_field(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+        text: &str,
+        secret: bool,
+        hide_text: bool,
+    ) -> ComputerResult<ActionResult> {
         let mut client = self.connect(tab_id).await?;
         let ref_json = serde_json::to_string(ref_id).unwrap_or_else(|_| "\"\"".to_string());
         let expr = format!(
@@ -884,7 +968,7 @@ impl BrowserAdapter {
                 if (!refs || !refs.get(ref)) return {{ ok:false, error:'element ref not found; observe again before acting' }};
                 const el = refs.get(ref);
                 const m = (window.__tfMeta && window.__tfMeta.get(ref)) || {{}};
-                if (m.secret) return {{ ok:false, error:'secret field' }};
+                if (m.secret && !window.__tfAllowSecret) return {{ ok:false, error:'secret field' }};
                 if (m.challenge) return {{ ok:false, error:'challenge control' }};
                 try {{ el.scrollIntoView({{ block:'center', inline:'center', behavior:'instant' }}); }} catch(e) {{}}
                 try {{ el.focus({{ preventScroll:true }}); }} catch(e) {{ try {{ el.focus(); }} catch(e2) {{}} }}
@@ -901,7 +985,11 @@ impl BrowserAdapter {
                 return {{ ok:true, label: m.label || '', tag: tag }};
             }})()"#
         );
+        if secret {
+            let _ = client.evaluate("window.__tfAllowSecret = true").await;
+        }
         let value = client.evaluate(&expr).await.map_err(ComputerError::Cdp)?;
+        let _ = client.evaluate("window.__tfAllowSecret = false").await;
         if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let message = value
                 .get("error")
@@ -919,23 +1007,48 @@ impl BrowserAdapter {
             .unwrap_or("")
             .to_string();
         if !text.is_empty() {
-            client
-                .call("Input.insertText", json!({ "text": text }))
-                .await
-                .map_err(ComputerError::Cdp)?;
+            if text.chars().count() <= MAX_TYPED_KEYS {
+                for ch in text.chars() {
+                    let key = ch.to_string();
+                    let mut down = json!({
+                        "type": "keyDown", "key": key, "text": key, "unmodifiedText": key,
+                        "windowsVirtualKeyCode": 0, "nativeVirtualKeyCode": 0, "modifiers": 0
+                    });
+                    if ch == '\n' {
+                        down = json!({
+                            "type": "rawKeyDown", "key": "Enter", "code": "Enter",
+                            "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "modifiers": 0
+                        });
+                    }
+                    let _ = client.call("Input.dispatchKeyEvent", down).await;
+                    let _ = client
+                        .call(
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "keyUp", "key": key, "windowsVirtualKeyCode": 0, "nativeVirtualKeyCode": 0, "modifiers": 0 }),
+                        )
+                        .await;
+                }
+            } else {
+                client
+                    .call("Input.insertText", json!({ "text": text }))
+                    .await
+                    .map_err(ComputerError::Cdp)?;
+            }
         }
         sleep(Duration::from_millis(90)).await;
         let (url, title) = self.page_info(&mut client).await;
         client.close().await;
-        let preview: String = text.chars().take(40).collect();
-        let mut out = ActionResult::ok(format!(
-            "Typed {} character(s) into [{ref_id}] \"{label}\": \"{preview}\"",
-            text.chars().count()
-        ));
+        let count = text.chars().count();
+        let mut out = if hide_text {
+            ActionResult::ok(format!("Filled [{ref_id}] \"{label}\" ({count} characters, not shown)"))
+        } else {
+            let preview: String = text.chars().take(40).collect();
+            ActionResult::ok(format!("Typed {count} character(s) into [{ref_id}] \"{label}\": \"{preview}\""))
+        };
         out.mutated = true;
         out.data = json!({
-            "ref": ref_id, "label": label, "chars": text.chars().count(),
-            "url": url, "title": title
+            "ref": ref_id, "label": label, "chars": count,
+            "url": url, "title": title, "hidden_text": hide_text
         });
         Ok(out)
     }
@@ -976,10 +1089,12 @@ impl BrowserAdapter {
         sleep(Duration::from_millis(220)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(6)).await;
         let (url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
-        let mut out = ActionResult::ok(format!("Pressed {key}"));
+        let mut out = ActionResult::ok(format!("Pressed {key}; now on {url} — \"{title}\"{}", details.summary()));
         out.mutated = true;
-        out.data = json!({ "key": key, "url": url, "title": title, "ready": ready });
+        out.navigated = true;
+        out.data = json!({ "key": key, "url": url, "title": title, "ready": ready, "details": details.summary() });
         Ok(out)
     }
 
@@ -1363,6 +1478,43 @@ impl Drop for BrowserAdapter {
             }
         }
     }
+}
+
+/// Longer text goes in by pasting, which is quicker and just as real.
+const MAX_TYPED_KEYS: usize = 120;
+
+/// What a page says when something went wrong, for the agent and the user.
+#[derive(Debug, Clone, Default)]
+struct PageDetails {
+    text: String,
+    ready: String,
+    blank: bool,
+}
+
+impl PageDetails {
+    fn summary(&self) -> String {
+        let lower = self.text.to_lowercase();
+        const PROBLEMS: &[&str] = &[
+            "err_", "this site can't be reached", "this site can’t be reached", "refused to connect",
+            "took too long", "not private", "certificate", "no internet", "dns", "502", "503", "504",
+            "404", "403", "not found", "forbidden", "bad gateway", "service unavailable",
+            "غير متاح", "لا يمكن الوصول",
+        ];
+        if PROBLEMS.iter().any(|p| lower.contains(p)) {
+            return format!("; the page says: \"{}\"", self.text.chars().take(220).collect::<String>());
+        }
+        if self.blank && self.ready == "complete" {
+            return "; the page is empty".to_string();
+        }
+        if self.ready == "loading" {
+            return "; the page is still loading".to_string();
+        }
+        String::new()
+    }
+}
+
+fn same_address(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 // ---------------------------------------------------------------------------

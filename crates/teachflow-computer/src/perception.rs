@@ -188,6 +188,26 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
       return false;
     };
 
+    // What a sign-up form wants in a field.
+    const identifierOf = (el) => {
+      if (!el || !el.getAttribute) return null;
+      const tag = el.tagName.toLowerCase();
+      if (tag !== 'input' && tag !== 'textarea') return null;
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (['password', 'hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].indexOf(type) >= 0) return null;
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (type === 'email' || ac === 'email') return 'email';
+      if (type === 'tel' || ac === 'tel' || ac === 'tel-national') return 'phone';
+      const hay = norm([el.getAttribute('name'), el.id, el.getAttribute('placeholder'), el.getAttribute('aria-label'), ac, labelOf(el)].filter(Boolean).join(' '));
+      if (ac === 'username' || /user ?name|login ?name|pseudo|identifiant|اسم المستخدم/.test(hay)) return 'username';
+      if (/e-?mail|courriel|بريد/.test(hay)) return 'email';
+      if (/first.?name|given.?name|prénom|الاسم الأول/.test(hay)) return 'first_name';
+      if (/last.?name|surname|family.?name|nom de famille|اسم العائلة/.test(hay)) return 'last_name';
+      if (/phone|mobile|tel|هاتف|جوال/.test(hay)) return 'phone';
+      if (/full.?name|your name|display name|^name$|\bname\b|الاسم|nom complet/.test(hay)) return 'full_name';
+      return null;
+    };
+
     // Would activating this control submit a form that is not a search?
     const submitsForm = (el) => {
       const tag = el.tagName.toLowerCase();
@@ -326,7 +346,11 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
           const src = (tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'source') ? (el.currentSrc || el.src || null) : null;
           let ctx = contextOf(el);
           if (challenge) ctx = (ctx ? ctx + ' | ' : '') + 'CAPTCHA / ANTI-BOT CHALLENGE CONTROL';
-          if (submitsForm(el)) ctx = (ctx ? ctx + ' | ' : '') + 'submits a form';
+          if (submitsForm(el)) {
+            ctx = (ctx ? ctx + ' | ' : '') + 'submits a form';
+            const words = norm((el.innerText || el.value || el.getAttribute('aria-label') || ''));
+            if (/^(log ?in|login|sign ?in|sign ?up|register|create( an| your)? account|join|continue|next|متابعة|دخول|تسجيل الدخول|إنشاء حساب)$/.test(words)) ctx += ' login control';
+          }
           if (secret) ctx = (ctx ? ctx + ' | ' : '') + 'secret field (user must fill manually)';
           if (role === 'alert' || role === 'status') {
             const t = clean(el.innerText || el.textContent || '', 160);
@@ -363,6 +387,7 @@ pub const SNAPSHOT_JS: &str = r###"(() => {
               readonly: readonly,
               secret: secret,
               challenge: challenge,
+              identifier: identifierOf(el),
               context: ctx
             }
           });
@@ -528,6 +553,8 @@ pub struct RawElement {
     pub secret: bool,
     #[serde(default)]
     pub challenge: bool,
+    #[serde(default)]
+    pub identifier: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
 }
@@ -902,6 +929,130 @@ fn classify_page(
     InterfaceType::Unknown
 }
 
+/// Does the page show a login or sign-up form, and where are its fields?
+pub fn detect_auth_form(tab_id: &str, url: &str, elements: &[UIElement], state: &PageState) -> Option<AuthForm> {
+    let usable = |e: &&UIElement| e.visible && e.enabled;
+    let passwords: Vec<&UIElement> = elements
+        .iter()
+        .filter(usable)
+        .filter(|e| e.input_type.as_deref() == Some("password") && !e.readonly)
+        .collect();
+    let lower_url = url.to_lowercase();
+    let url_is_auth = ["/login", "/log-in", "/signin", "/sign-in", "/sign_in", "/signup", "/sign-up", "/sign_up", "/register", "/registration", "/session"]
+        .iter()
+        .any(|p| lower_url.contains(p));
+    if passwords.is_empty() {
+        // A page that asks for a code or a phone number to log in.
+        let code: Vec<&UIElement> = elements
+            .iter()
+            .filter(usable)
+            .filter(|e| e.secret && !e.readonly && e.input_type.as_deref() != Some("password"))
+            .filter(|e| {
+                let hay = format!("{} {} {}", e.label, e.placeholder.clone().unwrap_or_default(), e.context.clone().unwrap_or_default()).to_lowercase();
+                !["card", "cvv", "cvc", "cc-"].iter().any(|m| hay.contains(m))
+            })
+            .collect();
+        if !(url_is_auth && !code.is_empty()) {
+            return None;
+        }
+    }
+    let is_password = |e: &UIElement| e.input_type.as_deref() == Some("password");
+    let is_new_password = |e: &UIElement| {
+        let hay = format!("{} {} {}", e.label, e.placeholder.clone().unwrap_or_default(), e.context.clone().unwrap_or_default()).to_lowercase();
+        ["new-password", "new_password", "new password", "create a password", "choose a password", "confirm password", "repeat password", "password again", "تأكيد كلمة", "كلمة مرور جديدة"]
+            .iter()
+            .any(|m| hay.contains(m))
+    };
+    let mut user_refs = Vec::new();
+    let mut name_refs = Vec::new();
+    let mut phone_refs = Vec::new();
+    let mut code_refs = Vec::new();
+    for e in elements.iter().filter(usable) {
+        if is_password(e) || e.readonly {
+            continue;
+        }
+        let input_type = e.input_type.as_deref().unwrap_or("");
+        if !matches!(e.role.as_str(), "textbox" | "combobox") || input_type == "search" || e.role == "searchbox" {
+            continue;
+        }
+        let identifier = e.identifier.as_deref();
+        match identifier {
+            Some("username" | "email") => user_refs.push(e.id.clone()),
+            Some("first_name" | "last_name" | "full_name") => name_refs.push(e.id.clone()),
+            Some("phone") => phone_refs.push(e.id.clone()),
+            _ if e.secret => code_refs.push(e.id.clone()),
+            _ if user_refs.is_empty() && matches!(input_type, "text" | "email" | "tel" | "") && code_refs.is_empty() => {
+                // An unlabelled first text field in a login form is where the
+                // e-mail or user name goes.
+                if !e.secret {
+                    user_refs.push(e.id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut new_password_refs: Vec<String> = passwords.iter().filter(|e| is_new_password(e)).map(|e| e.id.clone()).collect();
+    if new_password_refs.is_empty() && passwords.len() >= 2 && url_is_auth && ["/signup", "/sign-up", "/sign_up", "/register", "/registration"].iter().any(|p| lower_url.contains(p)) {
+        new_password_refs = passwords.iter().map(|e| e.id.clone()).collect();
+    }
+    let password_refs: Vec<String> = passwords
+        .iter()
+        .filter(|e| !new_password_refs.contains(&e.id))
+        .map(|e| e.id.clone())
+        .collect();
+
+    let labels: Vec<(&UIElement, String)> = elements
+        .iter()
+        .filter(usable)
+        .filter(|e| matches!(e.role.as_str(), "button" | "link" | "menuitem"))
+        .map(|e| (e, if e.label.trim().is_empty() { e.text.clone() } else { e.label.clone() }))
+        .filter(|(_, l)| !l.trim().is_empty() && l.chars().count() < 80)
+        .collect();
+    let mut signup_ref = None;
+    let mut login_ref = None;
+    let mut submit_ref = None;
+    for (e, label) in &labels {
+        let submits = e.context.as_deref().map(|c| c.contains(SUBMIT_MARK)).unwrap_or(false);
+        if teachflow_core::desktop::is_sign_up_label(label) && signup_ref.is_none() {
+            signup_ref = Some(e.id.clone());
+            if submits && submit_ref.is_none() {
+                submit_ref = Some(e.id.clone());
+            }
+        } else if teachflow_core::desktop::is_login_label(label) && !teachflow_core::desktop::is_sign_up_label(label) {
+            if submits && submit_ref.is_none() && e.role == "button" {
+                submit_ref = Some(e.id.clone());
+            } else if login_ref.is_none() && e.role != "button" {
+                login_ref = Some(e.id.clone());
+            } else if login_ref.is_none() {
+                login_ref = Some(e.id.clone());
+            }
+        } else if submits && submit_ref.is_none() && e.role == "button" && teachflow_core::credentials::is_auth_control(label) {
+            submit_ref = Some(e.id.clone());
+        }
+    }
+    let sign_up_labels: Vec<&str> = labels.iter().map(|(_, l)| l.as_str()).filter(|l| teachflow_core::desktop::is_sign_up_label(l)).collect();
+    let login_labels: Vec<&str> = labels.iter().map(|(_, l)| l.as_str()).filter(|l| teachflow_core::desktop::is_login_label(l) && !teachflow_core::desktop::is_sign_up_label(l)).collect();
+    let kind = teachflow_core::desktop::classify_auth_form(url, passwords.len(), new_password_refs.len(), &sign_up_labels, &login_labels);
+    Some(AuthForm {
+        tab_id: tab_id.to_string(),
+        origin: origin_of(url),
+        kind,
+        user_refs,
+        password_refs,
+        new_password_refs,
+        name_refs,
+        phone_refs,
+        code_refs,
+        submit_ref,
+        signup_ref,
+        login_ref,
+        captcha: state.auth_challenge,
+    })
+}
+
+/// The words the snapshot adds to a control that sends a form.
+const SUBMIT_MARK: &str = "submits a form";
+
 /// Build a typed observation from the raw page snapshot.
 pub fn build_observation(
     tab_id: &str,
@@ -948,6 +1099,7 @@ pub fn build_observation(
                 expanded: e.expanded,
                 readonly: e.readonly,
                 secret: e.secret,
+                identifier: e.identifier.clone(),
                 region: Some(region),
                 context: e.context.clone(),
                 sources: vec!["dom".to_string()],
@@ -1002,6 +1154,7 @@ pub fn build_observation(
     // brain prompt, and let classify_page decide using password/url signals.
 
     let page_type = classify_page(&raw.url, &raw.title, raw, &elements, &state);
+    let auth_form = detect_auth_form(tab_id, &raw.url, &elements, &state);
 
     let text_full = if raw.text_full.is_empty() {
         raw.text_excerpt.clone()
@@ -1060,6 +1213,7 @@ pub fn build_observation(
         content_hash,
         source_channels,
         accessibility_summary,
+        auth_form,
     }
 }
 

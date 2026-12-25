@@ -23,6 +23,8 @@ pub struct WorldUpdateSummary {
     pub blocker_added: Option<String>,
     pub resolved_blockers: Vec<String>,
     pub plan_replaced: bool,
+    /// The brain says it needs the computer itself, and why.
+    pub computer_wanted: Option<String>,
 }
 
 /// Text the engine itself has read: pages, files and command output.
@@ -234,6 +236,23 @@ pub fn apply_decision_updates(
 ) -> WorldUpdateSummary {
     let mut summary = WorldUpdateSummary::default();
 
+    if decision.needs_computer && !world.permissions.may_use_computer() {
+        let why = decision
+            .needs_computer_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(decision.purpose.trim().to_string()).filter(|p| !p.is_empty()))
+            .unwrap_or_else(|| "the task needs more than the project folder".to_string());
+        let already = world.open_blockers().into_iter().any(|b| b.kind == BlockerKind::ComputerAccess);
+        if !already {
+            world.add_blocker(why.clone(), BlockerKind::ComputerAccess, true, None);
+            summary.blocker_added = Some(BlockerKind::ComputerAccess.label().to_string());
+        }
+        summary.computer_wanted = Some(why);
+    }
+
     if let Some(update) = &decision.plan_update {
         let application = planner::apply_plan_update(&mut world.plan, update, None);
         summary.plan_replaced = application.replaced;
@@ -311,6 +330,12 @@ pub fn apply_decision_updates(
         }
     }
 
+    if let Some(why) = &summary.computer_wanted {
+        world.push_feedback(format!(
+            "You asked for the computer ({why}). The user is asked now; go on with what can be done inside the project folder meanwhile."
+        ));
+    }
+
     if let Some(complete_step) = &decision.complete_step {
         let step_id = complete_step.trim();
         if !step_id.is_empty() {
@@ -375,6 +400,14 @@ pub fn apply_decision_updates(
                 .iter()
                 .any(|b| b.id == target && (b.requires_user || b.kind.requires_human()));
             if needs_user {
+                continue;
+            }
+            // Access to the computer is given by the user, not by the brain.
+            let access = world
+                .blockers
+                .iter()
+                .any(|b| b.id == target && b.kind == BlockerKind::ComputerAccess);
+            if access {
                 continue;
             }
             if world.resolve_blocker(&target) {
@@ -483,6 +516,7 @@ pub fn resolve_automatable_blockers(world: &mut WorldState) -> Vec<String> {
             !matches!(
                 b.kind,
                 BlockerKind::Authentication
+                    | BlockerKind::ComputerAccess
                     | BlockerKind::Captcha
                     | BlockerKind::Permission
                     | BlockerKind::MissingInformation
@@ -642,6 +676,7 @@ impl BlockerKind {
     pub fn label(&self) -> &'static str {
         match self {
             BlockerKind::Authentication => "authentication",
+            BlockerKind::ComputerAccess => "computer access",
             BlockerKind::Captcha => "captcha",
             BlockerKind::Permission => "permission",
             BlockerKind::MissingApplication => "missing application",
