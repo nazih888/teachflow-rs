@@ -170,7 +170,7 @@ pub fn baseline_spec(raw_goal: &str) -> TaskSpec {
 
     // Does it sound like the computer itself is needed? Only a hint: the
     // engine asks the user before anything outside the project is touched.
-    if crate::desktop::wants_computer(raw) {
+    if crate::desktop::wants_computer(raw_goal) {
         spec.unknowns.push(UnknownInfo::new(COMPUTER_QUESTION, true, false));
     }
 

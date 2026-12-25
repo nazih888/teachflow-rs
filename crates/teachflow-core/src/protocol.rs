@@ -788,7 +788,7 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             if map.get("cell").map(|v| v.as_str().map(|s| s.trim().is_empty()).unwrap_or(true)).unwrap_or(true)
                 && !(map.get("x").and_then(|v| v.as_f64()).is_some() && map.get("y").and_then(|v| v.as_f64()).is_some())
             {
-                return Err("click_at needs a grid cell from the last screen picture (for example "C4") or x and y from 0 to 1".to_string());
+                return Err("click_at needs a grid cell from the last screen picture (for example \"C4\") or x and y from 0 to 1".to_string());
             }
         }
         "type_on_screen" => {

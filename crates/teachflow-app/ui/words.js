@@ -219,7 +219,6 @@ const WORDS = {
     scope_changed: 'العمل الآن على: {what}', no_screen_here: 'لا توجد شاشة لـ Teachflow على هذا الجهاز.',
     computer_use: 'استخدام الجهاز', browsing_free: 'فتح المواقع واتباع الروابط لا يحتاج إلى إذن.',
   },
-  },
 };
 
 let lang = localStorage.getItem('lang') || (navigator.language.startsWith('ar') ? 'ar' : 'en');
