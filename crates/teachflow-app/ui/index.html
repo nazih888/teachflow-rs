@@ -66,6 +66,7 @@
         <div id="strip">
           <button id="modeBtn" type="button" class="pick"><span></span><i></i></button>
           <button id="modelBtn" type="button" class="pick"><b class="dot"></b><span></span><i></i></button>
+          <button id="scopeBtn" type="button" class="pick scope"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1"/><path d="M5 14h6"/></svg><span></span><i></i></button>
           <span class="grow"></span>
           <button id="folderBtn" type="button" class="pick" dir="ltr"><span></span></button>
         </div>
@@ -91,6 +92,8 @@
           <button type="button" class="icon" id="backBtn" data-label="back"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg></button>
           <button type="button" class="icon" id="reloadBtn" data-label="reload"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3"/></svg></button>
           <input id="address" dir="ltr" autocomplete="off" spellcheck="false" inputmode="url">
+          <button type="button" class="icon" id="keyBtn" data-label="signins_button"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.5" cy="10.5" r="2.8"/><path d="M7.5 8.5L13 3M10.5 5.5l1.5 1.5M12 4l1.5 1.5"/></svg></button>
+          <button type="button" class="icon" id="signedInBtn" class="btn small" data-t="signed_in_here" hidden></button>
           <button type="button" class="icon" id="windowBtn"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3H3v10h10v-3M9 3h4v4M13 3L7 9"/></svg></button>
         </form>
         <div id="notice" hidden></div>
@@ -99,6 +102,7 @@
           <textarea id="keys" autocomplete="off" autocapitalize="off" spellcheck="false" data-label="page_input"></textarea>
           <div id="choices" hidden></div>
           <div id="startPage"></div>
+          <div id="screenPage" hidden></div>
           <div id="loading" hidden><span class="spin"></span><span></span></div>
         </div>
       </div>
