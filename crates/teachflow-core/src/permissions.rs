@@ -189,13 +189,24 @@ pub fn is_inside_workspace(workspace: &Path, raw: &str) -> bool {
 /// Teachflow's own state inside the workspace: browser profile, checkpoints.
 pub const STATE_DIR: &str = ".teachflow";
 
+/// The folder of the saved sign-ins, next to Teachflow's other state.
+pub const VAULT_DIR: &str = "vault";
+
 /// True for paths inside a Teachflow state folder, wherever it is: the signed-in
 /// browser profile belongs to one folder, and a project can lie above or next
-/// to it. The workspace's own screenshots are results the user and the agent
-/// may look at.
+/// to it. The saved sign-ins are private wherever they are. The workspace's
+/// own screenshots are results the user and the agent may look at.
 pub fn is_private_state(workspace: &Path, resolved: &Path) -> bool {
     let root = canonical_workspace(workspace);
     let inside = resolved.strip_prefix(&root).unwrap_or(resolved);
+    let components: Vec<&std::ffi::OsStr> = resolved.components().map(|c| c.as_os_str()).collect();
+    // `…/.teachflow/vault` anywhere: the saved sign-ins and their key.
+    if components
+        .windows(2)
+        .any(|pair| pair[0] == STATE_DIR && pair[1] == VAULT_DIR)
+    {
+        return true;
+    }
     match inside.components().position(|c| c.as_os_str() == STATE_DIR) {
         None => false,
         Some(0) => !resolved.starts_with(root.join(STATE_DIR).join("screenshots")),
@@ -529,7 +540,48 @@ pub fn action_is_mutating(action: &ComputerAction) -> bool {
             | ComputerAction::TerminalListJobs
             | ComputerAction::AskUser { .. }
             | ComputerAction::Finish { .. }
+            | ComputerAction::ObserveScreen
+            | ComputerAction::SignIn { .. }
+            | ComputerAction::SignUp { .. }
     )
+}
+
+fn app_args(action: &ComputerAction) -> String {
+    match action {
+        ComputerAction::LaunchApp { args, .. } => args.join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Is this plainly the name of a program, rather than a command line?
+pub fn is_program(command: &str) -> bool {
+    let name = command.trim();
+    !name.is_empty()
+        && name.len() <= 80
+        && !name.contains(['/', '\\', ';', '|', '&', '$', '`', '>', '<', '\n', '"', '\'', '(', ')'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | ' '))
+}
+
+pub fn desktop_tool(action: &ComputerAction) -> Option<DesktopTool> {
+    match action {
+        ComputerAction::ObserveScreen => Some(DesktopTool::ObserveScreen),
+        ComputerAction::ClickAt { .. } => Some(DesktopTool::ClickAt),
+        ComputerAction::TypeOnScreen { .. } => Some(DesktopTool::TypeOnScreen),
+        ComputerAction::PressOnScreen { .. } => Some(DesktopTool::PressOnScreen),
+        ComputerAction::LaunchApp { .. } => Some(DesktopTool::LaunchApp),
+        _ => None,
+    }
+}
+
+/// The words of a step on the screen, for sentences like "click on the screen".
+pub fn desktop_words(tool: DesktopTool) -> &'static str {
+    match tool {
+        DesktopTool::ObserveScreen => "looking at the screen",
+        DesktopTool::ClickAt => "a click",
+        DesktopTool::TypeOnScreen => "typing",
+        DesktopTool::PressOnScreen => "a key press",
+        DesktopTool::LaunchApp => "starting a program",
+    }
 }
 
 pub fn tab_authorized(permissions: &PermissionState, tab_id: &str) -> bool {
@@ -603,7 +655,39 @@ const APPROVAL_TERMINAL: &[(&str, &str)] = &[
     ("kill -9", "force-killing a process"),
 ];
 
-fn terminal_policy(command: &str, allow_outside_requested: bool, permissions: &PermissionState, b: &mut PolicyBuilder) {
+/// Does a command mention something private of Teachflow's, or leave the project?
+fn command_reaches_outside(command: &str, workspace: &Path) -> bool {
+    if command.contains("~/") || command.contains("$HOME") || command.contains("$home") {
+        return true;
+    }
+    command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '=' | '<' | '>' | '(' | ')' | ',')).any(|word| {
+        let word = word.trim_end_matches('/');
+        word.starts_with('/') && !word.starts_with("/dev/null") && !Path::new(word).starts_with(workspace)
+    })
+}
+
+fn mentions_private(command: &str, permissions: &PermissionState) -> bool {
+    let lower = command.to_lowercase();
+    if lower.contains(&format!("{STATE_DIR}/{VAULT_DIR}")) || lower.contains(&format!("{STATE_DIR} {VAULT_DIR}")) {
+        return true;
+    }
+    let spaced = lower.replace(['\\', '/'], " ");
+    if spaced.split_whitespace().collect::<Vec<_>>().windows(2).any(|p| p[0] == STATE_DIR && p[1] == VAULT_DIR) {
+        return true;
+    }
+    permissions.private_paths.iter().any(|dir| {
+        let text = dir.to_string_lossy().to_lowercase();
+        !text.is_empty() && lower.contains(text.trim_end_matches('/'))
+    })
+}
+
+fn terminal_policy(
+    command: &str,
+    mut allow_outside_requested: bool,
+    permissions: &PermissionState,
+    workspace: &Path,
+    b: &mut PolicyBuilder,
+) {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         b.deny("terminal command is empty");
@@ -622,6 +706,13 @@ fn terminal_policy(command: &str, allow_outside_requested: bool, permissions: &P
             return;
         }
     }
+    if mentions_private(trimmed, permissions) {
+        b.deny("this command names Teachflow's own data (saved sign-ins or the browser profile); the agent may never touch it");
+        return;
+    }
+    if !allow_outside_requested && command_reaches_outside(trimmed, workspace) {
+        allow_outside_requested = true;
+    }
     for (pattern, why) in APPROVAL_TERMINAL {
         if normalized.contains(pattern) {
             b.needs_approval(format!("terminal command needs approval: {why}"));
@@ -630,11 +721,11 @@ fn terminal_policy(command: &str, allow_outside_requested: bool, permissions: &P
     if !permissions.auto_approve_terminal {
         b.needs_approval("runs a terminal command on your computer");
     }
-    if allow_outside_requested {
+    if allow_outside_requested && !permissions.may_use_computer() {
         if permissions.allow_outside_workspace {
             b.needs_approval("running a terminal command outside the workspace");
         } else {
-            b.deny("running outside the workspace is not permitted for this task");
+            b.deny("running outside the workspace is not permitted for this task; set needs_computer to ask the user for the computer");
         }
     }
 }
@@ -701,7 +792,7 @@ fn check_ref_target(
     if element.secret || is_secret_field(element) {
         if matches!(action, ComputerAction::TypeText { .. } | ComputerAction::SelectOption { .. }) {
             b.deny(format!(
-                "ref '{ref_id}' is a secret/OTP field; the user must fill it manually"
+                "ref '{ref_id}' is a secret/OTP field; the user must fill it manually (for a login use sign_in, which asks them)"
             ));
         }
     }
@@ -727,6 +818,9 @@ fn check_ref_target(
 /// A form nobody recognised may still send, order or sign something.
 fn gate_form_submit(element: Option<&UIElement>, b: &mut PolicyBuilder) {
     let Some(element) = element else { return };
+    if submits_a_login(element) {
+        return;
+    }
     let submits = element
         .context
         .as_deref()
@@ -735,6 +829,47 @@ fn gate_form_submit(element: Option<&UIElement>, b: &mut PolicyBuilder) {
     if submits && !is_lookup_control(element) {
         b.needs_approval(format!("\"{}\" submits a form", element.display_name()));
     }
+}
+
+/// The "Log in" or "Create account" button of a login form. Sending a form the
+/// user asked to sign in to is part of the sign-in; the engine asks about the
+/// sign-in itself.
+pub fn submits_a_login(element: &UIElement) -> bool {
+    let submits = element
+        .context
+        .as_deref()
+        .map(|c| c.contains(SUBMITS_FORM_MARK))
+        .unwrap_or(false);
+    let label = format!("{} {}", element.label, element.text);
+    submits && crate::credentials::is_auth_control(&label)
+}
+
+/// The site of a tab as the last observation saw it.
+fn tab_origin(world: &WorldState, tab_id: &str) -> String {
+    world
+        .environment
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .map(|t| origin_of(&t.url))
+        .filter(|o| !o.is_empty())
+        .or_else(|| {
+            world
+                .last_observation
+                .as_ref()
+                .filter(|o| o.tab_id == tab_id)
+                .map(|o| origin_of(&o.url))
+        })
+        .unwrap_or_default()
+}
+
+/// Pressing Enter or typing into a page the user let the agent sign in to.
+fn typing_is_agreed(permissions: &PermissionState, world: &WorldState, tab_id: &str) -> bool {
+    let origin = tab_origin(world, tab_id);
+    permissions
+        .tab(tab_id)
+        .map(|t| !origin.is_empty() && t.typed_origins.contains(&origin))
+        .unwrap_or(false)
 }
 
 pub fn is_secret_field(element: &UIElement) -> bool {
@@ -803,7 +938,21 @@ fn resolve_for_agent(
     path: &str,
     allow_outside: bool,
 ) -> Result<WorkspacePath, String> {
+    resolve_for_agent_with(workspace, path, allow_outside, &[])
+}
+
+/// `private` are more folders that hold Teachflow's own data (the app's home
+/// folder, which can lie anywhere when the agent works on the whole computer).
+pub fn resolve_for_agent_with(
+    workspace: &Path,
+    path: &str,
+    allow_outside: bool,
+    private: &[PathBuf],
+) -> Result<WorkspacePath, String> {
     let resolved = resolve_workspace_path(workspace, path, allow_outside).map_err(|e| e.to_string())?;
+    if private.iter().any(|dir| resolved.path().starts_with(dir)) {
+        return Err("this folder holds Teachflow's own data, including saved sign-ins and the signed-in browser profile".to_string());
+    }
     if is_private_state(workspace, resolved.path()) {
         return Err(format!(
             "{STATE_DIR} holds Teachflow's own data, including the signed-in browser profile"
@@ -902,7 +1051,9 @@ pub fn check_action(
                         .tab(tab_id)
                         .map(|t| t.origins.iter().any(|o| o == &origin))
                         .unwrap_or(false)
-                        || permissions.knows_origin(&origin);
+                        || permissions.knows_origin(&origin)
+                        || (permissions.allow_browsing
+                            && permissions.approval_mode == ApprovalMode::Automatic);
                     if !allowed {
                         b.needs_approval(format!("navigating to a new origin ({origin})"));
                     }
@@ -916,7 +1067,10 @@ pub fn check_action(
             match url::Url::parse(url) {
                 Ok(u) if matches!(u.scheme(), "http" | "https") => {
                     let origin = u.origin().ascii_serialization();
-                    if !permissions.knows_origin(&origin) {
+                    if !permissions.knows_origin(&origin)
+                        && !(permissions.allow_browsing
+                            && permissions.approval_mode == ApprovalMode::Automatic)
+                    {
                         b.needs_approval(format!("opening a new site ({origin})"));
                     }
                 }
@@ -949,6 +1103,9 @@ pub fn check_action(
             if is_activation_key(key) {
                 match focused_element(world, tab_id) {
                     Some(element) if is_lookup_control(element) => {}
+                    Some(element)
+                        if typing_is_agreed(permissions, world, tab_id)
+                            || submits_a_login(element) => {}
                     Some(element) => b.needs_approval(format!(
                         "pressing {key} may submit \"{}\"",
                         element.display_name()
@@ -978,7 +1135,7 @@ pub fn check_action(
         }
         ComputerAction::UploadFile { path, .. } => {
             check_ref_target(action, world, &mut b);
-            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
                 Ok(WorkspacePath::Inside(real)) => {
                     if !real.is_file() {
                         b.deny(format!("upload file does not exist: {}", real.display()));
@@ -1016,7 +1173,7 @@ pub fn check_action(
         ComputerAction::SearchFiles { path: None, .. } => {}
         ComputerAction::ReadFile { path }
         | ComputerAction::SearchFiles { path: Some(path), .. } => {
-            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
                     b.needs_approval(format!("reading a file outside the workspace ({})", real.display()));
@@ -1025,7 +1182,7 @@ pub fn check_action(
             }
         }
         ComputerAction::WriteFile { path, .. } | ComputerAction::EditFile { path, .. } => {
-            match resolve_for_agent(workspace, path, permissions.allow_outside_workspace) {
+            match resolve_for_agent_with(workspace, path, permissions.allow_outside_workspace, &permissions.private_paths) {
                 Ok(WorkspacePath::Inside(_)) => {}
                 Ok(WorkspacePath::Outside(real)) => {
                     b.needs_approval(format!("writing a file outside the workspace ({})", real.display()));
@@ -1046,14 +1203,65 @@ pub fn check_action(
                 command,
                 allow_outside_workspace.unwrap_or(false),
                 permissions,
+                workspace,
                 &mut b,
             );
         }
         // Input to a running shell is a command by another name.
         ComputerAction::TerminalWrite { text, .. } => {
-            terminal_policy(text, false, permissions, &mut b);
+            terminal_policy(text, false, permissions, workspace, &mut b);
         }
         ComputerAction::TerminalRead { .. } | ComputerAction::TerminalKill { .. } => {}
+
+        ComputerAction::SignIn { tab_id, .. } | ComputerAction::SignUp { tab_id } => {
+            if let Some(reason) = tab_denial(permissions, tab_id) {
+                b.deny(reason);
+            }
+            if !permissions.allow_sign_in {
+                b.deny(
+                    "signing in is not allowed in this task; the user has to approve it first (the engine asks for it)",
+                );
+            }
+        }
+        ComputerAction::ObserveScreen => {
+            if !permissions.may_use_computer() {
+                b.needs_approval("looking at the screen of this computer");
+            }
+            if !permissions.allow_outside_workspace && !permissions.may_use_computer() {
+                b.deny("the task works in the project folder only; set needs_computer to ask the user for the computer");
+            }
+        }
+        ComputerAction::LaunchApp { command, .. } => {
+            let name = command.trim();
+            if name.is_empty() {
+                b.deny("no program was named");
+            } else if is_program(command) && !permissions.may_use_computer() {
+                b.deny(format!(
+                    "starting {name} needs the computer, not just the project folder; set needs_computer to ask the user for it"
+                ));
+            } else if !is_program(command) {
+                // Anything that is not plainly a program is a command.
+                terminal_policy(
+                    &format!("{command} {}", app_args(action)),
+                    false,
+                    permissions,
+                    workspace,
+                    &mut b,
+                );
+            }
+        }
+        ComputerAction::ClickAt { .. }
+        | ComputerAction::TypeOnScreen { .. }
+        | ComputerAction::PressOnScreen { .. } => {
+            let tool = desktop_tool(action);
+            if !permissions.may_use_computer() {
+                b.deny("working on the screen needs the computer, not just the project folder; set needs_computer to ask the user for it");
+            } else if let Some(tool) = tool {
+                if !permissions.desktop_grants.contains(&tool) {
+                    b.needs_approval(format!("{} on the screen of this computer", desktop_words(tool)));
+                }
+            }
+        }
     }
 
     // Risky UI controls require approval unless already denied.
@@ -1119,6 +1327,25 @@ pub fn discover_capabilities(
         risk: RiskLevel::Sensitive,
         target_ref: None,
     });
+    if permissions.may_use_computer() {
+        caps.push(Capability {
+            id: "computer.screen".into(),
+            name: "The screen and programs of this computer".into(),
+            description: "observe_screen, click_at, type_on_screen, press_on_screen and launch_app on Teachflow's own screen; files outside the project.".into(),
+            category: "computer".into(),
+            risk: RiskLevel::Sensitive,
+            target_ref: None,
+        });
+    } else {
+        caps.push(Capability {
+            id: "computer.request".into(),
+            name: "Ask for the computer".into(),
+            description: "Set needs_computer to true in the decision when the task needs programs, the screen or files outside the project. The user is asked once.".into(),
+            category: "computer".into(),
+            risk: RiskLevel::Sensitive,
+            target_ref: None,
+        });
+    }
     if permissions.publications_remaining() > 0 {
         caps.push(Capability {
             id: "browser.publish".into(),

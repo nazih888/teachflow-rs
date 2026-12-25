@@ -477,6 +477,15 @@ fn canonical_tool(tool: &str) -> String {
         "spawn" | "start_process" | "background_command" => "terminal_spawn",
         "ask" | "ask_user_for_help" | "request_user" | "request_help" | "handoff"
         | "request_intervention" => "ask_user",
+        "login" | "log_in" | "signin" | "sign_in_to" | "log_in_to" => "sign_in",
+        "signup" | "register" | "create_account" | "sign_up_for" => "sign_up",
+        "open_app" | "start_app" | "open_program" | "start_program" | "run_app" | "launch"
+        | "open_application" | "start_application" => "launch_app",
+        "screenshot_screen" | "look_at_screen" | "screen" | "observe_desktop" | "see_screen"
+        | "look_screen" => "observe_screen",
+        "click_screen" | "desktop_click" | "mouse_click" | "click_desktop" => "click_at",
+        "type_screen" | "type_desktop" | "desktop_type" | "type_on_computer" => "type_on_screen",
+        "press_screen" | "press_key_screen" | "desktop_press" | "hotkey_screen" => "press_on_screen",
         "done" | "complete" | "finish_task" | "task_complete" => "finish",
         other => other,
     }
@@ -695,6 +704,7 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
                 .to_lowercase();
             let reason = match reason.as_str() {
                 "login" | "auth" | "authentication" | "sign_in" => "login",
+                "computer" | "computer_access" | "access" | "outside_workspace" => "computer_access",
                 "captcha" | "cloudflare" | "challenge" | "anti_bot" | "bot_check" => "captcha",
                 "permission" | "approval" | "confirm" | "confirmation" => "permission",
                 "missing_tab" | "tab" | "no_tab" => "missing_tab",
@@ -709,10 +719,94 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             }
             required_string(map, "message");
         }
+        "sign_in" => {
+            required_string(map, "tab_id");
+            if let Some(mode) = take_string(map, &["mode", "kind", "type"]) {
+                let lower = mode.to_lowercase();
+                let mode = if ["sign_up", "signup", "register", "new_account", "new", "create"].contains(&lower.as_str()) {
+                    "sign_up"
+                } else {
+                    "login"
+                };
+                map.insert("mode".to_string(), Value::String(mode.to_string()));
+            }
+        }
+        "sign_up" => required_string(map, "tab_id"),
+        "launch_app" => {
+            if let Some(command) = take_string(map, &["command", "app", "application", "program", "name", "cmd"]) {
+                map.insert("command".to_string(), Value::String(command));
+            }
+            required_string(map, "command");
+            match map.get("args") {
+                Some(Value::Array(items)) => {
+                    let args: Vec<Value> = items
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(text) => Value::String(text.clone()),
+                            other => Value::String(other.to_string()),
+                        })
+                        .collect();
+                    map.insert("args".to_string(), Value::Array(args));
+                }
+                Some(Value::String(text)) => {
+                    let args: Vec<Value> = text.split_whitespace().map(|w| Value::String(w.to_string())).collect();
+                    map.insert("args".to_string(), Value::Array(args));
+                }
+                _ => {
+                    map.insert("args".to_string(), Value::Array(vec![]));
+                }
+            }
+        }
+        "observe_screen" => {}
+        "click_at" => {
+            if let Some(cell) = take_string(map, &["cell", "grid", "position", "at", "target", "point"]) {
+                map.insert("cell".to_string(), Value::String(cell));
+            }
+            for key in ["x", "y"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Ok(n) = text.trim().parse::<f64>() {
+                        map.insert(key.to_string(), json!(n));
+                    }
+                }
+            }
+            if let Some(button) = take_string(map, &["button", "mouse_button"]) {
+                let lower = button.to_lowercase();
+                let button = match lower.as_str() {
+                    "right" | "secondary" => "right",
+                    "middle" => "middle",
+                    _ => "left",
+                };
+                map.insert("button".to_string(), Value::String(button.to_string()));
+            }
+            if !map.contains_key("double") {
+                let double = map.get("double_click").and_then(|v| v.as_bool()).unwrap_or(false);
+                map.insert("double".to_string(), Value::Bool(double));
+            }
+            if map.get("cell").map(|v| v.as_str().map(|s| s.trim().is_empty()).unwrap_or(true)).unwrap_or(true)
+                && !(map.get("x").and_then(|v| v.as_f64()).is_some() && map.get("y").and_then(|v| v.as_f64()).is_some())
+            {
+                return Err("click_at needs a grid cell from the last screen picture (for example "C4") or x and y from 0 to 1".to_string());
+            }
+        }
+        "type_on_screen" => {
+            if let Some(text) = take_string(map, &["text", "value", "content", "input"]) {
+                map.insert("text".to_string(), Value::String(text));
+            }
+            required_string(map, "text");
+            if !map.contains_key("submit") {
+                map.insert("submit".to_string(), Value::Bool(false));
+            }
+        }
+        "press_on_screen" => {
+            if let Some(key) = take_string(map, &["key", "keys", "shortcut", "key_name", "text"]) {
+                map.insert("key".to_string(), Value::String(key));
+            }
+            required_string(map, "key");
+        }
         "list_tabs" | "list_files" | "terminal_list_jobs" => {}
         other => {
             return Err(format!(
-                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, ask_user, finish"
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
             ));
         }
     }

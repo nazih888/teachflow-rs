@@ -186,6 +186,7 @@ fn mock_element(id: &str, role: &str, label: &str, placeholder: Option<&str>, bo
         expanded: None,
         readonly: false,
         secret: false,
+        identifier: None,
         region: Some("main-content".into()),
         context: None,
         sources: vec!["mock".into()],
@@ -217,6 +218,7 @@ pub fn simple_observation(tab_id: &str, url: &str, title: &str, elements: Vec<UI
         content_hash,
         source_channels: vec!["mock".into()],
         accessibility_summary: vec![],
+        auth_form: None,
     }
 }
 

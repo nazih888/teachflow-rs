@@ -10,6 +10,8 @@
 pub mod completion;
 pub mod computer;
 pub mod context;
+pub mod credentials;
+pub mod desktop;
 pub mod diff;
 pub mod intent;
 pub mod intervention;
