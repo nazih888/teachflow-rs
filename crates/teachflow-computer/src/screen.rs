@@ -174,6 +174,13 @@ fn button_number(button: &str) -> u8 {
     }
 }
 
+fn manager_running(manager: &mut Option<Child>) -> bool {
+    match manager.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
 pub struct ScreenDesk {
     state_dir: PathBuf,
     workspace: PathBuf,
@@ -238,7 +245,7 @@ impl ScreenDesk {
         // Do not hold the manager lock across an await: this future must be
         // Send for the Screen trait.
         let needs_manager = match self.manager.lock() {
-            Ok(mut manager) => !matches!(manager.as_mut(), Some(child) if matches!(child.try_wait(), Ok(None))),
+            Ok(mut manager) => !manager_running(&mut manager),
             Err(_) => false,
         };
         if needs_manager {
@@ -255,7 +262,7 @@ impl ScreenDesk {
                 end_with_parent(&mut command);
                 let spawned = command.spawn().ok();
                 if let Ok(mut manager) = self.manager.lock() {
-                    let running = matches!(manager.as_mut(), Some(child) if matches!(child.try_wait(), Ok(None)));
+                    let running = manager_running(&mut manager);
                     if !running {
                         *manager = spawned;
                     }

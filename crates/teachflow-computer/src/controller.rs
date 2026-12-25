@@ -104,7 +104,7 @@ impl ComputerController {
         result.data = json!({ "screen_step": true });
         if let Ok(picture) = self.screen.picture().await {
             let windows = self.screen.windows().await;
-            if let Ok(artifact) = save_screen_picture(&self.files, &picture) {
+            if let Ok(artifact) = save_screen_picture(&self.files, &picture.png) {
                 result.data = json!({ "screen": screen_state_json(&picture, &windows), "path": artifact.path, "picture": "screen" });
                 result.artifact = Some(artifact);
             }
