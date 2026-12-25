@@ -1476,6 +1476,7 @@ mod tests {
             origins: vec!["https://chat.example".into()],
             authorized: true,
             is_brain_tab: true,
+            typed_origins: Vec::new(),
         });
         let world = WorldState::new("t", goal, spec, plan, permissions);
         (world, workspace)
@@ -1501,6 +1502,7 @@ mod tests {
             content_hash: "h".into(),
             source_channels: vec![],
             accessibility_summary: vec![],
+            auth_form: None,
         }
     }
 
@@ -1524,6 +1526,7 @@ mod tests {
             expanded: None,
             readonly: false,
             secret,
+            identifier: None,
             region: None,
             context: None,
             sources: vec![],

@@ -645,6 +645,7 @@ mod tests {
             content_hash: hash.into(),
             source_channels: vec![],
             accessibility_summary: vec![],
+            auth_form: None,
         }
     }
 

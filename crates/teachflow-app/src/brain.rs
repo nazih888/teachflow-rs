@@ -735,6 +735,7 @@ mod tests {
                 expanded: None,
                 readonly: false,
                 secret: false,
+                identifier: None,
                 region: None,
                 context: None,
                 sources: vec!["test".into()],

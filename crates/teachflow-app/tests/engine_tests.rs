@@ -179,6 +179,7 @@ fn element(
         expanded: None,
         readonly: false,
         secret,
+        identifier: None,
         region: Some("main-content".into()),
         context: None,
         sources: vec!["test".into()],

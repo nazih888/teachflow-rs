@@ -4411,6 +4411,7 @@ fn sync_tabs(
                 },
                 authorized,
                 is_brain_tab: is_brain,
+                typed_origins: Vec::new(),
             });
             world.environment.tabs.push(TabState {
                 id: info.id.clone(),
