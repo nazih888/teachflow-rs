@@ -163,6 +163,12 @@ impl TerminalManager {
         &self.workspace
     }
 
+    /// Run commands in another folder, used when the user allowed the whole
+    /// computer for a task that works outside the project folder.
+    pub fn set_workspace(&mut self, workspace: impl Into<PathBuf>) {
+        self.workspace = workspace.into();
+    }
+
     /// Keep commands from seeing `path`, when they run in the sandbox.
     pub fn hide(&mut self, path: PathBuf) {
         self.hidden.push(path);

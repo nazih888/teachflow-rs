@@ -366,7 +366,7 @@ impl AgentComputer for ComputerController {
                 let screen = self.screen.as_ref();
                 let picture = screen.picture().await.map_err(ComputerError::Other)?;
                 let windows = screen.windows().await;
-                let artifact = save_screen_picture(&self.files, &picture).map_err(ComputerError::File)?;
+                let artifact = save_screen_picture(&self.files, &picture.png).map_err(ComputerError::File)?;
                 let mut result = ActionResult::ok(format!(
                     "Looked at the screen: {}{}",
                     picture

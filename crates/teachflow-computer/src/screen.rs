@@ -235,24 +235,30 @@ impl ScreenDesk {
         let key_file = display.key_file().to_path_buf();
         drop(guard);
         // Programs need somebody to draw their frames and move their focus.
-        if let Ok(mut manager) = self.manager.lock() {
-            let running = match manager.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(None)),
-                None => false,
-            };
-            if !running {
-                if let Some(program) = window_manager() {
-                    let mut command = Command::new(program);
-                    command
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true);
-                    if let Some(display) = self.display.lock().await.as_ref() {
-                        display.apply_to(&mut command);
+        // Do not hold the manager lock across an await: this future must be
+        // Send for the Screen trait.
+        let needs_manager = match self.manager.lock() {
+            Ok(mut manager) => !matches!(manager.as_mut(), Some(child) if matches!(child.try_wait(), Ok(None))),
+            Err(_) => false,
+        };
+        if needs_manager {
+            if let Some(program) = window_manager() {
+                let mut command = Command::new(program);
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .env("DISPLAY", format!(":{number}"))
+                    .env("XAUTHORITY", &key_file)
+                    .env_remove("WAYLAND_DISPLAY");
+                end_with_parent(&mut command);
+                let spawned = command.spawn().ok();
+                if let Ok(mut manager) = self.manager.lock() {
+                    let running = matches!(manager.as_mut(), Some(child) if matches!(child.try_wait(), Ok(None)));
+                    if !running {
+                        *manager = spawned;
                     }
-                    end_with_parent(&mut command);
-                    *manager = command.spawn().ok();
                 }
             }
         }
