@@ -113,6 +113,9 @@ pub trait AgentComputer: Send + Sync {
         Err(ComputerError::Unsupported("sending a form".into()))
     }
 
+    /// Put a page in front of the user, for the moments when they have to act.
+    async fn bring_to_front(&self, _tab_id: &str) {}
+
     async fn shutdown(&self) {}
 }
 

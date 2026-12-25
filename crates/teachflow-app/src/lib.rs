@@ -9,3 +9,5 @@ pub mod hub;
 pub mod server;
 pub mod sessions;
 pub mod setup;
+pub mod signin;
+pub mod vault;

@@ -430,6 +430,12 @@ impl AgentComputer for ComputerController {
         self.browser_ref()?.type_into(tab_id, ref_id, text, secret).await
     }
 
+    async fn bring_to_front(&self, tab_id: &str) {
+        if let Some(browser) = &self.browser {
+            browser.bring_to_front(tab_id).await;
+        }
+    }
+
     async fn submit_form(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
         let browser = self.browser_ref()?;
         browser.bring_to_front(tab_id).await;

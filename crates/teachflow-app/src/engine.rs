@@ -27,7 +27,6 @@ use teachflow_core::intent;
 use teachflow_core::intervention::{
     ApprovalResponse, Intervention, InterventionKind, PendingApproval, UserPrompt,
 };
-use teachflow_core::credentials::SignInMaterial;
 use teachflow_core::desktop;
 use teachflow_core::permissions::{self, PolicyDecision};
 use teachflow_core::planner;
@@ -37,7 +36,6 @@ use teachflow_core::recovery::{self, RecoveryAction, RecoveryContext};
 use teachflow_core::types::*;
 use teachflow_core::world::{self, ObservedLog, WorldUpdateSummary};
 use tokio::sync::broadcast;
-use tokio::sync::watch;
 
 // ---------------------------------------------------------------------------
 // Options, phases, snapshot and wire types
@@ -964,7 +962,7 @@ impl Engine {
         }
         if let Ok(obs) = self.observe_tab(world, &tab_id, cycle, &mut Vec::new()).await {
             notes.push(format!(
-                "The page is now {} — \\"{}\\".",
+                "The page is now {} — \"{}\".",
                 obs.url,
                 truncate_chars(&obs.title, 80)
             ));
@@ -3430,7 +3428,7 @@ impl Engine {
                         let tab = tab_id.clone();
                         let why = purpose_owned.clone();
                         let sign_up = matches!(action, ComputerAction::SignUp { .. });
-                        match self.sign_in_action(&mut world, tab, cycle, &why, sign_up, &mut notes).await {
+                        match self.sign_in_action(&mut world, Some(tab), cycle, &why, sign_up, &mut notes).await {
                             SignInOutcomeOfAction::Report(report) => own_result = Some(Some(report.to_result())),
                             SignInOutcomeOfAction::Refresh => {
                                 // The page was read again: decide afresh.
@@ -3440,7 +3438,7 @@ impl Engine {
                             }
                             SignInOutcomeOfAction::Stopped => own_result = Some(None),
                         }
-                        if own_result == Some(None) {
+                        if matches!(own_result, Some(None)) {
                             terminal = Some(EnginePhase::Stopped);
                             break;
                         }
@@ -4282,10 +4280,6 @@ fn human_blocker_message(blocker: &Blocker) -> String {
         ),
         BlockerKind::Authentication => format!(
             "This site asks you to sign in.\n\n{}\n\nSign in in the browser panel, or tell me how to proceed.",
-            blocker.description
-        ),
-        BlockerKind::Authentication => format!(
-            "I need you to sign in before I can continue.\n\n{}\n\nPlease complete the sign-in in the browser (I never handle passwords or one-time codes), then confirm here — or tell me how you would like to proceed.",
             blocker.description
         ),
         BlockerKind::Captcha => format!(

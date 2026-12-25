@@ -4,6 +4,7 @@
 use crate::brain::{DemoBrain, HttpBrain};
 use crate::chat_brain::{brain_markers_for_url, ChatBrain};
 use crate::engine::{Engine, EngineOptions};
+use crate::signin::SharedVault;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

@@ -478,7 +478,7 @@ impl Desk {
             return Err(format!("The folder {} is gone.", start.workspace.display()));
         }
         if request.mock || request.brain.kind == BrainProviderKind::Demo {
-            return build_runtime(request).await.map_err(|e| format!("{e:#}"));
+            return build_runtime(request, Some(self.vault.clone())).await.map_err(|e| format!("{e:#}"));
         }
         let borrowed = self.hub.lend(&start.session_id, chat).await?;
         build_borrowing_runtime(request, borrowed).map_err(|e| format!("{e:#}"))
