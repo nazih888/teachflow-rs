@@ -218,7 +218,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
     let mut out = vec![0u8; n];
     // The system's random generator. Without one the sign-ins would be
     // predictable, so rather stop.
-    getrandom::fill(&mut out).expect("this system has no random number generator");
+    getrandom::getrandom(&mut out).expect("this system has no random number generator");
     out
 }
 

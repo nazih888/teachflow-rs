@@ -343,6 +343,22 @@ pub async fn wait_for_hand_sign_in(
         if !still_open() {
             break;
         }
+        if said_done() {
+            let done = signed_in_now(computer, tab_id).await;
+            return SignInReport {
+                ok: done,
+                outcome: if done { "signed_in_by_hand".into() } else { "still_asking".into() },
+                message: if done {
+                    format!("The user says they signed in to {site}, and the page no longer shows a login form. Go on with the task.")
+                } else {
+                    format!("{site} still shows a login form. The sign-in did not finish yet; ask the user with ask_user if it is still needed.")
+                },
+                origin: origin.to_string(),
+                who: None,
+                saved: false,
+                url: last_url,
+            };
+        }
         if let Some(observation) = look(computer, tab_id).await {
             last_url = observation.url.clone();
             let form = form_of(&observation, tab_id);
@@ -475,7 +491,7 @@ pub async fn carry_out(
             None,
             false,
         ),
-        "by_hand" => wait_for_hand_sign_in(computer, tab_id, &origin, || true).await,
+        "by_hand" => wait_for_hand_sign_in(computer, tab_id, &origin, || true, || false).await,
         "use_saved" => {
             let saved: Vec<SignIn> = {
                 let vault = vault.lock().unwrap_or_else(|p| p.into_inner());

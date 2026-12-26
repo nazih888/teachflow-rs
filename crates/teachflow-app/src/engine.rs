@@ -420,6 +420,8 @@ impl Engine {
             vault: None,
             sign_in_request: Mutex::new(None),
             sign_in_answer: Mutex::new(None),
+            hand_wait: Mutex::new(false),
+            hand_done: Mutex::new(false),
             computer_request: Mutex::new(None),
             computer_answer: Mutex::new(None),
             notice: Mutex::new(None),

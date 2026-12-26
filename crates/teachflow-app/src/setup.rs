@@ -137,6 +137,10 @@ pub struct Borrowed {
     pub chat_markers: Vec<String>,
     /// The folder with the signed-in browser profile.
     pub private_dir: Option<PathBuf>,
+    /// The saved sign-ins the task may fill from.
+    pub vault: Option<SharedVault>,
+    /// Teachflow's own screen, shared with the dashboard.
+    pub screen: Option<Arc<ScreenDesk>>,
 }
 
 /// Build a runtime around things that belong to somebody else. Ending the task
@@ -162,8 +166,15 @@ pub fn build_borrowing_runtime(req: RuntimeRequest, borrowed: Borrowed) -> anyho
     if let Some(dir) = borrowed.private_dir {
         controller = controller.hide_from_terminal(dir);
     }
+    if let Some(screen) = &borrowed.screen {
+        controller = controller.use_screen(screen.clone());
+    }
     let computer: Arc<dyn AgentComputer> = Arc::new(controller);
-    let engine = Arc::new(Engine::new(options, brain.clone(), computer.clone(), files.clone()));
+    let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+    if let Some(vault) = &borrowed.vault {
+        engine.set_vault(vault.clone());
+    }
+    let engine = Arc::new(engine);
     Ok(Runtime {
         engine,
         computer,
@@ -227,12 +238,11 @@ pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> a
             // The demo's shop does not exist; there is nothing to approve.
             options.trusted_origins.push(DemoBrain::SHOP_ORIGIN.to_string());
         }
-        let engine = Arc::new(Engine::new(
-            options,
-            brain.clone(),
-            computer.clone(),
-            files.clone(),
-        ));
+        let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+        if let Some(vault) = &vault {
+            engine.set_vault(vault.clone());
+        }
+        let engine = Arc::new(engine);
         return Ok(Runtime {
             engine,
             computer,

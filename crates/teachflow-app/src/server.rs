@@ -16,6 +16,8 @@ use crate::desk::{Desk, Refusal};
 use crate::engine::{Engine, EngineOptions};
 use crate::sessions::ModelChoice;
 use crate::setup::{BrainSettings, BrowserSettings};
+use crate::signin::SignInAnswer;
+use crate::vault::NewSignIn;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};

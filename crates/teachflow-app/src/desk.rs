@@ -15,10 +15,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use teachflow_computer::FileAdapter;
+use teachflow_computer::{screen::screen_support, FileAdapter, ScreenDesk};
+use teachflow_core::desktop::site_name;
 use teachflow_core::intervention::InterventionKind;
 use teachflow_core::permissions::STATE_DIR;
-use teachflow_core::types::{origin_of, ApprovalMode};
+use teachflow_core::types::{origin_of, ApprovalMode, Screen, WorkScope};
 use tokio::sync::broadcast;
 
 /// Why something cannot be done, in words for the user. `code` lets the
@@ -69,6 +70,10 @@ pub struct Desk {
     events: broadcast::Sender<ServerEvent>,
     settings: Mutex<Settings>,
     active: Mutex<Option<Active>>,
+    /// The saved sign-ins, lent to every task.
+    vault: SharedVault,
+    /// Teachflow's own screen, shared by every task.
+    screen: Arc<ScreenDesk>,
 }
 
 pub fn model_name(model: &ModelChoice) -> String {
@@ -247,14 +252,131 @@ impl Desk {
         Ok(())
     }
 
-    pub fn change_permissions(&self, mode: Option<ApprovalMode>, run_commands: Option<bool>) {
+    pub fn change_permissions(
+        &self,
+        mode: Option<ApprovalMode>,
+        run_commands: Option<bool>,
+        work_scope: Option<String>,
+        allow_sign_in: Option<bool>,
+        allow_sign_up: Option<bool>,
+    ) {
         let mut settings = self.settings();
         settings.saved.approval_mode = mode.or(settings.saved.approval_mode);
         settings.saved.auto_approve_terminal = run_commands.or(settings.saved.auto_approve_terminal);
+        if let Some(scope) = work_scope.filter(|s| s == "project" || s == "computer") {
+            settings.saved.work_scope = Some(scope);
+        }
+        settings.saved.allow_sign_in = allow_sign_in.or(settings.saved.allow_sign_in);
+        settings.saved.allow_sign_up = allow_sign_up.or(settings.saved.allow_sign_up);
         settings.saved.save(&self.home);
         drop(settings);
         self.emit("settings", self.settings_view());
     }
+
+    // -- Saved sign-ins -----------------------------------------------------
+
+    /// The saved sign-ins, without passwords.
+    pub fn sign_ins(&self) -> Vec<SignInView> {
+        self.vault.lock().unwrap_or_else(|p| p.into_inner()).list()
+    }
+
+    /// Save a sign-in the user typed into the settings.
+    pub fn add_sign_in(&self, mut new: NewSignIn) -> Result<SignInView, Refusal> {
+        new.origin = crate::vault::origin_for(&new.origin).map_err(|e| Refusal {
+            code: "bad_signin",
+            message: e,
+        })?;
+        new.password = new.password.trim().to_string();
+        if new.password.is_empty() {
+            return refuse("bad_signin", "a saved sign-in needs a password");
+        }
+        self.vault
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .add(new)
+            .map_err(|e| Refusal { code: "bad_signin", message: e })
+    }
+
+    /// Forget one saved sign-in.
+    pub fn delete_sign_in(&self, id: &str) -> bool {
+        self.vault.lock().unwrap_or_else(|p| p.into_inner()).remove(id)
+    }
+
+    /// Remember that the user signed in to a site by hand, so the settings
+    /// can list it and forget it.
+    pub fn note_hand_sign_in(&self, origin: &str) {
+        let origin = origin_of(origin);
+        if origin.is_empty() {
+            return;
+        }
+        let mut settings = self.settings();
+        if settings.saved.hand_sign_ins.iter().any(|h| h.origin == origin) {
+            return;
+        }
+        settings.saved.hand_sign_ins.push(HandSignIn {
+            label: site_name(&origin),
+            origin,
+        });
+        settings.saved.save(&self.home);
+        drop(settings);
+        self.emit("settings", self.settings_view());
+    }
+
+    /// Sign out of a site the user signed in to by hand: the note goes, and
+    /// the browser forgets the site's cookies and stored data.
+    pub async fn forget_hand_sign_in(&self, origin: &str) {
+        let origin = origin_of(origin);
+        {
+            let mut settings = self.settings();
+            settings.saved.hand_sign_ins.retain(|h| h.origin != origin);
+            settings.saved.save(&self.home);
+        }
+        self.hub.forget_site(&origin).await;
+        self.emit("settings", self.settings_view());
+    }
+
+    // -- Pages and the screen ----------------------------------------------
+
+    /// Show a page of the browser in the panel (a login page, usually).
+    pub async fn open_page(&self, tab_id: &str) -> Result<(), Refusal> {
+        self.hub.open_page(tab_id).await.map_err(|e| Refusal {
+            code: "no_browser",
+            message: e,
+        })
+    }
+
+    /// Open an address in a new page and show it.
+    pub async fn open_url(&self, url: &str) -> Result<String, Refusal> {
+        self.hub.open_url(url).await.map_err(|e| Refusal {
+            code: "no_browser",
+            message: e,
+        })
+    }
+
+    /// A picture of Teachflow's own screen, as PNG bytes.
+    pub async fn screen_picture(&self) -> Result<Vec<u8>, Refusal> {
+        self.screen.picture().await.map(|p| p.png).map_err(|e| Refusal {
+            code: "no_screen",
+            message: e,
+        })
+    }
+
+    /// Click on Teachflow's own screen, at a point of the picture (0 to 1).
+    pub async fn screen_click(&self, x: f64, y: f64) -> Result<(), Refusal> {
+        self.screen.click(x, y, "left", false).await.map_err(|e| Refusal {
+            code: "no_screen",
+            message: e,
+        })
+    }
+
+    /// Press a key on Teachflow's own screen.
+    pub async fn screen_key(&self, key: &str) -> Result<(), Refusal> {
+        self.screen.press_key(key).await.map_err(|e| Refusal {
+            code: "no_screen",
+            message: e,
+        })
+    }
+
 
     // -- Projects -----------------------------------------------------------
 
