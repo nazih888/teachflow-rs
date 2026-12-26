@@ -98,7 +98,7 @@ pub fn grid_text(picture: &ScreenPicture) -> String {
         cell_name(column(picture.cursor_x), row(picture.cursor_y))
     ));
     match &picture.focused_window {
-        Some(title) if !title.is_empty() => lines.push(format!("Focused window: \\\"{}\\\".", title.chars().take(120).collect::<String>())),
+        Some(title) if !title.is_empty() => lines.push(format!("Focused window: \"{}\".", title.chars().take(120).collect::<String>())),
         _ => lines.push("No window is open on the screen.".to_string()),
     }
     lines.join("\n")

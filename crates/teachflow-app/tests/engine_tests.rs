@@ -440,12 +440,12 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
 
-    // Handoff 1: the authentication blocker produces a prompt.
+    // Handoff 1: the authentication blocker opens the sign-in card.
     let (snap, prompt) = wait_prompt(&engine).await;
-    assert_eq!(prompt.reason, "blocker:authentication", "message: {}", prompt.message);
-    assert!(prompt.message.contains("sign in"));
+    assert_eq!(prompt.reason, "sign_in", "message: {}", prompt.message);
+    assert!(prompt.message.contains("Sign in"));
     engine
-        .answer_prompt(&prompt.id, "I signed in", snap.turn_nonce.as_deref())
+        .answer_prompt(&prompt.id, "skip", snap.turn_nonce.as_deref())
         .expect("handoff answer accepted");
 
     // Handoff 2: the brain asks a question (wait for the *new* prompt, not the
@@ -667,8 +667,8 @@ async fn secret_field_and_brain_tab_are_denied_by_policy() {
         .collect();
     assert_eq!(denials.len(), 2, "both actions must be denied:\n{}", timeline_dump(&snap));
     assert!(
-        denials[0].contains("secret/OTP field"),
-        "secret field denial missing: {}",
+        denials[0].contains("login form") && denials[0].contains("sign_in"),
+        "login field denial missing: {}",
         denials[0]
     );
     assert!(

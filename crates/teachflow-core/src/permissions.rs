@@ -1729,15 +1729,14 @@ mod tests {
         let open = |url: &str| ComputerAction::OpenTab { url: url.into(), name: None };
         // Unknown sites open freely while browsing is allowed.
         assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
-        // Asking first approves a new site, the brain's included.
+        // A site the user named is known in any mode.
+        world.permissions.trusted_origins.push("https://other.example".into());
         let mut review = world.clone();
         review.permissions.approval_mode = ApprovalMode::Review;
-        assert!(needs_approval(check_action(&open("https://other.example/a"), &review.permissions, &review, &ws, "")));
+        assert!(check_action(&open("https://other.example/a"), &review.permissions, &review, &ws, "").is_allow());
+        // Any other new site still asks in review mode, the brain's included.
         assert!(needs_approval(check_action(&open("https://chat.example/"), &review.permissions, &review, &ws, "")));
-        // The site of an authorized tab, or one the user named, is known.
-        assert!(check_action(&open("https://shop.example/b"), &review.permissions, &review, &ws, "").is_allow());
-        world.permissions.trusted_origins.push("https://other.example".into());
-        assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
+        assert!(needs_approval(check_action(&open("https://new.example/"), &review.permissions, &review, &ws, "")));
     }
 
     #[test]

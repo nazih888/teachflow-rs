@@ -314,6 +314,8 @@ pub struct Vault {
     key: [u8; 32],
     key_place: KeyPlace,
     memory: bool,
+    /// A run that keeps its sign-ins in memory only (the command line).
+    held: std::sync::Mutex<Vec<SignIn>>,
 }
 
 impl Vault {
@@ -342,12 +344,12 @@ impl Vault {
         } else {
             (Self::file_key(&key_file), KeyPlace::File)
         };
-        Self { dir, key, key_place, memory: false }
+        Self { dir, key, key_place, memory: false, held: std::sync::Mutex::new(Vec::new()) }
     }
 
     /// A vault that lives in memory only, for `--mock` and tests.
     pub fn in_memory() -> Self {
-        Self { dir: PathBuf::new(), key: random_bytes(32).try_into().unwrap(), key_place: KeyPlace::Memory, memory: true }
+        Self { dir: PathBuf::new(), key: random_bytes(32).try_into().unwrap(), key_place: KeyPlace::Memory, memory: true, held: std::sync::Mutex::new(Vec::new()) }
     }
 
     fn file_key(path: &Path) -> [u8; 32] {
@@ -375,7 +377,7 @@ impl Vault {
 
     fn load(&self) -> Result<Vec<SignIn>, String> {
         if self.memory {
-            return Ok(Vec::new());
+            return Ok(self.held.lock().unwrap_or_else(|p| p.into_inner()).clone());
         }
         let path = self.path();
         let Ok(bytes) = std::fs::read(&path) else {
@@ -392,6 +394,7 @@ impl Vault {
 
     fn save(&self, sign_ins: &[SignIn]) -> Result<(), String> {
         if self.memory {
+            *self.held.lock().unwrap_or_else(|p| p.into_inner()) = sign_ins.to_vec();
             return Ok(());
         }
         let salt = random_bytes(16);
