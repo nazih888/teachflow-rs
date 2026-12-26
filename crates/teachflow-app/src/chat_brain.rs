@@ -129,7 +129,7 @@ pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
             r#"[aria-label*="Stop" i],[aria-label*="停止"],[aria-label*="إيقاف"]"#,
             ".ds-think-content",
         ),
-        _ => ("", "", "", ""),
+        _ => ("", "", "", "", ""),
     };
     let list = |specific: &str, general: &str| {
         [specific, general]
