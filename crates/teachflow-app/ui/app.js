@@ -118,6 +118,7 @@ const S = {
   info: null,      // address and title of the page in the panel
   wanted: null,    // origin of the chat that was just picked
   signingIn: null, // origin of the chat the user is connecting
+  hand: null,       // { origin, tab_id } while the user signs in by hand
   recent: [],      // the last events of the running task
   drafts: {},
   handled: new Set(),
@@ -241,6 +242,11 @@ function targetOf(tool, input) {
     case 'press': return input.key || '';
     case 'download': return input.filename || input.element || '';
     case 'wait': return input.ms ? input.ms / 1000 + ' s' : '';
+    case 'launch_app': return input.command || '';
+    case 'observe_screen': case 'click_at': case 'type_on_screen': case 'press_on_screen': return input.cell || '';
+    case 'sign_in': case 'sign_up': return input.url || input.tab_id || '';
+    case 'list_dir': case 'delete_path': return input.path || '';
+    case 'copy_file': case 'move_file': return [input.from, input.to].filter(Boolean).join(' \u2192 ');
     default: return '';
   }
 }
@@ -476,11 +482,16 @@ function markdown(source) {
 
 function drawAsk() {
   const box = $('ask');
-  const { pending_approval: approval, pending_prompt: prompt, nonce } = S.live || {};
-  const key = (approval || prompt || { id: '' }).id + lang;
+  const live = S.live || {};
+  const { pending_approval: approval, pending_prompt: prompt, nonce, sign_in: signIn, computer_request: computer } = live;
+  const key = (approval || signIn || computer || prompt || { id: '' }).id + lang;
   if (box.dataset.key === key) return;
   box.dataset.key = key;
-  box.replaceChildren(...(approval ? [approvalCard(approval, nonce)] : prompt ? [promptCard(prompt, nonce)] : []));
+  const cards = approval ? [approvalCard(approval, nonce)]
+    : signIn ? [signInCard(signIn)]
+    : computer ? [computerCard(computer)]
+    : prompt ? [promptCard(prompt, nonce)] : [];
+  box.replaceChildren(...cards);
 }
 
 function approvalCard(approval, nonce) {
@@ -518,6 +529,104 @@ function promptCard(prompt, nonce) {
   }
   // The question itself is already the last thing in the conversation.
   return el('div.card', null, el('h3', null, t(brain ? 'chat_needs_you' : 'waiting_title')), row);
+}
+
+/** The sign-in card: a saved login, typing it once, a new account, by
+ * hand, or skip. The password goes to the server only; the AI chat that
+ * steers the task never sees it. */
+function signInCard(req) {
+  const up = req.kind === 'sign_up';
+  const title = t(up ? 'signin_title_up' : 'signin_title', { site: req.site });
+  const card = el('div.card', { role: 'alertdialog', 'aria-label': title }, el('h3', null, title));
+  if (req.why) card.append(el('p', { dir: 'auto' }, req.why));
+  card.append(el('p.note', null, t('signin_why')));
+  const bodies = [];
+  const radioRow = (label, body, checked) => {
+    const input = el('input', { type: 'radio', name: 'signin-choice', checked: checked || undefined });
+    if (body) {
+      bodies.push(body);
+      if (!checked) body.hidden = true;
+      input.onchange = () => bodies.forEach((b) => { b.hidden = b !== body; });
+    }
+    return [input, el('div.choice', null, el('label', null, input, ' ' + label), body)];
+  };
+  if (req.can_use_saved) {
+    req.saved.forEach((saved, i) => {
+      const body = el('div.choice-body', { 'data-login': saved.id },
+        el('span.muted', { dir: 'ltr' }, saved.who + (saved.made_up ? ' · ' + t('saved_made_up') : '')));
+      const [input, row] = radioRow(t('signin_saved') + (req.saved.length > 1 ? ': ' + (saved.label || saved.who) : ''),
+        body, req.default_choice === 'use_saved' && i === 0);
+      input.value = 'use_saved';
+      card.append(row);
+    });
+  }
+  let userInput; let passInput; let rememberInput;
+  if (req.can_type) {
+    userInput = el('input', { type: 'text', dir: 'ltr', autocomplete: 'off', placeholder: t('username') });
+    passInput = el('input', { type: 'password', dir: 'ltr', autocomplete: 'new-password', placeholder: t('password') });
+    rememberInput = el('input', { type: 'checkbox', checked: true });
+    const body = el('div.choice-body', null, userInput, passInput,
+      el('label.check', null, rememberInput, ' ' + t('remember_login')));
+    const [input, row] = radioRow(t('signin_type'), body, req.default_choice === 'provided');
+    input.value = 'provided';
+    card.append(row);
+  }
+  let emailInput;
+  if (req.can_sign_up) {
+    emailInput = el('input', { type: 'email', dir: 'ltr', autocomplete: 'off', placeholder: t('email') });
+    const body = el('div.choice-body', null, el('p.note', null, t('signin_made_up')), emailInput,
+      el('p.note', null, t('signin_new_login_note')));
+    const [input, row] = radioRow(t('signin_new'), body, req.default_choice === 'new_account');
+    input.value = 'new_account';
+    card.append(row);
+  }
+  card.append(el('p.note', null, t('signin_safe')));
+  const answer = (extra) => attempt(() => api('/api/signins/answer', { request_id: req.id, ...extra }));
+  const row = el('div.row');
+  if (req.can_use_saved || req.can_type || req.can_sign_up) {
+    row.append(button(t(up ? 'signin_go_up' : 'signin_go'), () => {
+      const picked = card.querySelector('input[name="signin-choice"]:checked');
+      const value = picked ? picked.value : req.default_choice;
+      if (value === 'use_saved') {
+        const body = picked.closest('.choice').querySelector('.choice-body');
+        answer({ choice: 'use_saved', login_id: body ? body.dataset.login : '' });
+      } else if (value === 'new_account') {
+        answer({ choice: 'new_account', email: emailInput.value.trim() });
+      } else {
+        answer({ choice: 'provided', username: userInput.value.trim(), password: passInput.value, remember: rememberInput.checked });
+      }
+    }, true));
+  }
+  row.append(button(t('signin_hand_open'), () => {
+    S.hand = { origin: req.origin, tab_id: req.tab_id };
+    openPanel('browser', { tab: req.tab_id });
+    answer({ choice: 'by_hand' });
+    drawBrowser();
+  }));
+  row.append(button(t('signin_skip'), () => answer({ choice: 'skip' })));
+  card.append(row);
+  return card;
+}
+
+/** "May Teachflow use this computer?" — once, or until the user says no. */
+function computerCard(req) {
+  const card = el('div.card', { role: 'alertdialog', 'aria-label': t('computer_title') },
+    el('h3', null, t('computer_title')));
+  if (req.why) card.append(el('p', { dir: 'auto' }, req.why));
+  const fact = (label, value) => el('div.fact', null, el('span.muted', null, label), el('span', { dir: 'auto' }, value));
+  const facts = el('div.facts');
+  if (req.workspace) facts.append(fact(t('computer_workspace'), req.workspace));
+  if (req.home) facts.append(fact(t('computer_home'), req.home));
+  const sup = req.screen || {};
+  facts.append(fact(t('computer_screen'),
+    sup.available ? t('screen_ready') : t('screen_missing', { what: (sup.missing || []).join(', ') || sup.reason || '' })));
+  card.append(facts, el('p.note', null, t('computer_scope_note')));
+  const answer = (a) => attempt(() => api('/api/computer/answer', { request_id: req.id, answer: a }));
+  card.append(el('div.row', null,
+    button(t('computer_allow'), () => answer('allow'), true),
+    button(t('computer_once'), () => answer('once')),
+    button(t('computer_deny'), () => answer('deny'))));
+  return card;
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +674,7 @@ function drawDock() {
   $('modelBtn').children[0].className = 'dot ' + modelState();
   $('modelBtn').children[1].textContent = model() ? model().name : t('choose_model');
   $('modelBtn').title = modelChat() ? t('st_' + modelState()) : S.browser.error || '';
+  $('scopeBtn').children[1].textContent = t('scope_' + (S.settings.work_scope === 'computer' ? 'computer' : 'project'));
   $('folderBtn').firstElementChild.textContent = nameOf(folder);
   $('folderBtn').title = folder || '';
   $('folderBtn').disabled = !!S.id;
@@ -634,6 +744,19 @@ function modeMenu() {
 // ---------------------------------------------------------------------------
 // Panel: changes and plan
 // ---------------------------------------------------------------------------
+
+function scopeMenu() {
+  const set = (work_scope) => () => attempt(async () => {
+    S.settings = await api('/api/permissions', { work_scope });
+    toast(t('scope_changed', { what: t('scope_' + work_scope) }));
+    drawDock();
+  });
+  const cur = S.settings.work_scope === 'computer' ? 'computer' : 'project';
+  openMenu($('scopeBtn'), [
+    { name: t('scope_project'), about: t('scope_project_d'), on: cur === 'project', pick: set('project') },
+    { name: t('scope_computer'), about: t('scope_computer_d'), on: cur === 'computer', pick: set('computer') },
+  ]);
+}
 
 function openPanel(tab, page) {
   S.panel = tab;
@@ -766,14 +889,33 @@ function drawPages() {
     () => openPanel('browser', { chat: c.id }),
     !S.running && (() => attempt(() => api('/api/browser/chats/' + c.id, undefined, 'DELETE')))));
   if (agentTab()) pages.push(tab(t('agent_page'), !!S.page && !!S.page.tab, null, () => openPanel('browser', { tab: agentTab() })));
+  if ((S.live && S.live.screen) || S.settings.work_scope === 'computer') {
+    pages.push(tab(t('screen_page'), !!S.page && !!S.page.screen, null, () => openPanel('browser', { screen: true })));
+  }
   pages.push(tab('+', !S.page, null, () => { S.wanted = null; openPanel('browser', null); }));
   $('pages').replaceChildren(...pages);
 }
 
 function drawNotice() {
+  if (!S.live) S.hand = null;
   const chat = viewedChat();
   const box = $('notice');
   const parts = [];
+  const notice = S.live && S.live.notice;
+  if (notice && notice.kind) {
+    if (notice.kind === 'problem') {
+      parts.push(el('span', null, t('notice_problem') + (notice.text ? ' — ' + t('notice_problem_says', { what: notice.text }) : '')));
+    } else if (notice.kind === 'empty') {
+      parts.push(el('span', null, t('notice_empty')));
+    } else if (notice.kind === 'loading') {
+      parts.push(el('span', null, t('notice_loading')));
+    } else if (notice.kind === 'program') {
+      parts.push(el('span', null, t(notice.on_screen ? 'notice_program_screen' : 'notice_program_plain', { what: notice.text })));
+    }
+    parts.push(button(t('close'), () => attempt(() => api('/api/notice/clear', {})), true));
+  } else if (S.hand && S.live) {
+    parts.push(el('span', null, t('signin_hand_wait')));
+  }
   if (S.page) {
     if (S.info && S.info.popup) parts.push(el('span', null, t('n_popup')), button(t('close_window'), () => go('close_popup')));
     else if (S.page.tab && S.live && S.live.phase === 'user_control') parts.push(el('span', null, t('ph_user_control')), button(t('give_back'), () => control('return')));
@@ -820,11 +962,15 @@ function drawBrowser() {
     $('startPage').hidden = !!S.page || starting;
     $('stage').className = S.page ? (S.page.tab ? 'dim' : '') : 'start';
     if (!S.page && !starting) drawStart();
-    $('loading').hidden = !starting && (!S.page || !$('picture').hidden);
+    $('loading').hidden = !starting && (!S.page || (!S.page.screen && !$('picture').hidden));
+    $('screenPage').hidden = !(S.page && S.page.screen);
+    if (S.page && S.page.screen) buildScreenPage();
+    $('signedInBtn').hidden = !S.hand;
+    $('windowBtn').hidden = !!(S.page && S.page.screen);
     $('loading').lastElementChild.textContent = t('busy_starting');
     $('address').placeholder = t(S.page ? 'address' : 'other_chat');
     if (!S.page && document.activeElement !== $('address')) $('address').value = '';
-    $('backBtn').disabled = $('reloadBtn').disabled = !S.page;
+    $('backBtn').disabled = $('reloadBtn').disabled = !S.page || !!S.page.screen;
     const label = t(S.browser.separate_window ? 'separate_off' : 'separate_on');
     $('windowBtn').title = label;
     $('windowBtn').setAttribute('aria-label', label);
@@ -857,8 +1003,57 @@ function watchPage(page) {
   }
   $('loading').hidden = false;
   watching = { key, page, on: true, last: 0 };
-  pictureLoop(watching);
-  infoLoop(watching);
+  if (page.screen) {
+    buildScreenPage();
+    screenLoop(watching);
+  } else {
+    pictureLoop(watching);
+    infoLoop(watching);
+  }
+}
+
+function buildScreenPage() {
+  const box = $('screenPage');
+  if (box.children.length) return;
+  const img = el('img', { id: 'screenImg', alt: '', draggable: false, hidden: true });
+  const note = el('p.void', { id: 'screenNote' }, t('screen_nothing'));
+  img.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    $('keys').focus();
+    const r = img.getBoundingClientRect();
+    if (r.width && r.height) {
+      api('/api/screen/input', { action: 'click', x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height }).catch(() => {});
+    }
+  });
+  box.replaceChildren(img, note);
+}
+
+/* Pictures of Teachflow's own screen, while its page is shown. */
+async function screenLoop(run) {
+  const img = $('screenImg');
+  const note = $('screenNote');
+  let shown = false;
+  while (run.on) {
+    try {
+      const response = await fetch('/api/screen/picture');
+      if (!run.on) return;
+      if (!response.ok) throw new Error('no screen');
+      const url = URL.createObjectURL(await response.blob());
+      const before = img.src;
+      img.src = url;
+      await img.decode().catch(() => {});
+      if (before) URL.revokeObjectURL(before);
+      if (!run.on) return;
+      img.hidden = false;
+      note.hidden = true;
+      shown = true;
+    } catch (problem) {
+      img.hidden = true;
+      note.textContent = t(shown ? 'no_screen_here' : 'screen_nothing');
+      note.hidden = false;
+    }
+    await pause(shown ? 1500 : 3000);
+  }
 }
 
 async function pictureLoop(run) {
@@ -1022,7 +1217,16 @@ function wireStage() {
   const composing = (e) => e.isComposing || ['Dead', 'Process', 'Unidentified'].includes(e.key);
   keys.addEventListener('keydown', (e) => {
     e.stopPropagation();
-    if (!live() || composing(e)) return;
+    if (composing(e)) return;
+    if (S.page && S.page.screen) {
+      e.preventDefault();
+      const key = e.key === ' ' ? 'space' : e.key === 'Enter' ? 'Return' : e.key === 'Backspace' ? 'BackSpace' : e.key;
+      if (key.length === 1 || ['Return', 'BackSpace', 'Tab', 'Escape', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(key)) {
+        api('/api/screen/input', { action: 'key', key }).catch(() => {});
+      }
+      return;
+    }
+    if (!live()) return;
     const shortcut = (e.ctrlKey || e.metaKey) && !e.shiftKey ? e.key.toLowerCase() : '';
     if (shortcut === 'v') return; // arrives as a paste
     if (shortcut === 'c' || shortcut === 'x') pass({ type: 'copy' });
@@ -1108,14 +1312,83 @@ function settingsDialog() {
     closePanel();
     drawAll();
   });
+  const allowIn = el('input', { type: 'checkbox', checked: !!S.settings.allow_sign_in });
+  allowIn.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { allow_sign_in: allowIn.checked }); });
+  const allowUp = el('input', { type: 'checkbox', checked: !!S.settings.allow_sign_up });
+  allowUp.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { allow_sign_up: allowUp.checked }); });
   dialog.replaceChildren(
     el('h2', null, t('settings')),
     el('label', null, t('language'), language),
     el('p.note', null, t(S.sandboxed ? 'sandbox_yes' : 'sandbox_no')),
     el('h3', null, t('api_title')), el('p.muted', null, t('api_text')),
     el('label', null, t('base_url'), base), el('label', null, t('model'), name), el('label', null, t('api_key'), secret),
+    el('h3', null, t('computer_use')), el('p.muted', null, t('browsing_free')),
+    el('label.check', null, allowIn, ' ' + t('allow_sign_in')),
+    el('label.check', null, allowUp, ' ' + t('allow_sign_up')),
+    el('div.row', null, button(t('signins_manage'), signInsDialog)),
     el('div.row', null, el('span.note', { dir: 'ltr' }, 'Teachflow ' + (S.version || '')), el('span.grow'),
       button(t('use_model'), use), button(t('close'), () => dialog.close(), true)));
+  if (!dialog.open) dialog.showModal();
+}
+
+async function signInsDialog() {
+  const dialog = $('settingsDialog');
+  let list = [];
+  try { list = (await api('/api/signins')).signins || []; } catch (problem) { /* the list below says so */ }
+  const settings = S.settings || {};
+  const head = [el('h2', null, t('saved_title'))];
+  if (settings.vault_key) head.push(el('p.note', null, t('key_' + settings.vault_key)));
+  if (settings.vault_problem) head.push(el('p.problem', { dir: 'auto' }, t('key_problem', { what: settings.vault_problem })));
+  const rows = list.length ? list.map((si) => el('div.saved-row', null,
+    el('span', null, si.label || si.origin),
+    el('span.muted', { dir: 'ltr' }, si.email || si.username || ''),
+    si.made_up && el('span.tag', null, t('saved_made_up')),
+    el('span.grow'),
+    iconButton(CROSS, t('saved_delete'), () => attempt(async () => {
+      await api('/api/signins/' + encodeURIComponent(si.id), undefined, 'DELETE');
+      signInsDialog();
+    })))) : [el('p.muted', null, t('saved_none'))];
+  const origin = el('input', { type: 'text', dir: 'ltr', placeholder: t('hand_site_placeholder') });
+  const who = el('input', { type: 'text', dir: 'ltr', placeholder: t('email') });
+  const pass = el('input', { type: 'password', dir: 'ltr', autocomplete: 'off', placeholder: t('password') });
+  const handRows = (settings.hand_sign_ins || []).map((h) => el('div.saved-row', null,
+    el('span', null, h.label || h.origin),
+    el('span.grow'),
+    button(t('hand_forget'), () => attempt(async () => {
+      await api('/api/signins/forget-hand', { origin: h.origin });
+      await loadState();
+      signInsDialog();
+    }))));
+  const handAddr = el('input', { type: 'text', dir: 'ltr', placeholder: t('hand_site_placeholder') });
+  dialog.replaceChildren(
+    ...head,
+    ...rows,
+    el('h3', null, t('saved_add')),
+    el('label', null, t('site'), origin),
+    el('label', null, t('username') + ' / ' + t('email'), who),
+    el('label', null, t('password'), pass),
+    el('div.row', null,
+      button(t('saved_add'), () => attempt(async () => {
+        await api('/api/signins', { origin: origin.value, username: who.value, password: pass.value });
+        signInsDialog();
+      }), true),
+      el('span.grow'),
+      button(t('close'), () => dialog.close())),
+    el('h3', null, t('hand_title')),
+    ...handRows,
+    ...(handRows.length ? [] : [el('p.muted', null, t('hand_none'))]),
+    el('p.note', null, t('hand_hint')),
+    el('label', null, t('site'), handAddr),
+    el('div.row', null,
+      button(t('hand_add'), () => attempt(async () => {
+        const url = handAddr.value.trim();
+        if (!url) return;
+        const full = url.includes('://') ? url : 'https://' + url;
+        const opened = await api('/api/browser/open', { url: full });
+        S.hand = { origin: originOf(full), tab_id: opened.tab_id };
+        dialog.close();
+        openPanel('browser', { tab: opened.tab_id });
+      }))));
   if (!dialog.open) dialog.showModal();
 }
 
@@ -1189,6 +1462,14 @@ function onTurn(data) {
     S.signingIn = originOf(modelChat().url);
     openPanel('browser', { chat: modelChat().id });
   }
+  if (event && event.kind === 'sign_in_requested' && S.live && S.live.sign_in) {
+    const req = S.live.sign_in;
+    const key = 'si-' + req.id;
+    if (!S.handled.has(key)) {
+      S.handled.add(key);
+      openPanel('browser', { tab: req.tab_id });
+    }
+  }
   if (event && event.kind === 'action' && ['write_file', 'edit_file'].includes(event.data.tool)) loadChanges();
   drawSoon();
 }
@@ -1241,6 +1522,13 @@ function wire() {
   $('folderBtn').onclick = folderDialog;
   $('settingsBtn').onclick = settingsDialog;
   $('modeBtn').onclick = modeMenu;
+  $('scopeBtn').onclick = scopeMenu;
+  $('keyBtn').onclick = () => signInsDialog();
+  $('signedInBtn').onclick = () => attempt(async () => {
+    S.hand = null;
+    await api('/api/signins/answer', { request_id: '', choice: 'by_hand_done' });
+    drawBrowser();
+  });
   $('modelBtn').onclick = () => {
     // A second click puts the browser away again.
     const already = S.panel === 'browser' && (S.page ? !!viewedChat() && viewedChat() === modelChat() : !model());

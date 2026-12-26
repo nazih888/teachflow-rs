@@ -293,6 +293,9 @@ impl BrowserHub {
             chat: brain,
             chat_markers: markers,
             private_dir: Some(self.home.join(STATE_DIR)),
+            // The desk lends its vault and its screen after this.
+            vault: None,
+            screen: None,
         })
     }
 

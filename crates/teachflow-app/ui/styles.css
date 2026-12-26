@@ -259,3 +259,16 @@ dialog h3 { font-size: 13px; margin: 22px 0 2px; }
   #main { min-width: 0; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+
+.choice { margin-top: 10px; }
+.choice label { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; cursor: pointer; }
+.choice-body { margin: 6px 0 2px 24px; display: flex; flex-direction: column; gap: 6px; }
+.choice-body input { width: 100%; }
+label.check { display: inline-flex; gap: 6px; align-items: center; font-weight: 400; cursor: pointer; margin-top: 8px; }
+.facts { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.fact { display: flex; gap: 12px; justify-content: space-between; }
+.tag { font-size: 11px; color: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 0 6px; white-space: nowrap; }
+.saved-row { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+#screenPage { position: absolute; inset: 0; overflow-y: auto; background: #101418; }
+#screenPage img { display: block; width: 100%; height: auto; cursor: pointer; }
+#screenPage .void { padding: 24px; }
