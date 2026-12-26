@@ -355,18 +355,6 @@ fn said_no(text: &str) -> bool {
     })
 }
 
-/// "Already allowed", in words the user reads.
-fn granted_text(action: &ComputerAction) -> Option<String> {
-    let what = match action {
-        ComputerAction::ClickAt { .. } => "clicking on Teachflow's screen",
-        ComputerAction::TypeOnScreen { .. } => "typing on Teachflow's screen",
-        ComputerAction::PressOnScreen { .. } => "pressing keys on Teachflow's screen",
-        ComputerAction::ObserveScreen => "looking at Teachflow's screen",
-        _ => return None,
-    };
-    Some(format!("{what} was allowed for this task, so it was done without asking again"))
-}
-
 /// Origin of a web address, for sites in the trusted list.
 fn origin_of_url(url: &str) -> Option<String> {
     let origin = origin_of(url);
