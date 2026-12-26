@@ -514,7 +514,7 @@ async fn execute_task(
         browser: resolved.browser,
         mock: resolved.mock,
     };
-    let runtime = build_runtime(request).await?;
+    let runtime = build_runtime(request, Some(in_memory_vault())).await?;
     let engine = runtime.spawn();
     Ok(drive(engine, json_out).await)
 }
@@ -641,7 +641,7 @@ async fn cmd_demo(args: DemoArgs) -> anyhow::Result<i32> {
         browser: BrowserSettings::default(),
         mock: true,
     };
-    let runtime = build_runtime(request).await?;
+    let runtime = build_runtime(request, Some(in_memory_vault())).await?;
     let engine = runtime.spawn();
     Ok(drive(engine, args.json).await)
 }

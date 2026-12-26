@@ -10,6 +10,8 @@ The legacy Electron/React/TypeScript app lives in its own repository (`teachflow
 
 **The model is an ordinary web chat.** Click the model in the message box and a small browser opens inside the app. Sign in there to ChatGPT, Gemini, DeepSeek, Claude or any other AI chat, once. The browser then goes to the background, and that chat steers the work by answering with JSON. No API key is needed; an OpenAI-compatible API is available as an alternative.
 
+**It can use the computer, and sign in for you.** Ask it to "open the browser and book a table" or "open the calculator and add 2 and 3" and it carries the request out: pages opened and filled like a person would, programs started on Teachflow's own screen, files worked on outside the project. When a site asks for a sign-in, one card offers the saved login, typing it once (it is remembered in an encrypted vault), a new account Teachflow makes for you, or signing in by hand in the panel — after which the task goes on by itself. The password is typed by Teachflow itself; the AI chat steering the task never sees it. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
@@ -36,6 +38,8 @@ teachflow-rs/
     │       ├── progress.rs        # semantic progress, stagnation, loop detection
     │       ├── recovery.rs        # recovery policy (replan / ask user / abort)
     │       ├── completion.rs      # verified completion evaluation
+    │       ├── desktop.rs         # pure rules: does the request want the computer/browser, which site is this
+    │       ├── credentials.rs     # sign-in rules: which fields take what, did the sign-in work
     │       ├── diff.rs            # line diffs for the changes the user sees
     │       ├── context.rs         # Context Manager: prompts within a char budget
     │       ├── intervention.rs    # live interventions, approvals, user prompts
@@ -47,7 +51,8 @@ teachflow-rs/
     │       ├── view.rs            # mini browser: pictures of a page out, mouse and keys in
     │       ├── display.rs         # hidden display (Xvfb), so Chrome's windows stay out of the way
     │       ├── perception.rs      # in-page DOM snapshot script, UI elements, observation builder
-    │       ├── controller.rs      # ComputerController: routes actions, enforces workspace flag
+    │       ├── controller.rs      # ComputerController: routes actions (pages, screen, files, terminal)
+    │       ├── screen.rs          # Teachflow's own hidden screen: Xvfb display, pictures, clicks, keys
     │       ├── files.rs           # path safety, read/write/edit/search, what changed since the start
     │       ├── terminal.rs        # workspace terminal jobs (exec/spawn/read/write/kill)
     │       └── mock.rs            # deterministic in-memory computer for tests and offline demo
@@ -58,6 +63,8 @@ teachflow-rs/
     │   │   ├── hub.rs             # the one browser of the app and its open chats
     │   │   ├── sessions.rs        # conversations and settings on disk
     │   │   ├── chat_brain.rs      # ChatBrain: a signed-in web chat as the model (default)
+    │   │   ├── vault.rs           # saved sign-ins: encrypted file, key in the system keyring or a private file
+    │   │   ├── signin.rs          # the sign-in flow: find the form, fill it, judge the result
     │   │   ├── brain.rs           # HttpBrain (OpenAI-compatible), DemoBrain
     │   │   ├── setup.rs           # runtime assembly (brain + computer + engine)
     │   │   ├── server.rs          # Axum local server, JSON API, SSE, embedded static UI
@@ -86,7 +93,7 @@ teachflow-rs/
 | **Perception** | `teachflow-computer/src/perception.rs` + `browser.rs`: raw CDP snapshot script extracts visible text, interactive elements (`e1…`), roles, labels, bounds, page state, content hash, and screenshots. |
 | **World Model** | `teachflow-core/src/types.rs` + `world.rs`: task spec, goal graph, facts with statuses (`confirmed/inferred/unknown/conflicting/outdated`), evidence, blockers, artifacts, tabs, permissions, execution history, cycle, feedback. |
 | **Reasoning** | `teachflow-core/src/intent.rs`, `planner.rs`, `protocol.rs`, `context.rs` + `teachflow-app/src/brain.rs`: intent baseline + brain analysis merge, dynamic plan updates, context-budgeted prompts, strict JSON decision protocol. |
-| **Execution** | `teachflow-computer/src/controller.rs`, `browser.rs`, `files.rs`, `terminal.rs` + `teachflow-app/src/engine.rs`: permission-gated actions against real Chrome, workspace files, and workspace terminal. |
+| **Execution** | `teachflow-computer/src/controller.rs`, `browser.rs`, `screen.rs`, `files.rs`, `terminal.rs` + `teachflow-app/src/engine.rs`: permission-gated actions against real Chrome, Teachflow's own screen, workspace files, and terminal. Sign-ins go through `teachflow-app/src/signin.rs` + `vault.rs`. |
 | **Verification** | `teachflow-core/src/completion.rs`, `progress.rs`, `recovery.rs` + engine loop: expected-outcome verification, requirement/evidence checks, anti-loop and stagnation detection, recovery, and refusal of unverified `finish`. |
 
 ### Engine loop

@@ -84,11 +84,11 @@ What you ask decides what the agent touches:
 | "open youtube and play …", "find a flight and …", "fill this form" | The agent opens its own browser pages and uses them like a person: open, click, type, choose, scroll, upload, download. You can watch every step in the browser panel and take over at any time |
 | "open the calculator and add 2 and 3", "put all the photos of Downloads in a folder called holiday" | The agent works on **this computer**: it starts programs, looks at the screen, clicks and types there, and works with files outside the project |
 
-`Work on` in the message box shows and changes this per session:
+The scope picker in the message box (`Project folder` / `This computer`) shows and changes this; it applies to the next task:
 
 | Choice | Meaning |
 |---|---|
-| `Project folder` (default) | Files and commands stay inside the project. Sites you name may be used; any other site is asked about once |
+| `Project folder` (default) | Files and commands stay inside the project. Opening sites and following links is ordinary work and does not ask; anything sensitive still does |
 | `This computer` | Files and commands may go outside the project. Programs can be started and the screen can be used |
 
 When a request clearly needs the computer ("on my desktop", "open the app",
@@ -119,8 +119,9 @@ every command unless you chose `Run commands too`.
  the agent meets a page that wants a login
         │
         ▼
- does a saved sign-in fit this site? ── yes ──► "Sign in to x.ma as sara@mail.com?"
-        │ no                                        │ you allow, once per task
+ does a saved sign-in fit this site? ── yes ──► the card offers it (or uses it
+        │ no                                        straight away, when you allowed that)
+        ▼                                            │
         ▼                                            ▼
  "x.ma wants a login. What shall I do?"       the agent fills the form itself
   ○ Use my login: you type it once in         (never shown to the chat that
@@ -172,14 +173,14 @@ The key button in the browser panel opens them.
  saved in ~/.teachflow/vault, encrypted
 ```
 
-- Add, change and remove by hand, for any site.
+- Add and remove by hand, for any site. Passwords are never shown in the list.
 - A sign-in made during a task lands here by itself, with a note that
   Teachflow made it.
 - **The agent can never read this folder**, from any project folder, by any
   command or file action; the vault is decrypted in the app only, at the
   moment of filling.
-- Passwords are hidden in the list until you show them, and are never part of
-  a session file, a log, a screenshot or a message to the chat.
+- A password is never part of a session file, a log, a screenshot or a
+  message to the chat.
 
 ## The parts
 
@@ -202,7 +203,7 @@ The key button in the browser panel opens them.
      └──────► engine.rs      the loop: ask the brain → check permission → act →
                  │           look at the result → ask again
                  ▼
-              pages (browser.rs) · screen (desktop.rs) · files · terminal
+              pages (browser.rs) · screen (screen.rs) · files · terminal
 ```
 
 **`hub.rs`: the browser outlives the task.** Before, every task started its own
@@ -223,7 +224,7 @@ the choices; your answer goes to `signin.rs`, which fetches the saved sign-in
 or makes a new one and fills the form through the browser adapter, field by
 field, without the values ever passing through the engine's state.
 
-**`desktop.rs`: the screen.** A hidden second display of Teachflow's own
+**`screen.rs`: the screen.** A hidden second display of Teachflow's own
 (`Xvfb`), where the browser already runs, can also hold the programs the agent
 starts for you. Pictures come from `scrot`, clicks and keys go through
 `xdotool`, and the same mini browser panel shows the screen, so you can watch
@@ -275,7 +276,7 @@ the result on a clean machine and opens the window there.
 - A signed-in chat page is made for people. When a site changes its page, the
   selectors in `chat_brain.rs` may need an update.
 - An API key is still possible, as the second kind of model in the list.
-- The screen needs Linux with `Xvfb`, `xdotool` and `scrot`. Without them the
+- The screen needs Linux with `Xvfb`, `xdotool`, `scrot` and `openbox`. Without them the
   agent still uses pages, files and commands, and says so when you ask for
   something on the screen.
 - A site that insists on a phone number, an e-mail link or a CAPTCHA needs you
