@@ -345,6 +345,17 @@ pub enum ModelChoice {
     Demo,
 }
 
+/// A site the user signed in to by hand in the browser panel. Teachflow
+/// remembers that it happened, so the settings can list and forget it; the
+/// sign-in itself lives in the browser profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandSignIn {
+    /// The site's origin, for example `https://example.com`.
+    pub origin: String,
+    /// A name for the list, usually the site's own name.
+    pub label: String,
+}
+
 /// What the dashboard remembers from one start to the next.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -354,6 +365,17 @@ pub struct Preferences {
     pub auto_approve_terminal: Option<bool>,
     /// Folders the user opened.
     pub projects: Vec<String>,
+    /// `project` (the default) or `computer`: how far a task may reach.
+    pub work_scope: Option<String>,
+    /// Sign in to sites with saved logins without asking.
+    pub allow_sign_in: Option<bool>,
+    /// Offer to make new accounts on sites that ask for one.
+    pub allow_sign_up: Option<bool>,
+    /// Keep the vault key in the system keyring (the default), or in a file
+    /// only this user can read.
+    pub keyring: Option<bool>,
+    /// Sites the user signed in to by hand.
+    pub hand_sign_ins: Vec<HandSignIn>,
 }
 
 impl Preferences {

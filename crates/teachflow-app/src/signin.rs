@@ -234,7 +234,7 @@ pub async fn fill_and_send(
     for (ref_id, fill) in &plan {
         let secret = matches!(fill, FieldFill::Password);
         let text = text_for(fill, material, says_email(ref_id));
-        if computer.type_secret(&form.tab_id, ref_id, &text, secret).await.is_err() {
+        if computer.type_secret(&form.tab_id, ref_id, text.as_deref().unwrap_or(""), secret).await.is_err() {
             return SignInReport {
                 ok: false,
                 outcome: "field_failed".into(),
@@ -326,12 +326,14 @@ async fn judge_after(
 }
 
 /// Wait until the user is signed in by hand, or says so. `still_open` answers
-/// false when the task was stopped.
+/// false when the task was stopped; `said_done` answers true when the user
+/// pressed "I am signed in".
 pub async fn wait_for_hand_sign_in(
     computer: &Arc<dyn AgentComputer>,
     tab_id: &str,
     origin: &str,
     still_open: impl Fn() -> bool,
+    said_done: impl Fn() -> bool,
 ) -> SignInReport {
     let site = site_name(origin);
     let started = Instant::now();

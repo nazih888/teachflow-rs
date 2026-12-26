@@ -317,6 +317,10 @@ pub struct Engine {
     /// The sign-in card that is waiting for the user.
     sign_in_request: Mutex<Option<crate::signin::SignInRequest>>,
     sign_in_answer: Mutex<Option<crate::signin::SignInAnswer>>,
+    /// The user is signing in by hand right now, and the page is theirs.
+    hand_wait: Mutex<bool>,
+    /// The user pressed "I am signed in" during that wait.
+    hand_done: Mutex<bool>,
     /// The card about the computer that is waiting for the user.
     computer_request: Mutex<Option<ComputerRequest>>,
     computer_answer: Mutex<Option<ComputerAnswer>>,
@@ -568,6 +572,12 @@ impl Engine {
     pub fn answer_sign_in(&self, answer: SignInAnswer) -> Result<(), String> {
         let pending = self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(pending) = pending else {
+            // The card is gone because the user is signing in by hand; the
+            // "I am signed in" button still deserves an answer.
+            if answer.choice == "by_hand_done" {
+                *self.hand_done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                return Ok(());
+            }
             return Err("no site is waiting for a sign-in answer".to_string());
         };
         if !answer.request_id.is_empty() && answer.request_id != pending.id {
@@ -870,8 +880,14 @@ impl Engine {
                         "In the browser panel. The task goes on when the page lets it.".to_string(),
                         json!({ "origin": origin }),
                     );
+                    *self.hand_done.lock().unwrap_or_else(|p| p.into_inner()) = false;
+                    *self.hand_wait.lock().unwrap_or_else(|p| p.into_inner()) = true;
                     let still_open = || !self.stop_requested();
-                    report = Some(signin::wait_for_hand_sign_in(&self.computer, &tab_id, &origin, still_open).await);
+                    let said_done = || *self.hand_done.lock().unwrap_or_else(|p| p.into_inner());
+                    report = Some(
+                        signin::wait_for_hand_sign_in(&self.computer, &tab_id, &origin, still_open, said_done).await,
+                    );
+                    *self.hand_wait.lock().unwrap_or_else(|p| p.into_inner()) = false;
                     if self.stop_requested() {
                         return None;
                     }

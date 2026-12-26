@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use teachflow_computer::{FileAdapter, InputEvent, TerminalManager};
 use teachflow_core::permissions::{is_private_state, STATE_DIR};
-use teachflow_core::types::ApprovalMode;
+use teachflow_core::types::{ApprovalMode, ComputerAnswer};
 use tokio::sync::broadcast;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -430,9 +430,13 @@ async fn api_permissions(State(state): State<Arc<AppState>>, Json(body): Json<Va
             )
         })?),
     };
-    state
-        .desk
-        .change_permissions(mode, body_bool(&body, "auto_approve_terminal"));
+    state.desk.change_permissions(
+        mode,
+        body_bool(&body, "auto_approve_terminal"),
+        body_str(&body, "work_scope"),
+        body_bool(&body, "allow_sign_in"),
+        body_bool(&body, "allow_sign_up"),
+    );
     Ok(Json(state.desk.settings_view()))
 }
 
@@ -570,6 +574,124 @@ async fn api_close_chat(State(state): State<Arc<AppState>>, AxumPath(id): AxumPa
         return Err(err(StatusCode::CONFLICT, "a task may be using this chat; stop it first"));
     }
     state.desk.hub.close_chat(&id).await.map_err(page_problem)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Show a page in the panel: one the agent opened (a login page), or at an
+/// address the user typed.
+async fn api_browser_open(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    if let Some(tab_id) = body_str(&body, "tab_id") {
+        state.desk.open_page(&tab_id).await.map_err(refused)?;
+        return Ok(Json(json!({ "ok": true })));
+    }
+    let url = body_str(&body, "url").unwrap_or_default();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(err(StatusCode::BAD_REQUEST, "the address must start with http:// or https://"));
+    }
+    let tab_id = state.desk.open_url(&url).await.map_err(refused)?;
+    Ok(Json(json!({ "ok": true, "tab_id": tab_id })))
+}
+
+// ---------------------------------------------------------------------------
+// Saved sign-ins
+// ---------------------------------------------------------------------------
+
+async fn api_signins(State(state): State<Arc<AppState>>) -> ApiResult {
+    Ok(Json(json!({ "signins": state.desk.sign_ins() })))
+}
+
+async fn api_add_signin(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let new: NewSignIn = serde_json::from_value(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("unknown sign-in: {e}")))?;
+    let view = state.desk.add_sign_in(new).map_err(refused)?;
+    Ok(Json(json!({ "ok": true, "signin": view })))
+}
+
+async fn api_delete_signin(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> ApiResult {
+    if state.desk.delete_sign_in(&id) {
+        Ok(Json(json!({ "ok": true })))
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "no such saved sign-in"))
+    }
+}
+
+/// The user answered the sign-in card. A password in the body goes into the
+/// vault and is never sent back.
+async fn api_signin_answer(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let answer: SignInAnswer = serde_json::from_value(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("unknown answer: {e}")))?;
+    let engine = running_engine(&state)?;
+    // Signing in by hand is noted, so the settings can list and forget it.
+    if matches!(answer.choice.as_str(), "by_hand" | "by_hand_done") {
+        let live = engine.live_view();
+        if let Some(request) = live.get("sign_in") {
+            if let Some(origin) = request.get("origin").and_then(|v| v.as_str()) {
+                state.desk.note_hand_sign_in(origin);
+            }
+        }
+    }
+    engine
+        .answer_sign_in(answer)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_forget_hand(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let origin = body_str(&body, "origin")
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "'origin' is required"))?;
+    state.desk.forget_hand_sign_in(&origin).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The user answered "may Teachflow use this computer?".
+async fn api_computer_answer(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let request_id = body_str(&body, "request_id").unwrap_or_default();
+    let answer: ComputerAnswer = serde_json::from_value(body.get("answer").cloned().unwrap_or(Value::Null))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("unknown answer: {e}")))?;
+    running_engine(&state)?
+        .answer_computer(&request_id, answer)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The user looked at the notice (a page that did not load, a program).
+async fn api_notice_clear(State(state): State<Arc<AppState>>) -> ApiResult {
+    running_engine(&state)?.clear_notice();
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Teachflow's own screen
+// ---------------------------------------------------------------------------
+
+async fn api_screen_picture(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let png = state.desk.screen_picture().await.map_err(refused)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE.as_str(), "image/png".to_string()),
+            (header::CACHE_CONTROL.as_str(), "no-store".to_string()),
+        ],
+        png,
+    )
+        .into_response())
+}
+
+async fn api_screen_input(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    match body_str(&body, "action").unwrap_or_default().as_str() {
+        "click" => {
+            let x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            let y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            state.desk.screen_click(x, y).await.map_err(refused)?;
+        }
+        "key" => {
+            let key = body_str(&body, "key")
+                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "'key' is required"))?;
+            state.desk.screen_key(&key).await.map_err(refused)?;
+        }
+        other => {
+            return Err(err(StatusCode::BAD_REQUEST, format!("unknown screen action '{other}'")));
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

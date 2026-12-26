@@ -315,6 +315,40 @@ impl BrowserHub {
             .filter(|v| !v.is_closed())
     }
 
+    /// The browser, when it is running. Forgetting a site and sharing the
+    /// display with the screen go through it.
+    pub async fn browser(&self) -> Option<Arc<BrowserAdapter>> {
+        self.inner.lock().await.browser.clone()
+    }
+
+    /// Show a page the agent opened: a login page the user signs in on, for
+    /// example.
+    pub async fn open_page(&self, tab_id: &str) -> Result<(), String> {
+        self.show(tab_id).await.map(|_| ())
+    }
+
+    /// Open an address in a new page and show it.
+    pub async fn open_url(self: &Arc<Self>, url: &str) -> Result<String, String> {
+        let browser = {
+            let mut inner = self.inner.lock().await;
+            self.ensure_browser(&mut inner).await?
+        };
+        let tab = browser
+            .open_tab(url, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.show(&tab.id).await?;
+        Ok(tab.id)
+    }
+
+    /// Forget a site: its cookies and stored page data go, so the browser
+    /// treats the next visit as a first one.
+    pub async fn forget_site(&self, origin: &str) {
+        if let Some(browser) = self.browser().await {
+            browser.forget_site(origin).await;
+        }
+    }
+
     /// Stop sending pictures. The pages go on.
     pub fn hide(&self) {
         self.live.lock().unwrap_or_else(|p| p.into_inner()).take();

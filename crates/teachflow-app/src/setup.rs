@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use teachflow_computer::{
-    BrowserAdapter, BrowserConfig, ComputerController, FileAdapter, MockComputer,
+    BrowserAdapter, BrowserConfig, ComputerController, FileAdapter, MockComputer, ScreenDesk,
 };
 use teachflow_core::computer::AgentComputer;
 use teachflow_core::provider::BrainProvider;
@@ -278,14 +278,17 @@ pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> a
         }
     };
 
-    let controller = ComputerController::new(Some(browser.clone()), files.clone());
-    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
-    let engine = Arc::new(Engine::new(
-        options,
-        brain.clone(),
-        computer.clone(),
-        files.clone(),
+    let screen = Arc::new(ScreenDesk::new(
+        workspace.join(teachflow_core::permissions::STATE_DIR),
+        workspace.clone(),
     ));
+    let controller = ComputerController::new(Some(browser.clone()), files.clone()).use_screen(screen);
+    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
+    let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+    if let Some(vault) = &vault {
+        engine.set_vault(vault.clone());
+    }
+    let engine = Arc::new(engine);
     Ok(Runtime {
         engine,
         computer,

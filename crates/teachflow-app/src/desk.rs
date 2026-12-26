@@ -5,7 +5,9 @@ use crate::chat_brain::known_site;
 use crate::engine::{Engine, EngineEvent, EnginePhase};
 use crate::hub::{chat_address, BrowserHub};
 use crate::server::{ServerDefaults, ServerEvent};
-use crate::sessions::{changes, ModelChoice, Preferences, Session, SessionStore, Turn};
+use crate::sessions::{changes, HandSignIn, ModelChoice, Preferences, Session, SessionStore, Turn};
+use crate::signin::SharedVault;
+use crate::vault::{KeyPlace, NewSignIn, SignInView, Vault};
 use crate::setup::{
     build_borrowing_runtime, build_runtime, BrainProviderKind, Runtime, RuntimeRequest,
 };
@@ -110,6 +112,11 @@ impl Desk {
             Duration::from_secs(defaults.brain.chat_timeout_secs.max(30)),
             events.clone(),
         );
+        let vault: SharedVault = Arc::new(std::sync::Mutex::new(Vault::open(
+            &home,
+            saved.keyring.unwrap_or(true),
+        )));
+        let screen = Arc::new(ScreenDesk::new(home.join(STATE_DIR), home.clone()));
         Arc::new(Self {
             store: SessionStore::open(&home),
             home,
@@ -118,6 +125,8 @@ impl Desk {
             events,
             settings: Mutex::new(Settings { saved, api_key }),
             active: Mutex::new(None),
+            vault,
+            screen,
         })
     }
 
@@ -174,6 +183,15 @@ impl Desk {
         let settings = self.settings();
         let options = &self.defaults.options;
         let model = settings.saved.model.as_ref();
+        let (vault_key, vault_problem) = {
+            let vault = self.vault.lock().unwrap_or_else(|p| p.into_inner());
+            let place = match vault.key_place() {
+                KeyPlace::Keyring => "keyring",
+                KeyPlace::File => "file",
+                KeyPlace::Memory => "memory",
+            };
+            (place, vault.problem())
+        };
         json!({
             "model": model.map(|m| {
                 let mut view = json!(m);
@@ -186,6 +204,16 @@ impl Desk {
             "approval_mode": settings.saved.approval_mode.unwrap_or(options.approval_mode),
             "auto_approve_terminal":
                 settings.saved.auto_approve_terminal.unwrap_or(options.auto_approve_terminal),
+            "work_scope": settings.saved.work_scope.clone().unwrap_or_else(|| {
+                if options.work_scope == WorkScope::Computer { "computer" } else { "project" }.to_string()
+            }),
+            "allow_sign_in": settings.saved.allow_sign_in.unwrap_or(options.allow_sign_in),
+            "allow_sign_up": settings.saved.allow_sign_up.unwrap_or(options.allow_sign_up),
+            "keyring": settings.saved.keyring.unwrap_or(true),
+            "hand_sign_ins": settings.saved.hand_sign_ins,
+            "vault_key": vault_key,
+            "vault_problem": vault_problem,
+            "screen": screen_support(),
         })
     }
 
@@ -461,6 +489,18 @@ impl Desk {
             options.approval_mode = settings.saved.approval_mode.unwrap_or(options.approval_mode);
             options.auto_approve_terminal =
                 settings.saved.auto_approve_terminal.unwrap_or(options.auto_approve_terminal);
+            if let Some(scope) = &settings.saved.work_scope {
+                options.work_scope = if scope == "computer" {
+                    WorkScope::Computer
+                } else {
+                    WorkScope::Project
+                };
+            }
+            options.allow_sign_in = settings.saved.allow_sign_in.unwrap_or(options.allow_sign_in);
+            options.allow_sign_up = settings.saved.allow_sign_up.unwrap_or(options.allow_sign_up);
+        }
+        if options.home.is_none() {
+            options.home = Some(self.home.clone());
         }
         options.goal.clone_from(&start.prompt);
         options.session_history.clone_from(&start.history);

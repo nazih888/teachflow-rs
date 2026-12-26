@@ -9,7 +9,7 @@ use std::time::Duration;
 use teachflow_app::engine::{load_checkpoint, Engine, EnginePhase, EngineSnapshot};
 use teachflow_app::server::{serve, AppState, ServerDefaults};
 use teachflow_app::setup::{
-    build_runtime, BrainProviderKind, BrainSettings, BrowserSettings, RuntimeRequest,
+    build_runtime, in_memory_vault, BrainProviderKind, BrainSettings, BrowserSettings, RuntimeRequest,
     DEFAULT_BASE_URL, DEFAULT_CHAT_URL, DEFAULT_MODEL,
 };
 use teachflow_core::types::ApprovalMode;
