@@ -200,6 +200,8 @@ body:not(.with-panel) #split { display: none; }
 .site:hover { background: var(--raised); }
 .site small { color: var(--muted); font-size: 12.5px; direction: ltr; }
 .site .state { margin-inline-start: auto; color: var(--muted); font-size: 12.5px; }
+.custom-provider { display: flex; gap: 10px; align-items: center; margin: 2px 0 10px; }
+.custom-provider input { flex: 1; min-width: 0; }
 .links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; }
 .link { color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
 .link:hover { color: var(--bright); }

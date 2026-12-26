@@ -2,7 +2,8 @@
 //! that can run at a time.
 
 use crate::chat_brain::known_site;
-use crate::engine::{Engine, EngineEvent, EnginePhase};
+use crate::engine::{Engine, EngineEvent, EnginePhase, LiveSettings, LiveSnapshot};
+use teachflow_core::provider::BrainProvider;
 use crate::hub::{chat_address, BrowserHub};
 use crate::server::{ServerDefaults, ServerEvent};
 use crate::sessions::{changes, HandSignIn, ModelChoice, Preferences, Session, SessionStore, Turn};
@@ -74,6 +75,8 @@ pub struct Desk {
     vault: SharedVault,
     /// Teachflow's own screen, shared by every task.
     screen: Arc<ScreenDesk>,
+    /// Permission choices shared with the running task, changeable live.
+    live: Arc<LiveSettings>,
 }
 
 pub fn model_name(model: &ModelChoice) -> String {
@@ -122,6 +125,18 @@ impl Desk {
             saved.keyring.unwrap_or(true),
         )));
         let screen = Arc::new(ScreenDesk::new(home.join(STATE_DIR), home.clone()));
+        let live = Arc::new(LiveSettings::new(LiveSnapshot {
+            approval_mode: saved
+                .approval_mode
+                .clone()
+                .unwrap_or(defaults.options.approval_mode),
+            auto_approve_terminal: saved
+                .auto_approve_terminal
+                .unwrap_or(defaults.options.auto_approve_terminal),
+            allow_sign_in: saved.allow_sign_in.unwrap_or(defaults.options.allow_sign_in),
+            allow_sign_up: saved.allow_sign_up.unwrap_or(defaults.options.allow_sign_up),
+            allow_browsing: defaults.options.allow_browsing,
+        }));
         Arc::new(Self {
             store: SessionStore::open(&home),
             home,
@@ -131,6 +146,7 @@ impl Desk {
             settings: Mutex::new(Settings { saved, api_key }),
             active: Mutex::new(None),
             vault,
+            live,
             screen,
         })
     }
@@ -164,9 +180,18 @@ impl Desk {
 
     fn open_chat(self: &Arc<Self>, url: String) {
         let hub = self.hub.clone();
+        let desk = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = hub.open_chat(&url).await {
-                tracing::warn!("cannot open the chat {url}: {e}");
+            match hub.open_chat(&url).await {
+                Ok(brain) => {
+                    // A task is running: its next question goes to this chat.
+                    let engine = desk.active().as_ref().and_then(|a| a.engine.clone());
+                    if let Some(engine) = engine {
+                        let brain: Arc<dyn BrainProvider> = brain;
+                        engine.swap_brain(brain);
+                    }
+                }
+                Err(e) => tracing::warn!("cannot open the chat {url}: {e}"),
             }
         });
     }
@@ -183,6 +208,22 @@ impl Desk {
     }
 
     // -- Settings -----------------------------------------------------------
+
+    /// AI websites the user added beyond the known four.
+    pub fn custom_sites(&self) -> Vec<Value> {
+        self.settings()
+            .saved
+            .custom_sites
+            .iter()
+            .map(|url| {
+                let name = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| url.clone());
+                json!({ "name": name, "url": url })
+            })
+            .collect()
+    }
 
     pub fn settings_view(&self) -> Value {
         let settings = self.settings();
@@ -216,6 +257,7 @@ impl Desk {
             "allow_sign_up": settings.saved.allow_sign_up.unwrap_or(options.allow_sign_up),
             "keyring": settings.saved.keyring.unwrap_or(true),
             "hand_sign_ins": settings.saved.hand_sign_ins,
+            "custom_sites": settings.saved.custom_sites,
             "vault_key": vault_key,
             "vault_problem": vault_problem,
             "screen": screen_support(),
@@ -230,6 +272,20 @@ impl Desk {
                 }
                 let url = chat_address(&url).or_else(|e| refuse("bad_address", e))?;
                 self.open_chat(url.clone());
+                // A website Teachflow does not know joins the provider list,
+                // so it stays one tap away.
+                if known_site(&url).is_none() {
+                    let mut settings = self.settings();
+                    if !settings
+                        .saved
+                        .custom_sites
+                        .iter()
+                        .any(|u| origin_of(u) == origin_of(&url))
+                    {
+                        settings.saved.custom_sites.push(url.clone());
+                        settings.saved.save(&self.home);
+                    }
+                }
                 ModelChoice::Chat { url }
             }
             ModelChoice::Http { base_url, model } => {
@@ -269,6 +325,25 @@ impl Desk {
         settings.saved.allow_sign_in = allow_sign_in.or(settings.saved.allow_sign_in);
         settings.saved.allow_sign_up = allow_sign_up.or(settings.saved.allow_sign_up);
         settings.saved.save(&self.home);
+        self.live.set(LiveSnapshot {
+            approval_mode: settings
+                .saved
+                .approval_mode
+                .unwrap_or(self.defaults.options.approval_mode),
+            auto_approve_terminal: settings
+                .saved
+                .auto_approve_terminal
+                .unwrap_or(self.defaults.options.auto_approve_terminal),
+            allow_sign_in: settings
+                .saved
+                .allow_sign_in
+                .unwrap_or(self.defaults.options.allow_sign_in),
+            allow_sign_up: settings
+                .saved
+                .allow_sign_up
+                .unwrap_or(self.defaults.options.allow_sign_up),
+            allow_browsing: self.defaults.options.allow_browsing,
+        });
         drop(settings);
         self.emit("settings", self.settings_view());
     }
@@ -652,6 +727,7 @@ impl Desk {
             Err(problem) => return self.finish(&start, None, |turn| turn.fail(problem)),
         };
         let engine = runtime.engine.clone();
+        engine.set_live(self.live.clone());
         let files = runtime.files.clone();
         let stop_now = {
             let mut active = self.active();

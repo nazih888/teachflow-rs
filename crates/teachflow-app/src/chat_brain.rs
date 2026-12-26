@@ -88,6 +88,10 @@ pub struct ChatSelectors {
     pub response: Vec<String>,
     pub send: Vec<String>,
     pub busy: Vec<String>,
+    /// Parts whose text only grows while the chat is still answering (for
+    /// example DeepSeek's thinking block). Their growth means "busy" even
+    /// when the site shows no stop button we can recognize.
+    pub activity: Vec<String>,
 }
 
 const GENERAL_INPUT: &str = r#"textarea, [contenteditable]:not([contenteditable="false"])"#;
@@ -96,30 +100,34 @@ const GENERAL_SEND: &str = r#"button[aria-label*="Send" i],button[aria-label*="S
 const GENERAL_BUSY: &str = r#"button[aria-label*="Stop" i],button[title*="Stop" i],button[aria-label*="Arrêter" i],button[aria-label*="إيقاف"]"#;
 
 pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
-    let (input, response, send, busy) = match known_site(url).map(|s| s.name) {
+    let (input, response, send, busy, activity) = match known_site(url).map(|s| s.name) {
         Some("ChatGPT") => (
             r#"[data-composer-markdown][contenteditable="true"],#prompt-textarea"#,
             r#"[data-content-search-unit-key$=":assistant"],[data-message-author-role="assistant"]"#,
             r#"form button[type="submit"][aria-label="Send"],[data-testid="send-button"]"#,
             r#"[data-testid="stop-button"]"#,
+            "",
         ),
         Some("Gemini") => (
             r#"rich-textarea [contenteditable="true"]"#,
             "model-response .model-response-text",
             "button.send-button",
             r#"button[aria-label="Stop response"]"#,
+            "",
         ),
         Some("Claude") => (
             r#"[contenteditable="true"]"#,
             ".font-claude-response,.font-claude-message",
             r#"button[aria-label*="Send Message" i]"#,
             r#"button[aria-label*="Stop"]"#,
+            "",
         ),
         Some("DeepSeek") => (
             "textarea",
             ".ds-markdown:not(.ds-think-content .ds-markdown)",
             r#"button[type="submit"],[role="button"][aria-label*="Send" i]"#,
             r#"[aria-label*="Stop" i],[aria-label*="停止"],[aria-label*="إيقاف"]"#,
+            ".ds-think-content",
         ),
         _ => ("", "", "", ""),
     };
@@ -135,6 +143,7 @@ pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
         response: list(response, GENERAL_RESPONSE),
         send: list(send, GENERAL_SEND),
         busy: list(busy, GENERAL_BUSY),
+        activity: list(activity, ""),
     }
 }
 
@@ -205,6 +214,7 @@ const READ_BODY: &str = r#"
     count: answers.length,
     text: text,
     busy: pick('busy').length > 0,
+    activity: pick('activity').reduce((n, e) => n + size(textOf(e)), 0),
     pending: box ? size(textOf(box)) : 0,
     notices: Array.from(new Set(notices)).slice(0, 6)
   };
@@ -266,6 +276,10 @@ struct ChatState {
     busy: bool,
     /// Non-blank characters still waiting in the message box.
     pending: usize,
+    /// Non-blank characters in the parts that grow while the chat is still
+    /// answering (DeepSeek's thinking text). Zero on most sites.
+    #[serde(default)]
+    activity: usize,
     notices: Vec<String>,
 }
 
@@ -710,6 +724,8 @@ impl ChatBrain {
             )));
         }
 
+        let before_send = self.read_state().await.ok();
+
         if self.run_script(SEND_BODY).await?.as_bool() != Some(true) {
             self.press_enter().await;
             return Ok(());
@@ -718,7 +734,11 @@ impl ChatBrain {
         // and nothing started, press Enter as well.
         tokio::time::sleep(Duration::from_millis(900)).await;
         if let Ok(state) = self.read_state().await {
-            if !state.busy && state.pending * 10 >= wanted * 7 {
+            let started = state.busy
+                || before_send.as_ref().is_some_and(|before| {
+                    state.activity != before.activity || state.text.len() > before.text.len()
+                });
+            if !started && state.pending * 10 >= wanted * 7 {
                 self.run_script(FOCUS_END_BODY).await?;
                 self.press_enter().await;
             }
@@ -729,20 +749,30 @@ impl ChatBrain {
     async fn send_and_read(&self, message: &str) -> Result<String, BrainError> {
         let mut before = self.read_state().await?;
         let idle_by = Instant::now() + Duration::from_secs(60);
-        while before.busy {
+        // Still answering means: the busy sign is there, or the answer (or,
+        // on DeepSeek, the thinking text) is still growing. That chat's
+        // send button is its stop button, so this wait matters more than
+        // the busy sign alone.
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = self.read_state().await?;
+            let still_writing = now.busy || now.activity != before.activity;
+            before = now;
+            if !still_writing {
+                break;
+            }
             if Instant::now() >= idle_by {
                 return Err(BrainError::Request(
                     "the chat is still writing an earlier answer".into(),
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            before = self.read_state().await?;
         }
 
         let started = Instant::now();
         self.type_and_send(message).await?;
 
         let mut last_text = String::new();
+        let mut last_activity = 0usize;
         let mut stable_polls = 0u32;
         let mut problem_polls = 0u32;
         loop {
@@ -773,15 +803,20 @@ impl ChatBrain {
                 }
                 continue;
             }
-            if state.busy || state.text.is_empty() || state.text != last_text {
+            if state.busy
+                || state.text.is_empty()
+                || state.text != last_text
+                || state.activity != last_activity
+            {
                 stable_polls = 0;
                 last_text = state.text;
+                last_activity = state.activity;
                 continue;
             }
             stable_polls += 1;
             // Complete JSON is done. Anything else may still be on its way.
             let complete = protocol::extract_json_object(&last_text).is_ok();
-            if stable_polls >= if complete { 2 } else { 6 } {
+            if stable_polls >= if complete { 2 } else { 10 } {
                 if !complete && last_text.chars().count() < 600 {
                     if let Some(problem) = chat_problem(&last_text) {
                         return Err(problem);

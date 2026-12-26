@@ -838,6 +838,7 @@ async function pickChat(url) {
   try {
     S.settings = await api('/api/model', { kind: 'chat', url });
     S.wanted = originOf(S.settings.model.url);
+    if (S.running) toast(t('provider_now', { name: S.settings.model.name }));
     S.signingIn = S.wanted;
     followWanted();
   } catch (problem) {
@@ -946,6 +947,10 @@ function drawStart() {
     el('h2', null, t('start_title')), el('p.muted', null, t('start_text')),
     el('div.sites', null, ...S.sites.concat(others).map((site) => el('button.site', { type: 'button', onclick: () => pickChat(site.url) },
       el('span', null, site.name), el('small', null, new URL(site.url).host), el('span.state', null, state(site.url))))),
+    el('div.custom-provider', null,
+      el('input', { type: 'text', id: 'customSite', placeholder: t('custom_site_ph'), dir: 'ltr' }),
+      el('button.link', { type: 'button', onclick: () => { const v = $('customSite').value.trim(); if (v) pickChat(v); } }, t('custom_site_add'))),
+    el('p.muted', null, t('custom_site_hint')),
     ...(S.browser.error ? [el('div.problem', { dir: 'auto' }, S.browser.error)] : []),
     el('div.links', null,
       el('button.link', { type: 'button', onclick: settingsDialog }, t('use_key')),
@@ -1069,7 +1074,11 @@ async function pictureLoop(run) {
       if (response.status === 204) continue;
       if (!response.ok) throw new Error('no picture');
       const number = Number(response.headers.get('x-picture'));
+      if (number && number <= run.last) continue;
       const url = URL.createObjectURL(await response.blob());
+      const probe = new Image();
+      probe.src = url;
+      await probe.decode().catch(() => {});
       if (!run.on) {
         URL.revokeObjectURL(url);
         return;
@@ -1077,8 +1086,7 @@ async function pictureLoop(run) {
       run.last = number;
       const before = image.src;
       image.src = url;
-      await image.decode().catch(() => {});
-      if (before) URL.revokeObjectURL(before);
+      if (before && before.startsWith('blob:')) URL.revokeObjectURL(before);
       if (!run.on) return;
       image.hidden = false;
       $('loading').hidden = true;

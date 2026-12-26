@@ -172,6 +172,9 @@ pub struct LiveView {
     open_list: Mutex<Option<String>>,
     /// The press opened a list instead, so the release must not reach the page.
     skip_release: AtomicBool,
+    /// The size the window was last fitted to. Fitting to the same size
+    /// again only makes the page flash.
+    fitted: Mutex<Option<(u32, u32)>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
@@ -206,6 +209,7 @@ impl LiveView {
             last_used,
             open_list: Mutex::new(None),
             skip_release: AtomicBool::new(false),
+            fitted: Mutex::new(None),
             worker: tokio::spawn(worker.run()),
         }
     }
@@ -439,6 +443,13 @@ impl LiveView {
     /// Give the browser window the size of the panel, so that the page is laid
     /// out for it and the text stays sharp.
     pub async fn fit(&self, width: u32, height: u32) -> Result<(), String> {
+        let (width, height) = (width.clamp(360, 1800), height.clamp(320, 1400));
+        {
+            let fitted = self.fitted.lock().unwrap_or_else(|p| p.into_inner());
+            if *fitted == Some((width, height)) {
+                return Ok(());
+            }
+        }
         let frame = self
             .call(
                 "Runtime.evaluate",
@@ -452,13 +463,14 @@ impl LiveView {
             json!({
                 "windowId": window["windowId"],
                 "bounds": {
-                    "width": i64::from(width.clamp(360, 1800)) + extra(0),
-                    "height": i64::from(height.clamp(320, 1400)) + extra(1)
+                    "width": i64::from(width) + extra(0),
+                    "height": i64::from(height) + extra(1)
                 }
             }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        *self.fitted.lock().unwrap_or_else(|p| p.into_inner()) = Some((width, height));
+        Ok(())
     }
 }
 

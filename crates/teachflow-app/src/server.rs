@@ -346,6 +346,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> ApiResult {
         "chat_sites": CHAT_SITES
             .iter()
             .map(|s| json!({ "name": s.name, "url": s.url }))
+            .chain(desk.custom_sites())
             .collect::<Vec<_>>(),
         "sandboxed": TerminalManager::new(desk.home()).is_sandboxed(),
         "version": env!("CARGO_PKG_VERSION"),

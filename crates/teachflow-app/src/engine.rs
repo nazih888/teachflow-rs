@@ -300,9 +300,44 @@ macro_rules! run_recovery {
 // Engine
 // ---------------------------------------------------------------------------
 
+/// Permission choices the user can change in the dashboard while a task is
+/// running. The engine re-reads them before every step, so a change applies
+/// to the very next command, not only to the next task.
+#[derive(Debug, Clone)]
+pub struct LiveSettings {
+    inner: Arc<Mutex<LiveSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSnapshot {
+    pub approval_mode: ApprovalMode,
+    pub auto_approve_terminal: bool,
+    pub allow_sign_in: bool,
+    pub allow_sign_up: bool,
+    pub allow_browsing: bool,
+}
+
+impl LiveSettings {
+    pub fn new(snapshot: LiveSnapshot) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(snapshot)),
+        }
+    }
+
+    pub fn get(&self) -> LiveSnapshot {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set(&self, snapshot: LiveSnapshot) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
+    }
+}
+
 pub struct Engine {
     pub options: EngineOptions,
-    pub brain: Arc<dyn BrainProvider>,
+    brain: Mutex<Arc<dyn BrainProvider>>,
+    /// Permission choices the user can change mid-task.
+    live: Mutex<Option<Arc<LiveSettings>>>,
     pub computer: Arc<dyn AgentComputer>,
     pub files: FileAdapter,
     state: Mutex<EngineSnapshot>,
@@ -396,7 +431,8 @@ impl Engine {
         let (events, _) = broadcast::channel(512);
         Self {
             options,
-            brain,
+            brain: Mutex::new(brain),
+            live: Mutex::new(None),
             computer,
             files,
             state: Mutex::new(snapshot),
@@ -556,6 +592,43 @@ impl Engine {
     /// The dashboard lends the saved sign-ins.
     pub fn set_vault(&mut self, vault: crate::signin::SharedVault) {
         self.vault = Some(vault);
+    }
+
+    /// Permission choices the user can change mid-task (see `LiveSettings`).
+    pub fn set_live(&self, live: Arc<LiveSettings>) {
+        *self.live.lock().unwrap_or_else(|p| p.into_inner()) = Some(live);
+    }
+
+    fn live_snapshot(&self) -> Option<LiveSnapshot> {
+        self.live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|live| live.get())
+    }
+
+    fn allow_sign_in(&self) -> bool {
+        self.live_snapshot()
+            .map(|flags| flags.allow_sign_in)
+            .unwrap_or(self.options.allow_sign_in)
+    }
+
+    fn allow_sign_up(&self) -> bool {
+        self.live_snapshot()
+            .map(|flags| flags.allow_sign_up)
+            .unwrap_or(self.options.allow_sign_up)
+    }
+
+    /// The brain right now. Mid-task the user can point Teachflow at another
+    /// chat, and the next question goes there.
+    fn current_brain(&self) -> Arc<dyn BrainProvider> {
+        self.brain.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn swap_brain(&self, brain: Arc<dyn BrainProvider>) {
+        let name = brain.name().to_string();
+        *self.brain.lock().unwrap_or_else(|p| p.into_inner()) = brain;
+        self.with_state(|s| s.brain_name = name);
     }
 
     /// The user answered the sign-in card.
@@ -778,7 +851,7 @@ impl Engine {
             if signin::hand_reason(&seen, form).is_none() && !sign_up {
                 let plan = world.permissions.sign_in_for(&origin).cloned();
                 let wanted = plan.as_ref().and_then(|p| p.login_id.clone());
-                let automatic = self.options.allow_sign_in && world.permissions.approval_mode == ApprovalMode::Automatic;
+                let automatic = self.allow_sign_in() && world.permissions.approval_mode == ApprovalMode::Automatic;
                 let sign_in = match wanted {
                     Some(id) => vault.lock().unwrap_or_else(|p| p.into_inner()).get(&id),
                     None if plan.is_some() => signin::first_saved(vault, &origin),
@@ -833,7 +906,7 @@ impl Engine {
                 &seen.url,
                 why,
                 &saved,
-                self.options.allow_sign_up && self.vault.is_some(),
+                self.allow_sign_up() && self.vault.is_some(),
             );
             self.push_timeline(
                 cycle,
@@ -896,7 +969,7 @@ impl Engine {
                 _ => {
                     if let Some(vault) = &self.vault {
                         report = Some(
-                            signin::carry_out(vault, &self.computer, &tab_id, &seen.url, &answer, self.options.allow_sign_up).await,
+                            signin::carry_out(vault, &self.computer, &tab_id, &seen.url, &answer, self.allow_sign_up()).await,
                         );
                         if answer.choice == "use_saved" && !answer.login_id.is_empty() {
                             used_login = Some(answer.login_id.clone());
@@ -1513,7 +1586,8 @@ impl Engine {
 
     /// Make sure the brain can answer, asking the user for a sign-in if needed.
     async fn ensure_brain_ready(&self, cycle: u32) -> Result<Gate, BrainError> {
-        match self.until_stopped(self.brain.readiness()).await {
+        let brain = self.current_brain();
+        match self.until_stopped(brain.readiness()).await {
             None => Ok(Gate::Stop),
             Some(Err(err)) => Err(err),
             Some(Ok(BrainReadiness::Ready)) => Ok(Gate::Runnable),
@@ -1568,7 +1642,7 @@ impl Engine {
                     .take()
                     .is_some();
                 if answered && handoff.optional {
-                    self.brain.accept_as_is();
+                    self.current_brain().accept_as_is();
                 }
                 if answered && !handoff.kind.resolves_itself() {
                     break BrainReadiness::Ready;
@@ -1577,7 +1651,8 @@ impl Engine {
                 if !answered && !(handoff.kind.resolves_itself() && polls % 10 == 0) {
                     continue;
                 }
-                match self.brain.readiness().await {
+                let brain = self.current_brain();
+                match brain.readiness().await {
                     Ok(BrainReadiness::Ready) => break BrainReadiness::Ready,
                     // Ask again only if the user thought they were done, or if
                     // the page now wants something else.
@@ -2291,7 +2366,8 @@ impl Engine {
             let mut attempts = 0;
             let analyzed = loop {
                 attempts += 1;
-                let work = self.brain.analyze(&raw_goal, &baseline, &analysis_prompt);
+                let brain = self.current_brain();
+                let work = brain.analyze(&raw_goal, &baseline, &analysis_prompt);
                 let gate = match self.until_stopped(work).await {
                     None => Ok(Gate::Stop),
                     Some(Err(BrainError::NeedsUser(handoff))) if attempts < 4 => {
@@ -2604,7 +2680,7 @@ impl Engine {
                 "Execution started",
                 format!(
                     "Brain: {} | approval mode: {:?} | publication budget: {}",
-                    self.brain.name(),
+                    self.current_brain().name(),
                     self.options.approval_mode,
                     self.options.publication_budget
                 ),
@@ -2632,6 +2708,14 @@ impl Engine {
             cycle += 1;
             world.cycle = cycle;
             self.with_state(|s| s.cycle = cycle);
+
+            // The user may have changed permissions since the last step.
+            if let Some(flags) = self.live_snapshot() {
+                world.permissions.approval_mode = flags.approval_mode;
+                world.permissions.auto_approve_terminal = flags.auto_approve_terminal;
+                world.permissions.allow_sign_in = flags.allow_sign_in;
+                world.permissions.allow_browsing = flags.allow_browsing;
+            }
 
             match self.gate().await {
                 Gate::Stop => {
@@ -2980,7 +3064,8 @@ impl Engine {
                 },
             );
             let _turn_nonce = self.new_turn_nonce();
-            let answer = match self.until_stopped(self.brain.decide(&prompt, &world)).await {
+            let brain = self.current_brain();
+            let answer = match self.until_stopped(brain.decide(&prompt, &world)).await {
                 Some(answer) => answer,
                 None => {
                     terminal = Some(EnginePhase::Stopped);
