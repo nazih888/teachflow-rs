@@ -76,8 +76,10 @@ jobs:
         run: bash scripts/ci-run.sh build cargo build --release --locked -p teachflow-desktop -p teachflow-app
       - name: Pack
         run: |
-          mkdir teachflow
+          mkdir -p teachflow/icons
           cp target/release/teachflow-desktop target/release/teachflow README.md docs/ARCHITECTURE.md teachflow/
+          cp crates/teachflow-desktop/icons/icon-*.png teachflow/icons/
+          cp scripts/install-downloaded.sh teachflow/
           strip teachflow/teachflow-desktop teachflow/teachflow
           tar czf teachflow-linux-x64.tar.gz teachflow
       - uses: actions/upload-artifact@v4
@@ -100,9 +102,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap xvfb
-      - name: Unpack and open the window
+      - name: Install it like a user would
         run: |
           tar xzf teachflow-linux-x64.tar.gz
+          cd teachflow
+          HOME="$RUNNER_TEMP/home" bash install-downloaded.sh
+          test -x "$RUNNER_TEMP/home/.local/bin/teachflow-desktop"
+          test -x "$RUNNER_TEMP/home/.local/bin/teachflow"
+          test -f "$RUNNER_TEMP/home/.local/share/applications/teachflow.desktop"
+      - name: Unpack and open the window
+        run: |
           cd teachflow
           timeout 60 xvfb-run -a ./teachflow-desktop --smoke-test --workspace "$RUNNER_TEMP/desktop"
       - name: Check the command line
