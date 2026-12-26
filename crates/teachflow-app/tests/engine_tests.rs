@@ -470,8 +470,8 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
     let snap = wait_terminal(&engine).await;
     assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
     let ks = kinds(&snap);
-    assert!(ks.contains(&"handoff"));
-    assert!(ks.contains(&"blocker_resolved"));
+    assert!(ks.contains(&"sign_in_requested"), "timeline:\n{}", timeline_dump(&snap));
+    assert!(ks.contains(&"sign_in_failed"));
     assert!(ks.contains(&"ask_user"));
     assert!(ks.contains(&"user_reply"));
     let world = snap.world.as_ref().unwrap();

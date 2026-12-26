@@ -1725,18 +1725,19 @@ mod tests {
 
     #[test]
     fn opening_an_unknown_site_is_free_in_automatic_and_asked_in_review() {
-        let (mut world, ws) = setup("Research");
+        let (world, ws) = setup("Research");
         let open = |url: &str| ComputerAction::OpenTab { url: url.into(), name: None };
         // Unknown sites open freely while browsing is allowed.
         assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
-        // A site the user named is known in any mode.
-        world.permissions.trusted_origins.push("https://other.example".into());
+        // Review mode gates opening a tab at all, known site or not.
         let mut review = world.clone();
         review.permissions.approval_mode = ApprovalMode::Review;
-        assert!(check_action(&open("https://other.example/a"), &review.permissions, &review, &ws, "").is_allow());
-        // Any other new site still asks in review mode, the brain's included.
+        assert!(needs_approval(check_action(&open("https://other.example/a"), &review.permissions, &review, &ws, "")));
         assert!(needs_approval(check_action(&open("https://chat.example/"), &review.permissions, &review, &ws, "")));
-        assert!(needs_approval(check_action(&open("https://new.example/"), &review.permissions, &review, &ws, "")));
+        // With browsing turned off, even Automatic asks about a new site.
+        let mut no_browse = world.clone();
+        no_browse.permissions.allow_browsing = false;
+        assert!(needs_approval(check_action(&open("https://new.example/"), &no_browse.permissions, &no_browse, &ws, "")));
     }
 
     #[test]
