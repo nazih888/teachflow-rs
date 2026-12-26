@@ -1621,11 +1621,23 @@ mod tests {
     }
 
     #[test]
-    fn new_origin_requires_approval_and_bad_scheme_denied() {
+    fn new_origin_browsing_is_free_in_automatic_and_asked_in_review() {
         let (world, ws) = setup("Research");
         let nav = ComputerAction::Navigate { tab_id: "tab1".into(), url: "https://other.example/page".into() };
+        // Opening sites is ordinary work while browsing is allowed.
+        assert!(check_action(&nav, &world.permissions, &world, &ws, "Open source").is_allow());
+        // Asking first still approves a new site, and so does turning
+        // browsing off.
+        let mut review = world.clone();
+        review.permissions.approval_mode = ApprovalMode::Review;
         assert!(matches!(
-            check_action(&nav, &world.permissions, &world, &ws, "Open source"),
+            check_action(&nav, &review.permissions, &review, &ws, "Open source"),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        let mut no_browse = world.clone();
+        no_browse.permissions.allow_browsing = false;
+        assert!(matches!(
+            check_action(&nav, &no_browse.permissions, &no_browse, &ws, "Open source"),
             PolicyDecision::RequireApproval { .. }
         ));
         let same = ComputerAction::Navigate { tab_id: "tab1".into(), url: "https://shop.example/next".into() };
@@ -1712,16 +1724,20 @@ mod tests {
     }
 
     #[test]
-    fn opening_an_unknown_site_needs_approval_once() {
+    fn opening_an_unknown_site_is_free_in_automatic_and_asked_in_review() {
         let (mut world, ws) = setup("Research");
         let open = |url: &str| ComputerAction::OpenTab { url: url.into(), name: None };
-        assert!(needs_approval(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "")));
+        // Unknown sites open freely while browsing is allowed.
+        assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
+        // Asking first approves a new site, the brain's included.
+        let mut review = world.clone();
+        review.permissions.approval_mode = ApprovalMode::Review;
+        assert!(needs_approval(check_action(&open("https://other.example/a"), &review.permissions, &review, &ws, "")));
+        assert!(needs_approval(check_action(&open("https://chat.example/"), &review.permissions, &review, &ws, "")));
         // The site of an authorized tab, or one the user named, is known.
-        assert!(check_action(&open("https://shop.example/b"), &world.permissions, &world, &ws, "").is_allow());
+        assert!(check_action(&open("https://shop.example/b"), &review.permissions, &review, &ws, "").is_allow());
         world.permissions.trusted_origins.push("https://other.example".into());
         assert!(check_action(&open("https://other.example/a"), &world.permissions, &world, &ws, "").is_allow());
-        // The brain's tab does not make its site a known one.
-        assert!(needs_approval(check_action(&open("https://chat.example/"), &world.permissions, &world, &ws, "")));
     }
 
     #[test]
@@ -1744,16 +1760,24 @@ mod tests {
     }
 
     #[test]
-    fn unrecognised_form_submits_need_approval_but_searches_do_not() {
-        let mut send = el("e1", "button", "Continue", false);
+    fn unrecognised_form_submits_need_approval_but_searches_and_signins_do_not() {
+        let mut send = el("e1", "button", "Apply", false);
         send.context = Some(SUBMITS_FORM_MARK.into());
         let mut search = el("e2", "button", "Search", false);
         search.context = Some(SUBMITS_FORM_MARK.into());
-        let (world, ws) = with_obs("Find a laptop", vec![send, search, el("e3", "button", "Next page", false)]);
+        let mut login = el("e4", "button", "Log in", false);
+        login.context = Some(SUBMITS_FORM_MARK.into());
+        let mut cont = el("e5", "button", "Continue", false);
+        cont.context = Some(SUBMITS_FORM_MARK.into());
+        let (world, ws) = with_obs("Find a laptop", vec![send, search, el("e3", "button", "Next page", false), login, cont]);
         let click = |id: &str| ComputerAction::Click { tab_id: "tab1".into(), ref_id: id.into() };
         assert!(needs_approval(check_action(&click("e1"), &world.permissions, &world, &ws, "Go on")));
         assert!(check_action(&click("e2"), &world.permissions, &world, &ws, "Go on").is_allow());
         assert!(check_action(&click("e3"), &world.permissions, &world, &ws, "Go on").is_allow());
+        // Sending a login form is part of signing in; the sign-in card is
+        // the approval, not every click.
+        assert!(check_action(&click("e4"), &world.permissions, &world, &ws, "Go on").is_allow());
+        assert!(check_action(&click("e5"), &world.permissions, &world, &ws, "Go on").is_allow());
     }
 
     #[test]

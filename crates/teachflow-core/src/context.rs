@@ -766,7 +766,21 @@ impl ContextManager {
                 return full;
             }
         }
-        truncate_chars(&full, self.max_chars)
+        // Nothing fits: keep the beginning, the objective itself, and the
+        // closing instructions, so the task is never lost in the shrink.
+        let objective = truncate_chars(
+            &format!("## CURRENT OBJECTIVE\n{}\n", world.spec.objective),
+            (self.max_chars / 5).max(80),
+        );
+        let tail = match full.rfind("\n## NEXT TURN") {
+            Some(at) => truncate_chars(&full[at..], (self.max_chars / 5).max(80)),
+            None => String::new(),
+        };
+        let head_budget = self
+            .max_chars
+            .saturating_sub(objective.chars().count() + tail.chars().count() + 16);
+        let head = truncate_chars(&full, head_budget.max(1));
+        truncate_chars(&format!("{head}\n\u{2026}\n{objective}\n\u{2026}\n{tail}"), self.max_chars)
     }
 
     pub fn build_clarification_prompt(&self, world: &WorldState, questions: &[String]) -> String {
