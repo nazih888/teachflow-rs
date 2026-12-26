@@ -484,7 +484,7 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
     assert!(world
         .feedback
         .iter()
-        .any(|f| f.contains("I signed in")));
+        .any(|f| f.contains("Price matters most")));
 }
 
 // ---------------------------------------------------------------------------
