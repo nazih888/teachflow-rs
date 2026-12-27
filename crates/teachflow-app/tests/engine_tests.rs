@@ -405,11 +405,11 @@ async fn denied_approval_blocks_the_action() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Human handoff: blocker + AskUser pause and resume
+// 5. Human handoff: the sign-in card asks; AskUser auto-continues in Automatic
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn blocker_and_ask_user_handoffs_pause_and_resume() {
+async fn blocker_opens_sign_in_card_and_ask_user_auto_continues() {
     let analysis = mock_analysis(GOAL);
     let blocker_decision = BrainDecision {
         state_assessment: "The shop requires signing in.".into(),
@@ -448,40 +448,23 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
         .answer_prompt(&prompt.id, "skip", snap.turn_nonce.as_deref())
         .expect("handoff answer accepted");
 
-    // Handoff 2: the brain asks a question (wait for the *new* prompt, not the
-    // stale snapshot from the first handoff).
-    let snap = wait_until(&engine, "ask_user prompt", |s| {
-        s.phase == EnginePhase::WaitingForUser
-            && s.pending_prompt
-                .as_ref()
-                .map(|p| p.reason == "ask_user:user_choice")
-                .unwrap_or(false)
-    })
-    .await;
-    let prompt = snap.pending_prompt.clone().unwrap();
-    assert_eq!(prompt.reason, "ask_user:user_choice");
-    assert!(prompt.message.contains("price or panel size"));
-    // Wrong prompt id is rejected.
-    assert!(engine.answer_prompt("q-wrong", "x", snap.turn_nonce.as_deref()).is_err());
-    engine
-        .answer_prompt(&prompt.id, "Price matters most", snap.turn_nonce.as_deref())
-        .expect("ask_user answer accepted");
-
+    // Handoff 2: in Automatic mode the brain's question is answered by
+    // continuing — no waiting card, and no user words to thread through.
     let snap = wait_terminal(&engine).await;
     assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
     let ks = kinds(&snap);
     assert!(ks.contains(&"sign_in_requested"), "timeline:\n{}", timeline_dump(&snap));
     assert!(ks.contains(&"sign_in_failed"));
     assert!(ks.contains(&"ask_user"));
-    assert!(ks.contains(&"user_reply"));
+    assert!(ks.contains(&"auto_continue"), "timeline:\n{}", timeline_dump(&snap));
     let world = snap.world.as_ref().unwrap();
     assert!(world.open_blockers().is_empty(), "blocker should be resolved");
-    assert!(world
+    assert!(!world
         .spec
         .preferences
         .iter()
         .any(|p| p.contains("Price matters most")));
-    assert!(world
+    assert!(!world
         .feedback
         .iter()
         .any(|f| f.contains("Price matters most")));
@@ -492,7 +475,7 @@ async fn blocker_and_ask_user_handoffs_pause_and_resume() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn repeated_failing_action_escalates_to_ask_user() {
+async fn repeated_failing_action_escalates_and_continues_in_automatic() {
     let analysis = mock_analysis(GOAL);
     let mut failing_click = decision(
         ComputerAction::Click {
@@ -516,29 +499,23 @@ async fn repeated_failing_action_escalates_to_ask_user() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), Arc::new(brain), shop_tab);
 
-    let (snap, prompt) = wait_prompt(&engine).await;
-    assert_eq!(prompt.reason, "recovery:ask_user", "message: {}", prompt.message);
-    assert!(prompt.message.contains("guidance"));
-    let before = kinds(&snap);
-    assert!(before.contains(&"recovery"), "timeline:\n{}", timeline_dump(&snap));
-    assert!(before.contains(&"recovery_ask_user"));
+    // Automatic mode: the escalation question is answered by continuing,
+    // so the run finishes the script without ever waiting for the user.
+    let snap = wait_terminal(&engine).await;
+    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    let ks = kinds(&snap);
+    assert!(ks.contains(&"recovery"), "timeline:\n{}", timeline_dump(&snap));
+    assert!(ks.contains(&"recovery_ask_user"), "timeline:\n{}", timeline_dump(&snap));
+    assert!(ks.contains(&"auto_continue"), "timeline:\n{}", timeline_dump(&snap));
     let failed_verifications = snap
         .timeline
         .iter()
         .filter(|e| e.kind == "verification" && e.data["reached"] == false)
         .count();
     assert!(failed_verifications >= 3, "expected repeated failed verifications");
-    let actions_before = snap.timeline.iter().filter(|e| e.kind == "action").count();
-    assert_eq!(actions_before, 6, "six clicks should have been attempted before escalation");
-
-    engine
-        .answer_prompt(&prompt.id, "Stop clicking; the URL will not change", snap.turn_nonce.as_deref())
-        .expect("guidance accepted");
-    let snap = wait_terminal(&engine).await;
-    assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
-    let actions_after = snap.timeline.iter().filter(|e| e.kind == "action").count();
-    assert_eq!(actions_after, 6, "no extra click after escalation");
-    assert!(snap
+    let actions = snap.timeline.iter().filter(|e| e.kind == "action").count();
+    assert_eq!(actions, 6, "six clicks, then the scripted finish");
+    assert!(!snap
         .world
         .as_ref()
         .unwrap()
@@ -922,15 +899,25 @@ async fn the_task_continues_by_itself_after_the_sign_in() {
 }
 
 #[tokio::test]
-async fn an_optional_sign_in_can_be_skipped_and_waiting_can_be_stopped() {
+async fn an_optional_sign_in_continues_by_itself_in_automatic() {
+    // Automatic mode never asks about an optional sign-in: the task
+    // continues as a guest right away, with no waiting card.
     let brain = SignInBrain::new(true);
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), brain, shop_tab);
-    let (snap, prompt) = wait_prompt(&engine).await;
-    assert_eq!(prompt.reason, "brain:sign_in_optional");
-    engine.answer_prompt(&prompt.id, "", snap.turn_nonce.as_deref()).unwrap();
     let snap = wait_terminal(&engine).await;
     assert_eq!(snap.phase, EnginePhase::Completed, "timeline:\n{}", timeline_dump(&snap));
+    assert!(snap.pending_prompt.is_none());
+    let ready = snap
+        .timeline
+        .iter()
+        .find(|e| e.kind == "brain_ready")
+        .expect("brain_ready event");
+    assert!(
+        ready.detail.contains("without signing in"),
+        "timeline:\n{}",
+        timeline_dump(&snap)
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let (engine, _mock) = spawn_engine(dir.path(), base_options(GOAL), SignInBrain::new(false), shop_tab);
