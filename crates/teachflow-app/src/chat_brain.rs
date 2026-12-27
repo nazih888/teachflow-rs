@@ -917,6 +917,10 @@ impl BrainProvider for ChatBrain {
         &self.name
     }
 
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        self.send_and_read(prompt).await
+    }
+
     async fn analyze(
         &self,
         _raw_goal: &str,

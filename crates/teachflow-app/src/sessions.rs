@@ -381,6 +381,9 @@ pub struct Preferences {
     pub custom_sites: Vec<String>,
     /// `midnight` (the default), `daylight` or `desert`.
     pub theme: Option<String>,
+    /// Advisor mode: the chat answers one best-plan question first, then
+    /// the saved API/local model (or the chat itself) executes its steps.
+    pub advisor_first: Option<bool>,
 }
 
 impl Preferences {

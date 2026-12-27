@@ -1348,6 +1348,8 @@ function settingsDialog() {
   const themeSel = el('select', null, ...['midnight', 'daylight', 'desert'].map((v) => el('option', { value: v }, t('theme_' + v))));
   themeSel.value = S.settings.theme || 'midnight';
   themeSel.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { theme: themeSel.value }); applyTheme(); });
+  const advisorFirst = el('input', { type: 'checkbox', checked: !!S.settings.advisor_first });
+  advisorFirst.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { advisor_first: advisorFirst.checked }); });
   dialog.replaceChildren(
     el('h2', null, t('settings')),
     el('label', null, t('language'), language),
@@ -1370,6 +1372,7 @@ function settingsDialog() {
       button(t('api_network_mesh'), () => { base.value = 'http://localhost:9337/v1'; name.value = ''; }),
       button(t('api_network_lan'), () => { base.value = 'http://192.168.1.100:8080/v1'; name.value = ''; })),
     el('p.muted', null, t('api_tip')),
+    el('label.check', null, advisorFirst, ' ' + t('advisor_first')),
     el('label', null, t('base_url'), base), el('label', null, t('model'), name), el('label', null, t('api_key'), secret),
     el('h3', null, t('computer_use')), el('p.muted', null, t('browsing_free')),
     el('label.check', null, allowIn, ' ' + t('allow_sign_in')),

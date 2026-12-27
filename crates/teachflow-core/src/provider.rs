@@ -88,6 +88,15 @@ pub trait BrainProvider: Send + Sync {
         Ok(BrainReadiness::Ready)
     }
 
+    /// Ask a plain-text question and get a plain-text answer (advisor mode:
+    /// a chat gives its best plan once, in normal words, instead of the
+    /// structured task protocol). Default: unsupported.
+    async fn ask_text(&self, _prompt: &str) -> Result<String, BrainError> {
+        Err(BrainError::NotConfigured(
+            "this brain cannot answer plain-text questions".into(),
+        ))
+    }
+
     /// The user chose to continue without completing an optional handoff.
     fn accept_as_is(&self) {}
 }

@@ -9,10 +9,11 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teachflow_core::intent::baseline_plan;
 use teachflow_core::protocol;
-use teachflow_core::provider::{BrainError, BrainProvider};
+use teachflow_core::provider::{BrainError, BrainProvider, BrainReadiness};
 use teachflow_core::types::*;
 
 // ---------------------------------------------------------------------------
@@ -312,6 +313,10 @@ impl BrainProvider for HttpBrain {
         &self.name
     }
 
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        self.complete(prompt).await
+    }
+
     async fn analyze(
         &self,
         _raw_goal: &str,
@@ -324,6 +329,99 @@ impl BrainProvider for HttpBrain {
     async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
         self.ask_json(prompt, |text| protocol::parse_decision(text, world))
             .await
+    }
+}
+
+
+/// Advisor + executor pair (advisor mode).
+///
+/// The advisor — typically a web chat — is asked **one** plain-text
+/// question: the user's goal in normal words, "what is the best way to do
+/// this?", answered with step-by-step advice. That advice is then fed to
+/// the executor (a local/API model, or the same chat) which analyses and
+/// decides every step, following the plan. The chat therefore sees a
+/// single consultation instead of the whole task dump and the step-by-step
+/// JSON protocol, and when the executor is a local model the task details
+/// stay on this machine. If the advisor cannot answer in plain text,
+/// execution simply proceeds without advice.
+pub struct CompositeBrain {
+    advisor: Arc<dyn BrainProvider>,
+    executor: Arc<dyn BrainProvider>,
+    advice: Mutex<Option<String>>,
+    name: String,
+}
+
+impl CompositeBrain {
+    pub fn new(advisor: Arc<dyn BrainProvider>, executor: Arc<dyn BrainProvider>) -> Self {
+        let name = format!("advisor:{}+run:{}", advisor.name(), executor.name());
+        Self {
+            advisor,
+            executor,
+            advice: Mutex::new(None),
+            name,
+        }
+    }
+
+    /// The advisor's plan, once asked.
+    pub fn advice(&self) -> Option<String> {
+        self.advice.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl BrainProvider for CompositeBrain {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn analyze(
+        &self,
+        raw_goal: &str,
+        baseline: &TaskSpec,
+        prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        let question = format!(
+            "I need to get something done using a web browser and computer tools. The goal is:\n\n{raw_goal}\n\nWhat is the best way to do it? Give me a practical step-by-step plan: each step in order, which websites or tools to use, what to look for or check at each step, and any pitfalls to avoid. Plain text, concise — no JSON."
+        );
+        let advice = self
+            .advisor
+            .ask_text(&question)
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let prompt = match &advice {
+            Some(text) => format!(
+                "{prompt}\n\n---\nAn advisor was asked for the best approach to this goal and suggested the plan below. Adapt these steps into your structured plan wherever they fit; keep every required field and the JSON format exactly as specified above.\n\nAdvisor plan:\n{text}"
+            ),
+            None => prompt.to_string(),
+        };
+        *self.advice.lock().unwrap_or_else(|p| p.into_inner()) = advice;
+        self.executor.analyze(raw_goal, baseline, &prompt).await
+    }
+
+    async fn decide(
+        &self,
+        prompt: &str,
+        world: &WorldState,
+    ) -> Result<BrainDecision, BrainError> {
+        match self.advice() {
+            Some(text) if !text.trim().is_empty() => {
+                let guided = format!(
+                    "Follow the advisor plan below where it fits what the page/screen actually shows; if reality differs, adapt rather than forcing a step.\n\nAdvisor plan:\n{text}\n\n---\n{prompt}"
+                );
+                self.executor.decide(&guided, world).await
+            }
+            _ => self.executor.decide(prompt, world).await,
+        }
+    }
+
+    async fn readiness(&self) -> Result<BrainReadiness, BrainError> {
+        self.executor.readiness().await
+    }
+
+    fn accept_as_is(&self) {
+        self.advisor.accept_as_is();
+        self.executor.accept_as_is();
     }
 }
 
@@ -748,6 +846,112 @@ mod tests {
         assert!(local_model_advice(12.0).contains("7B"));
         assert!(local_model_advice(32.0).contains("MoE"));
         assert!(local_model_advice(0.0).contains("RAM unknown"));
+    }
+
+    struct StubAdvisor {
+        advice: String,
+    }
+
+    #[async_trait::async_trait]
+    impl BrainProvider for StubAdvisor {
+        fn name(&self) -> &str {
+            "stub-advisor"
+        }
+        async fn analyze(
+            &self,
+            _goal: &str,
+            _baseline: &TaskSpec,
+            _prompt: &str,
+        ) -> Result<GoalAnalysis, BrainError> {
+            Err(BrainError::NotConfigured("advisor analyze unused".into()))
+        }
+        async fn decide(
+            &self,
+            _prompt: &str,
+            _world: &WorldState,
+        ) -> Result<BrainDecision, BrainError> {
+            Err(BrainError::NotConfigured("advisor decide unused".into()))
+        }
+        async fn ask_text(&self, _prompt: &str) -> Result<String, BrainError> {
+            Ok(self.advice.clone())
+        }
+    }
+
+    struct CapturingExecutor {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BrainProvider for CapturingExecutor {
+        fn name(&self) -> &str {
+            "stub-executor"
+        }
+        async fn analyze(
+            &self,
+            _goal: &str,
+            _baseline: &TaskSpec,
+            prompt: &str,
+        ) -> Result<GoalAnalysis, BrainError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("analyze:{prompt}"));
+            Err(BrainError::NotConfigured("stop".into()))
+        }
+        async fn decide(
+            &self,
+            prompt: &str,
+            _world: &WorldState,
+        ) -> Result<BrainDecision, BrainError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("decide:{prompt}"));
+            Err(BrainError::NotConfigured("stop".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_asks_advisor_once_and_feeds_the_plan_to_the_executor() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let brain = CompositeBrain::new(
+            Arc::new(StubAdvisor {
+                advice: "1. Open the shop site\n2. Search by price".into(),
+            }),
+            Arc::new(CapturingExecutor { seen: seen.clone() }),
+        );
+        let baseline = baseline_spec("Find a monitor");
+        let _ = brain
+            .analyze("Find a monitor under $300", &baseline, "ANALYZE PROMPT")
+            .await;
+        assert_eq!(
+            brain.advice().as_deref(),
+            Some("1. Open the shop site\n2. Search by price")
+        );
+        let world = WorldState::new(
+            "t",
+            "g",
+            baseline,
+            GoalGraph::default(),
+            PermissionState::default(),
+        );
+        let _ = brain.decide("DECIDE PROMPT", &world).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].starts_with("analyze:")
+                && seen[0].contains("ANALYZE PROMPT")
+                && seen[0].contains("Open the shop site"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("decide:")
+                && seen[1].contains("DECIDE PROMPT")
+                && seen[1].contains("Search by price"),
+            "{}",
+            seen[1]
+        );
     }
 
     #[tokio::test]

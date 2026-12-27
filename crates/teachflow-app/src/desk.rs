@@ -263,6 +263,7 @@ impl Desk {
                 .theme
                 .clone()
                 .unwrap_or_else(|| "midnight".to_string()),
+            "advisor_first": settings.saved.advisor_first.unwrap_or(false),
             "skills": crate::skills::summary(&self.home),
             "vault_key": vault_key,
             "vault_problem": vault_problem,
@@ -323,6 +324,7 @@ impl Desk {
                 max_tokens: self.defaults.brain.max_tokens,
                 chat_url: String::new(),
                 chat_timeout_secs: self.defaults.brain.chat_timeout_secs,
+                advisor: false,
             };
             let engine = self.active().as_ref().and_then(|a| a.engine.clone());
             if let Some(engine) = engine {
@@ -353,6 +355,7 @@ impl Desk {
         work_scope: Option<String>,
         allow_sign_in: Option<bool>,
         allow_sign_up: Option<bool>,
+        advisor_first: Option<bool>,
     ) {
         let mut settings = self.settings();
         settings.saved.approval_mode = mode.or(settings.saved.approval_mode);
@@ -362,6 +365,7 @@ impl Desk {
         }
         settings.saved.allow_sign_in = allow_sign_in.or(settings.saved.allow_sign_in);
         settings.saved.allow_sign_up = allow_sign_up.or(settings.saved.allow_sign_up);
+        settings.saved.advisor_first = advisor_first.or(settings.saved.advisor_first);
         settings.saved.save(&self.home);
         self.live.set(LiveSnapshot {
             approval_mode: settings
@@ -733,6 +737,22 @@ impl Desk {
             }
             options.allow_sign_in = settings.saved.allow_sign_in.unwrap_or(options.allow_sign_in);
             options.allow_sign_up = settings.saved.allow_sign_up.unwrap_or(options.allow_sign_up);
+            brain.advisor = settings.saved.advisor_first.unwrap_or(false);
+            if brain.advisor {
+                // Advisor mode: when this task's brain is a chat, the chat is
+                // only the advisor (one best-plan question). If an API/local
+                // model is saved in Settings it becomes the executor that
+                // applies the plan; the chat stays lent (`chat` above) so
+                // the borrowing runtime can pair the two.
+                if let (ModelChoice::Chat { .. }, Some(ModelChoice::Http { base_url, model })) =
+                    (&start.model, &settings.saved.model)
+                {
+                    brain.kind = BrainProviderKind::Http;
+                    brain.base_url.clone_from(base_url);
+                    brain.model.clone_from(model);
+                    brain.api_key = settings.key_for(base_url);
+                }
+            }
         }
         if options.home.is_none() {
             options.home = Some(self.home.clone());

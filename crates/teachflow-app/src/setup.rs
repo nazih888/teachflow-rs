@@ -66,6 +66,10 @@ pub struct BrainSettings {
     pub max_tokens: u32,
     pub chat_url: String,
     pub chat_timeout_secs: u64,
+    /// Advisor mode: a chat brain answers one best-plan question first
+    /// (see `CompositeBrain`); this brain then executes its steps.
+    #[serde(default)]
+    pub advisor: bool,
 }
 
 impl Default for BrainSettings {
@@ -79,6 +83,7 @@ impl Default for BrainSettings {
             max_tokens: 2400,
             chat_url: DEFAULT_CHAT_URL.to_string(),
             chat_timeout_secs: 300,
+            advisor: false,
         }
     }
 }
@@ -95,6 +100,7 @@ impl BrainSettings {
             "max_tokens": self.max_tokens,
             "chat_url": self.chat_url,
             "chat_timeout_secs": self.chat_timeout_secs,
+            "advisor": self.advisor,
         })
     }
 }
@@ -150,10 +156,19 @@ pub fn build_borrowing_runtime(req: RuntimeRequest, borrowed: Borrowed) -> anyho
         .map_err(|e| anyhow!("cannot use the folder {}: {e}", req.workspace.display()))?;
     let mut options = req.options;
     let brain: Arc<dyn BrainProvider> = match (req.brain.kind, borrowed.chat) {
+        (BrainProviderKind::Http, Some(chat)) if req.brain.advisor => {
+            options.brain_tab_id = Some(chat.tab_id().to_string());
+            let executor = build_http_brain(&req.brain)?;
+            Arc::new(crate::brain::CompositeBrain::new(chat, executor))
+        }
         (BrainProviderKind::Http, _) => build_http_brain(&req.brain)?,
         (BrainProviderKind::Chat, Some(chat)) => {
             options.brain_tab_id = Some(chat.tab_id().to_string());
-            chat
+            if req.brain.advisor {
+                Arc::new(crate::brain::CompositeBrain::new(chat.clone(), chat))
+            } else {
+                chat
+            }
         }
         (BrainProviderKind::Chat, None) => return Err(anyhow!("the chat is not open")),
         (BrainProviderKind::Demo, _) => Arc::new(DemoBrain::new()),
@@ -286,7 +301,12 @@ pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> a
             };
             options.brain_tab_id = Some(brain.tab_id().to_string());
             options.brain_url_markers = brain_markers_for_url(chat_url);
-            Arc::new(brain)
+            let brain: Arc<dyn BrainProvider> = Arc::new(brain);
+            if req.brain.advisor {
+                Arc::new(crate::brain::CompositeBrain::new(brain.clone(), brain))
+            } else {
+                brain
+            }
         }
     };
 
