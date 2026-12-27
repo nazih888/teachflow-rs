@@ -35,16 +35,38 @@ fn clip(text: &str, max: usize) -> String {
 ///  - if any path segment is a version segment (`v1`, `v1beta`, `v2`, ...),
 ///    append `/chat/completions`;
 ///  - otherwise append `/v1/chat/completions`.
-/// A model server on this machine (Ollama, LM Studio, llama.cpp): answers
-/// may take minutes on a weak CPU, and strict JSON mode is safe to ask for.
+/// A model server on this machine or on the home network (Ollama,
+/// LM Studio, llama.cpp, an Exo/Mesh LLM cluster, a Petals-style swarm
+/// gateway): answers may take minutes on weak hardware, and strict JSON
+/// mode is safe to ask for. Private LAN ranges and Tailscale's CGNAT range
+/// count as local, so a brain spread across several old PCs gets the same
+/// long timeouts and short answers as one on this PC.
 pub fn is_local_url(base_url: &str) -> bool {
     let Ok(url) = url::Url::parse(base_url.trim()) else {
         return false;
     };
-    matches!(
-        url.host_str(),
-        Some("localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal")
-    )
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if matches!(
+        host,
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
+    ) {
+        return true;
+    }
+    if host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return matches!(a, 10 | 100) && (a == 10 || (b >= 64 && b <= 127))
+            || a == 127
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168);
+    }
+    // A bare hostname with no dot is a name on the local network
+    // (e.g. http://brainbox:8080), never a public site.
+    !host.contains('.') && !host.contains(':')
 }
 
 /// Which local model fits this much RAM? Advice text, shared by the doctor
@@ -689,6 +711,34 @@ mod tests {
         assert!(!cloud.json_mode);
         assert_eq!(cloud.temperature, 0.9);
         assert_eq!(cloud.max_tokens, 4000);
+    }
+
+    #[test]
+    fn local_hosts_include_lan_and_tailscale_ranges() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://192.168.1.50:8080/v1",
+            "http://10.0.0.5:11434/v1",
+            "http://172.16.0.9/v1",
+            "http://172.31.255.1/v1",
+            "http://100.101.2.3:52415/v1",
+            "http://brainbox.local:8080/v1",
+            "http://brainbox:8080/v1",
+        ] {
+            assert!(is_local_url(url), "{url} should be local");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.deepseek.com/v1",
+            "https://8.8.8.8/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.1.1/v1",
+            "http://100.128.0.1/v1",
+            "https://example.com/v1",
+        ] {
+            assert!(!is_local_url(url), "{url} should be cloud");
+        }
     }
 
     #[test]
