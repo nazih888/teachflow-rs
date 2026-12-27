@@ -158,6 +158,37 @@ pub fn needs_hand(form: &AuthForm, fills: &BTreeMap<String, FieldFill>) -> Optio
 
 /// Does this control belong to the login itself (log in, sign up), so that
 /// pressing it is part of a sign-in the user already approved?
+/// The provider a "Continue with X" / "Sign in with X" button belongs to,
+/// when the label names one Teachflow knows.
+pub fn provider_button_name(label: &str) -> Option<&'static str> {
+    let lower = label.to_lowercase();
+    let sign_inish = [
+        "continue", "sign in", "signin", "log in", "login", "with", "using", "باستخدام",
+        "المتابعة", "تسجيل", "دخول",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if !sign_inish {
+        return None;
+    }
+    for (word, name) in [
+        ("google", "Google"),
+        ("جوجل", "Google"),
+        ("apple", "Apple"),
+        ("آبل", "Apple"),
+        ("facebook", "Facebook"),
+        ("فيسبوك", "Facebook"),
+        ("microsoft", "Microsoft"),
+        ("مايكروسوفت", "Microsoft"),
+        ("github", "GitHub"),
+    ] {
+        if lower.contains(word) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 pub fn is_auth_control(label: &str) -> bool {
     let lower = label.to_lowercase();
     is_login_label(label)
@@ -220,6 +251,22 @@ pub fn judge_sign_in(
         return SignInOutcome::Unclear;
     }
     SignInOutcome::SignedIn
+}
+
+#[cfg(test)]
+mod provider_button_tests {
+    use super::provider_button_name;
+
+    #[test]
+    fn provider_buttons_are_named() {
+        assert_eq!(provider_button_name("Continue with Google"), Some("Google"));
+        assert_eq!(provider_button_name("Sign in with Apple"), Some("Apple"));
+        assert_eq!(provider_button_name("Log in with GitHub"), Some("GitHub"));
+        assert_eq!(provider_button_name("المتابعة باستخدام Google"), Some("Google"));
+        assert_eq!(provider_button_name("Continue with Microsoft"), Some("Microsoft"));
+        assert_eq!(provider_button_name("Sign in"), None);
+        assert_eq!(provider_button_name("Google Maps"), None);
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +343,7 @@ mod tests {
             signup_ref: None,
             login_ref: None,
             captcha: false,
+            provider_buttons: Vec::new(),
         };
         let material = SignInMaterial {
             origin: "https://x.ma".into(),
@@ -336,6 +384,7 @@ mod tests {
             signup_ref: None,
             login_ref: None,
             captcha: false,
+            provider_buttons: Vec::new(),
         };
         let material = SignInMaterial {
             origin: "https://x.ma".into(),
@@ -378,6 +427,7 @@ mod tests {
             signup_ref: None,
             login_ref: None,
             captcha: false,
+            provider_buttons: Vec::new(),
         };
         assert_eq!(judge_sign_in("https://x.ma/login", "https://x.ma/login", Some(&form), "Incorrect password"), SignInOutcome::Refused);
         form.captcha = true;

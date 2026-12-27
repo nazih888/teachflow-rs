@@ -61,6 +61,12 @@ if [ -d "$HOME/Desktop" ]; then
   gio set "$HOME/Desktop/teachflow.desktop" metadata::trusted true >/dev/null 2>&1 || true
 fi
 
+if [ -d "$HERE/skills" ]; then
+  mkdir -p "$HOME/.teachflow/skills"
+  cp -rn "$HERE/skills/" "$HOME/.teachflow/skills/" 2>/dev/null || true
+  echo "skills: $HOME/.teachflow/skills (edit them, or add your own SKILL.md folders)"
+fi
+
 echo "Teachflow installed:"
 echo "  app:      $BIN_DIR/teachflow-desktop"
 echo "  command:  teachflow (in $BIN_DIR — make sure it is on your PATH)"

@@ -941,6 +941,26 @@ pub fn detect_auth_form(tab_id: &str, url: &str, elements: &[UIElement], state: 
     let url_is_auth = ["/login", "/log-in", "/signin", "/sign-in", "/sign_in", "/signup", "/sign-up", "/sign_up", "/register", "/registration", "/session"]
         .iter()
         .any(|p| lower_url.contains(p));
+    let mut provider_buttons: Vec<teachflow_core::types::ProviderButton> = Vec::new();
+    for e in elements.iter().filter(usable) {
+        if !matches!(e.role.as_str(), "button" | "link" | "menuitem") {
+            continue;
+        }
+        let label = if e.label.trim().is_empty() { &e.text } else { &e.label };
+        if label.trim().is_empty() || label.chars().count() >= 80 {
+            continue;
+        }
+        if let Some(provider) = teachflow_core::credentials::provider_button_name(label) {
+            if !provider_buttons.iter().any(|b| b.provider == provider) {
+                provider_buttons.push(teachflow_core::types::ProviderButton {
+                    provider: provider.to_string(),
+                    ref_id: e.id.clone(),
+                });
+            }
+        }
+    }
+    let only_providers = url_is_auth && !provider_buttons.is_empty();
+
     if passwords.is_empty() {
         // A page that asks for a code or a phone number to log in.
         let code: Vec<&UIElement> = elements
@@ -952,7 +972,7 @@ pub fn detect_auth_form(tab_id: &str, url: &str, elements: &[UIElement], state: 
                 !["card", "cvv", "cvc", "cc-"].iter().any(|m| hay.contains(m))
             })
             .collect();
-        if !(url_is_auth && !code.is_empty()) {
+        if !(url_is_auth && !code.is_empty()) && !only_providers {
             return None;
         }
     }
@@ -1047,6 +1067,7 @@ pub fn detect_auth_form(tab_id: &str, url: &str, elements: &[UIElement], state: 
         signup_ref,
         login_ref,
         captcha: state.auth_challenge,
+        provider_buttons,
     })
 }
 

@@ -492,6 +492,14 @@ function drawAsk() {
     : computer ? [computerCard(computer)]
     : prompt ? [promptCard(prompt, nonce)] : [];
   box.replaceChildren(...cards);
+  // A human check needs eyes on the page: open it right away.
+  if (prompt && prompt.reason.startsWith('brain:challenge')) {
+    const chat = modelChat();
+    if (chat) openPanel('browser', { chat: chat.id });
+  }
+  if (prompt && prompt.reason.startsWith('blocker:') && prompt.reason.includes('aptcha') && agentTab()) {
+    openPanel('browser', { tab: agentTab() });
+  }
 }
 
 function approvalCard(approval, nonce) {
@@ -550,6 +558,10 @@ function signInCard(req) {
     }
     return [input, el('div.choice', null, el('label', null, input, ' ' + label), body)];
   };
+  (req.providers || []).forEach((provider) => {
+    card.append(el('div.row', null, button(t('provider_with', { provider }), () =>
+      attempt(() => api('/api/signins/answer', { request_id: req.id, choice: 'provider', login_id: provider })))));
+  });
   if (req.can_use_saved) {
     req.saved.forEach((saved, i) => {
       const body = el('div.choice-body', { 'data-login': saved.id },
@@ -1324,9 +1336,13 @@ function settingsDialog() {
   allowIn.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { allow_sign_in: allowIn.checked }); });
   const allowUp = el('input', { type: 'checkbox', checked: !!S.settings.allow_sign_up });
   allowUp.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { allow_sign_up: allowUp.checked }); });
+  const themeSel = el('select', null, ...['midnight', 'daylight', 'desert'].map((v) => el('option', { value: v }, t('theme_' + v))));
+  themeSel.value = S.settings.theme || 'midnight';
+  themeSel.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { theme: themeSel.value }); applyTheme(); });
   dialog.replaceChildren(
     el('h2', null, t('settings')),
     el('label', null, t('language'), language),
+    el('label', null, t('theme'), themeSel),
     el('p.note', null, t(S.sandboxed ? 'sandbox_yes' : 'sandbox_no')),
     el('h3', null, t('api_title')), el('p.muted', null, t('api_text')),
     el('label', null, t('base_url'), base), el('label', null, t('model'), name), el('label', null, t('api_key'), secret),
@@ -1334,6 +1350,10 @@ function settingsDialog() {
     el('label.check', null, allowIn, ' ' + t('allow_sign_in')),
     el('label.check', null, allowUp, ' ' + t('allow_sign_up')),
     el('div.row', null, button(t('signins_manage'), signInsDialog)),
+    el('h3', null, t('skills_title')), el('p.muted', null, t('skills_hint')),
+    ...((S.settings.skills || []).length
+      ? S.settings.skills.map((sk) => el('div.saved-row', null, el('span', null, sk.name), el('span.muted', null, sk.description)))
+      : [el('p.muted', null, t('skills_none'))]),
     el('div.row', null, el('span.note', { dir: 'ltr' }, 'Teachflow ' + (S.version || '')), el('span.grow'),
       button(t('use_model'), use), button(t('close'), () => dialog.close(), true)));
   if (!dialog.open) dialog.showModal();
@@ -1414,7 +1434,13 @@ function drawTop() {
   document.title = (needs ? '● ' : '') + 'Teachflow';
 }
 
+function applyTheme() {
+  const theme = (S.settings && S.settings.theme) || 'midnight';
+  document.documentElement.dataset.theme = theme === 'midnight' ? '' : theme;
+}
+
 function drawAll() {
+  applyTheme();
   drawSessions();
   drawTop();
   drawTalk();

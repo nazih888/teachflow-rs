@@ -80,6 +80,7 @@ jobs:
           cp target/release/teachflow-desktop target/release/teachflow README.md docs/ARCHITECTURE.md teachflow/
           cp crates/teachflow-desktop/icons/icon-*.png teachflow/icons/
           cp scripts/install-downloaded.sh teachflow/
+          cp -r skills teachflow/skills
           strip teachflow/teachflow-desktop teachflow/teachflow
           tar czf teachflow-linux-x64.tar.gz teachflow
       - uses: actions/upload-artifact@v4

@@ -379,6 +379,8 @@ pub struct Preferences {
     /// AI chat websites beyond the known four that the user picked as the
     /// brain at least once, so they stay in the provider list.
     pub custom_sites: Vec<String>,
+    /// `midnight` (the default), `daylight` or `desert`.
+    pub theme: Option<String>,
 }
 
 impl Preferences {

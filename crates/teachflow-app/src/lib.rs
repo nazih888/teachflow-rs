@@ -11,3 +11,5 @@ pub mod sessions;
 pub mod setup;
 pub mod signin;
 pub mod vault;
+pub mod notify;
+pub mod skills;

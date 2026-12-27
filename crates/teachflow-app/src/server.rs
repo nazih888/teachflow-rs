@@ -449,6 +449,9 @@ async fn api_permissions(State(state): State<Arc<AppState>>, Json(body): Json<Va
         body_bool(&body, "allow_sign_in"),
         body_bool(&body, "allow_sign_up"),
     );
+    if let Some(theme) = body_str(&body, "theme") {
+        state.desk.set_theme(&theme);
+    }
     Ok(Json(state.desk.settings_view()))
 }
 

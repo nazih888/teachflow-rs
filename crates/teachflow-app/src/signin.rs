@@ -44,6 +44,8 @@ pub struct SignInRequest {
     pub can_type: bool,
     pub can_use_saved: bool,
     pub saved: Vec<SavedOffer>,
+    /// Providers the page offers ("Continue with Google", …), when any.
+    pub providers: Vec<String>,
     pub default_choice: String,
     pub url: String,
 }
@@ -63,7 +65,8 @@ pub struct SavedOffer {
 #[serde(default)]
 pub struct SignInAnswer {
     pub request_id: String,
-    /// `use_saved`, `provided`, `new_account`, `by_hand`, `skip`
+    /// `use_saved`, `provided`, `new_account`, `by_hand`, `provider`, `skip`.
+    /// For `provider`, `login_id` carries the provider name (e.g. `Google`).
     pub choice: String,
     pub login_id: String,
     pub username: String,
@@ -128,6 +131,12 @@ pub fn request_for(
     } else {
         "by_hand"
     };
+    let mut providers: Vec<String> = Vec::new();
+    for button in &form.provider_buttons {
+        if !providers.contains(&button.provider) {
+            providers.push(button.provider.clone());
+        }
+    }
     SignInRequest {
         id: id.to_string(),
         origin: form.origin.clone(),
@@ -139,6 +148,7 @@ pub fn request_for(
         can_type: can_type && form.kind != AuthFormKind::SignUp,
         can_use_saved,
         saved: offers,
+        providers,
         default_choice: default_choice.to_string(),
         url: url.to_string(),
     }
@@ -433,7 +443,17 @@ pub fn note_for_agent(form: &AuthForm, saved: &[SignInView]) -> String {
         AuthFormKind::SignUp => "a sign-up form",
         AuthFormKind::Either => "a login and sign-up form",
     };
-    format!("The page shows {kind} for {site}. {has} Use sign_in and Teachflow takes care of it.")
+    let providers = if form.provider_buttons.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = form
+            .provider_buttons
+            .iter()
+            .map(|b| format!("Continue with {}", b.provider))
+            .collect();
+        format!(" The page also offers: {}.", names.join(", "))
+    };
+    format!("The page shows {kind} for {site}. {has} Use sign_in and Teachflow takes care of it.{providers}")
 }
 
 /// Is this control part of a login form? The agent may press it (the user
@@ -461,6 +481,69 @@ pub type SharedVault = Arc<std::sync::Mutex<Vault>>;
 /// Saved sign-ins for a site, as the card and the agent's note show them.
 pub fn saved_for(vault: &SharedVault, origin: &str) -> Vec<SignInView> {
     vault.lock().unwrap_or_else(|p| p.into_inner()).for_site(origin).iter().map(SignIn::view).collect()
+}
+
+/// Click a "Continue with X" button for the user, handing them to that
+/// provider's sign-in page. The next sign-in question (for the provider's
+/// own page) follows by itself, with saved logins when there are any.
+pub async fn click_provider(
+    computer: &Arc<dyn AgentComputer>,
+    tab_id: &str,
+    provider: &str,
+) -> SignInReport {
+    let fail = |outcome: &str, message: String, origin: String, url: String| SignInReport {
+        ok: false,
+        outcome: outcome.into(),
+        message,
+        origin,
+        who: None,
+        saved: false,
+        url,
+    };
+    let Some(observation) = look(computer, tab_id).await else {
+        return fail("no_page", "The page could not be read.".into(), String::new(), String::new());
+    };
+    let origin = origin_of(&observation.url);
+    let site = site_name(&origin);
+    let target = form_of(&observation, tab_id).and_then(|form| {
+        form.provider_buttons
+            .iter()
+            .find(|b| b.provider.eq_ignore_ascii_case(provider))
+            .map(|b| b.ref_id.clone())
+    });
+    let Some(ref_id) = target else {
+        return fail(
+            "provider_not_found",
+            format!("The Continue with {provider} button is not on the {site} page any more. Look at the page and try again."),
+            origin,
+            observation.url.clone(),
+        );
+    };
+    let click = ComputerAction::Click {
+        tab_id: tab_id.to_string(),
+        ref_id,
+    };
+    if computer.execute(&click).await.is_err() {
+        return fail(
+            "provider_failed",
+            format!("Teachflow could not press Continue with {provider} on {site}. The user can press it in the browser panel."),
+            origin,
+            observation.url.clone(),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let url = look(computer, tab_id).await.map(|o| o.url).unwrap_or_default();
+    SignInReport {
+        ok: true,
+        outcome: "provider_handoff".into(),
+        message: format!(
+            "Teachflow pressed Continue with {provider} on {site}. Sign in on the {provider} page that opened (a saved {provider} login fills automatically when there is one); Teachflow continues when the browser comes back."
+        ),
+        origin,
+        who: None,
+        saved: false,
+        url,
+    }
 }
 
 /// Do what the user chose in the card.
@@ -491,6 +574,7 @@ pub async fn carry_out(
             None,
             false,
         ),
+        "provider" => click_provider(computer, tab_id, &answer.login_id).await,
         "by_hand" => wait_for_hand_sign_in(computer, tab_id, &origin, || true, || false).await,
         "use_saved" => {
             let saved: Vec<SignIn> = {
@@ -659,6 +743,7 @@ mod tests {
             signup_ref: Some("e4".into()),
             login_ref: None,
             captcha: false,
+            provider_buttons: Vec::new(),
         }
     }
 

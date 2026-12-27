@@ -258,6 +258,12 @@ impl Desk {
             "keyring": settings.saved.keyring.unwrap_or(true),
             "hand_sign_ins": settings.saved.hand_sign_ins,
             "custom_sites": settings.saved.custom_sites,
+            "theme": settings
+                .saved
+                .theme
+                .clone()
+                .unwrap_or_else(|| "midnight".to_string()),
+            "skills": crate::skills::summary(&self.home),
             "vault_key": vault_key,
             "vault_problem": vault_problem,
             "screen": screen_support(),
@@ -306,6 +312,17 @@ impl Desk {
         drop(settings);
         self.emit("settings", self.settings_view());
         Ok(())
+    }
+
+    pub fn set_theme(&self, theme: &str) {
+        if !matches!(theme, "midnight" | "daylight" | "desert") {
+            return;
+        }
+        let mut settings = self.settings();
+        settings.saved.theme = Some(theme.to_string());
+        settings.saved.save(&self.home);
+        drop(settings);
+        self.emit("settings", self.settings_view());
     }
 
     pub fn change_permissions(

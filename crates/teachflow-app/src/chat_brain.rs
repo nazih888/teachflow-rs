@@ -95,29 +95,29 @@ pub struct ChatSelectors {
 }
 
 const GENERAL_INPUT: &str = r#"textarea, [contenteditable]:not([contenteditable="false"])"#;
-const GENERAL_RESPONSE: &str = r#"[data-message-author-role="assistant"],[data-role="assistant"],[data-author="assistant"],.assistant-message,.ds-markdown,.markdown,.prose"#;
-const GENERAL_SEND: &str = r#"button[aria-label*="Send" i],button[aria-label*="Submit" i],button[title*="Send" i],button[aria-label*="Envoyer" i],button[aria-label*="إرسال"],button[data-testid*="send" i]"#;
+const GENERAL_RESPONSE: &str = r#"[data-message-author-role="assistant"],[data-role="assistant"],[data-author="assistant"],.assistant-message,.ds-markdown,.markdown,.prose,model-response,.standard-markdown"#;
+const GENERAL_SEND: &str = r#"button[aria-label*="Send" i],button[aria-label*="Submit" i],button[title*="Send" i],button[aria-label*="Envoyer" i],button[aria-label*="إرسال"],button[data-testid*="send" i],button[data-testid="send-button"],button[aria-label*="Send prompt" i]"#;
 const GENERAL_BUSY: &str = r#"button[aria-label*="Stop" i],button[title*="Stop" i],button[aria-label*="Arrêter" i],button[aria-label*="إيقاف"]"#;
 
 pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
     let (input, response, send, busy, activity) = match known_site(url).map(|s| s.name) {
         Some("ChatGPT") => (
-            r#"[data-composer-markdown][contenteditable="true"],#prompt-textarea"#,
-            r#"[data-content-search-unit-key$=":assistant"],[data-message-author-role="assistant"]"#,
-            r#"form button[type="submit"][aria-label="Send"],[data-testid="send-button"]"#,
-            r#"[data-testid="stop-button"]"#,
+            r#"[data-composer-markdown][contenteditable="true"],#prompt-textarea,[aria-label="Message ChatGPT"][contenteditable="true"]"#,
+            r#"[data-message-author-role="assistant"],[data-content-search-unit-key$=":assistant"]"#,
+            r#"[data-testid="send-button"],button[aria-label="Send prompt"],button[aria-label="Send"],form button[type="submit"]"#,
+            r#"[data-testid="stop-button"],[aria-label="Stop generating" i]"#,
             "",
         ),
         Some("Gemini") => (
-            r#"rich-textarea [contenteditable="true"]"#,
-            "model-response .model-response-text",
-            "button.send-button",
-            r#"button[aria-label="Stop response"]"#,
+            r#"rich-textarea [contenteditable="true"],rich-textarea textarea"#,
+            "model-response .model-response-text,model-response,.model-response-text",
+            r#"button[aria-label*="Send message" i],button.send-button"#,
+            r#"button[aria-label*="Stop generating" i],button[aria-label="Stop response"],button[aria-label*="Stop" i]"#,
             "",
         ),
         Some("Claude") => (
             r#"[contenteditable="true"]"#,
-            ".font-claude-response,.font-claude-message",
+            ".font-claude-response,.font-claude-message,.standard-markdown",
             r#"button[aria-label*="Send Message" i]"#,
             r#"button[aria-label*="Stop"]"#,
             "",
@@ -202,7 +202,28 @@ const READ_BODY: &str = r#"
     const blocks = (s) => Array.from(last.querySelectorAll(s)).map((b) => String(b.textContent || '').trim()).filter((t) => t.includes('{'));
     let found = blocks('pre code, code-block code');
     if (!found.length) found = blocks('pre, code-block');
-    text = found.length ? found.reduce((a, b) => (b.length >= a.length ? b : a)) : textOf(last).trim();
+    const withTurn = found.filter((t) => t.includes('"turn"'));
+    const pool = withTurn.length ? withTurn : found;
+    text = pool.length ? pool[pool.length - 1] : textOf(last).trim();
+  }
+  if (!text.includes('{')) {
+    // Some chats render the answer where our selectors do not look (or not
+    // yet). The JSON Teachflow asked for is still on the page: take the last
+    // code block with a brace, or the text from the last "turn" key onward.
+    const scope = document.querySelector('main') || document.body;
+    const pres = Array.from(scope.querySelectorAll('pre, code-block')).filter(visible)
+      .map((b) => String(b.textContent || '').trim())
+      .filter((t) => t.includes('{') && !t.includes(MARK));
+    if (pres.length) {
+      text = pres[pres.length - 1];
+    } else {
+      const raw = String(scope.innerText || '');
+      const at = raw.lastIndexOf('"turn"');
+      if (at >= 0) {
+        const start = raw.lastIndexOf('{', at);
+        if (start >= 0) text = raw.slice(start);
+      }
+    }
   }
   const box = composer();
   const notices = all('[role="alert"],[role="status"],[aria-live="assertive"],[data-testid*="toast" i],[class*="toast" i],[class*="error" i],[class*="limit" i]')

@@ -104,6 +104,17 @@ pub struct AuthForm {
     /// The page also shows a CAPTCHA. Only the user can deal with it.
     #[serde(default)]
     pub captcha: bool,
+    /// "Continue with Google"-style buttons, when the page offers them.
+    #[serde(default)]
+    pub provider_buttons: Vec<ProviderButton>,
+}
+
+/// A "sign in with…" button on a sign-in page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderButton {
+    /// `Google`, `Apple`, `Facebook`, `Microsoft`, `GitHub`, …
+    pub provider: String,
+    pub ref_id: String,
 }
 
 /// What the user wants done about a site that asks for a sign-in.

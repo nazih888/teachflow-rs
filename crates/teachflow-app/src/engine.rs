@@ -31,7 +31,7 @@ use teachflow_core::desktop;
 use teachflow_core::permissions::{self, PolicyDecision};
 use teachflow_core::planner;
 use teachflow_core::progress::{self, ProgressEvaluation, ProgressTracker};
-use teachflow_core::provider::{BrainError, BrainHandoff, BrainProvider, BrainReadiness};
+use teachflow_core::provider::{BrainError, BrainHandoff, BrainHandoffKind, BrainProvider, BrainReadiness};
 use teachflow_core::recovery::{self, RecoveryAction, RecoveryContext};
 use teachflow_core::types::*;
 use teachflow_core::world::{self, ObservedLog, WorldUpdateSummary};
@@ -757,6 +757,10 @@ impl Engine {
             c.prompt_answer = None;
         }
         self.sign_in_answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        crate::notify::attention(
+            "Teachflow needs you",
+            &format!("A site asks you to sign in: {}", request.site),
+        );
         *self.sign_in_request.lock().unwrap_or_else(|p| p.into_inner()) = Some(request);
         self.with_state(|s| {
             s.pending_prompt = Some(prompt);
@@ -899,6 +903,7 @@ impl Engine {
                 signup_ref: None,
                 login_ref: None,
                 captcha: seen.state.auth_challenge,
+                provider_buttons: Vec::new(),
             });
             let request = signin::request_for(
                 &format!("si-{}", short_id()),
@@ -955,6 +960,14 @@ impl Engine {
                         return None;
                     }
                 }
+                "provider" => {
+                    report = Some(
+                        signin::click_provider(&self.computer, &tab_id, &answer.login_id).await,
+                    );
+                    if self.stop_requested() {
+                        return None;
+                    }
+                }
                 "skip" => {
                     report = Some(SignInReport {
                         ok: false,
@@ -996,7 +1009,7 @@ impl Engine {
                     "use_saved" => SignInChoice::UseSaved,
                     "provided" => SignInChoice::Provided,
                     "new_account" => SignInChoice::NewAccount,
-                    "by_hand" | "by_hand_done" => SignInChoice::ByHand,
+                    "by_hand" | "by_hand_done" | "provider" => SignInChoice::ByHand,
                     _ => SignInChoice::Skip,
                 };
                 if (done.ok || choice == SignInChoice::Skip) && choice != SignInChoice::ByHand {
@@ -1196,6 +1209,7 @@ impl Engine {
             json!({ "workspace": self.files.workspace().display().to_string() }),
         );
         self.emit("computer_request", None);
+        crate::notify::attention("Teachflow asks about the computer", why);
         let mut typed: Option<String> = None;
         let answer = loop {
             if self.stop_requested() {
@@ -1341,6 +1355,14 @@ impl Engine {
         }
     }
 
+    /// Hand computer use back without marking the page stale (used when the
+    /// engine itself paused for a human check and resumes on its own).
+    fn release_user_control(&self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.user_control = false;
+        }
+    }
+
     pub fn intervene(&self, kind: InterventionKind, text: impl Into<String>) -> Result<(), String> {
         let text = text.into();
         let phase = self.phase();
@@ -1452,6 +1474,14 @@ impl Engine {
             s.phase = EnginePhase::WaitingForApproval;
         });
         self.emit("approval_requested", None);
+        crate::notify::attention(
+            "Teachflow needs your approval",
+            if pending.purpose.trim().is_empty() {
+                &pending.reason
+            } else {
+                &pending.purpose
+            },
+        );
         loop {
             let stop = self
                 .control
@@ -1493,6 +1523,77 @@ impl Engine {
         }
     }
 
+    /// A CAPTCHA / human-verification check is on an agent page. Computer
+    /// use pauses here (the user has the page), and the task continues by
+    /// itself as soon as the check is gone; pressing the card's button
+    /// continues immediately. No stopping or restarting the task.
+    async fn wait_for_captcha_clear(
+        &self,
+        prompt: UserPrompt,
+        nonce: &str,
+        tab_id: Option<String>,
+    ) -> Option<String> {
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = Some(prompt.clone());
+            c.prompt_nonce = Some(nonce.to_string());
+            c.prompt_answer = None;
+            c.user_control = true;
+        }
+        self.with_state(|s| {
+            s.pending_prompt = Some(prompt.clone());
+            s.turn_nonce = Some(nonce.to_string());
+            s.phase = EnginePhase::WaitingForUser;
+        });
+        self.emit("prompt_requested", None);
+        crate::notify::attention("Teachflow needs you", &prompt.message);
+        if let Some(tab) = &tab_id {
+            let _ = self.computer.bring_to_front(tab).await;
+        }
+        let mut clear_polls = 0u32;
+        let result = loop {
+            if self.stop_requested() {
+                break None;
+            }
+            let answer = self
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .prompt_answer
+                .take();
+            if let Some(answer) = answer {
+                break Some(answer);
+            }
+            match self.computer.observe(tab_id.as_deref(), ObserveMode::Compact).await {
+                Ok(observation) if !observation.state.auth_challenge => {
+                    clear_polls += 1;
+                    if clear_polls >= 2 {
+                        break Some("\u{1}auto".to_string());
+                    }
+                }
+                _ => clear_polls = 0,
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        };
+        {
+            let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_prompt = None;
+            c.prompt_nonce = None;
+            c.prompt_answer = None;
+            c.user_control = false;
+            if result.is_some() {
+                c.stale_requested =
+                    Some("the user finished the human check".to_string());
+            }
+        }
+        self.with_state(|s| {
+            s.pending_prompt = None;
+            s.phase = EnginePhase::Running;
+        });
+        self.emit("prompt_resolved", None);
+        result
+    }
+
     async fn wait_for_prompt(&self, prompt: UserPrompt, nonce: &str) -> Option<String> {
         {
             let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
@@ -1506,6 +1607,7 @@ impl Engine {
             s.phase = EnginePhase::WaitingForUser;
         });
         self.emit("prompt_requested", None);
+        crate::notify::attention("Teachflow needs you", &prompt.message);
         loop {
             let stop = self
                 .control
@@ -1601,6 +1703,12 @@ impl Engine {
         let back_to = self.phase();
         let mut handoff = first;
         loop {
+            if handoff.kind == BrainHandoffKind::Challenge {
+                // Only computer use pauses: the user has the chat page until
+                // the check clears, then the task continues by itself.
+                self.control.lock().unwrap_or_else(|p| p.into_inner()).user_control =
+                    true;
+            }
             let nonce = self.new_turn_nonce();
             let reason = format!(
                 "brain:{}{}",
@@ -1626,12 +1734,14 @@ impl Engine {
                 json!({ "kind": handoff.kind.as_str(), "optional": handoff.optional }),
             );
             self.emit("prompt_requested", None);
+            crate::notify::attention("Teachflow needs you", &handoff.message);
 
             let mut polls: u32 = 0;
             let next = loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if self.stop_requested() {
                     self.clear_prompt(back_to);
+                    self.release_user_control();
                     return Ok(Gate::Stop);
                 }
                 let answered = self
@@ -1662,6 +1772,7 @@ impl Engine {
                     Ok(BrainReadiness::NeedsUser(_)) => {}
                     Err(err) => {
                         self.clear_prompt(back_to);
+                        self.release_user_control();
                         return Err(err);
                     }
                 }
@@ -1669,6 +1780,7 @@ impl Engine {
             match next {
                 BrainReadiness::Ready => {
                     self.clear_prompt(back_to);
+                    self.release_user_control();
                     self.push_timeline(cycle, "brain_ready", "The brain is ready", "", json!({}));
                     return Ok(Gate::Runnable);
                 }
@@ -1690,6 +1802,7 @@ impl Engine {
         } else {
             ("stopped", "Task stopped")
         };
+        crate::notify::attention(title, &message);
         self.push_timeline(0, kind, title, message, json!({}));
         self.emit("finished", None);
     }
@@ -2219,6 +2332,7 @@ impl Engine {
             s.last_verification = last_verification.clone();
             s.finished_at = Some(Utc::now());
         });
+        crate::notify::attention(&title, &detail);
         self.push_timeline(
             cycle,
             kind,
@@ -2362,7 +2476,13 @@ impl Engine {
                 json!({}),
             );
             let baseline = intent::baseline_spec(&raw_goal);
-            let analysis_prompt = ctx.build_analysis_prompt(&raw_goal, &baseline);
+            let mut analysis_prompt = ctx.build_analysis_prompt(&raw_goal, &baseline);
+            if let Some(home) = &self.options.home {
+                let block = crate::skills::prompt_block(home, &raw_goal);
+                if !block.is_empty() {
+                    analysis_prompt.push_str(&block);
+                }
+            }
             let mut attempts = 0;
             let analyzed = loop {
                 attempts += 1;
@@ -2972,18 +3092,35 @@ impl Engine {
                     format!("[{}] {}", blocker.kind.label(), blocker.description),
                     json!({ "blocker_id": blocker.id, "kind": blocker.kind }),
                 );
-                match self
-                    .wait_for_prompt(UserPrompt::new(message, reason), &nonce)
+                let answered = if blocker.kind == BlockerKind::Captcha {
+                    self.wait_for_captcha_clear(
+                        UserPrompt::new(message, reason.clone()),
+                        &nonce,
+                        blocker.tab_id.clone(),
+                    )
                     .await
-                {
+                } else {
+                    self.wait_for_prompt(UserPrompt::new(message, reason), &nonce).await
+                };
+                match answered {
                     None => {
                         terminal = Some(EnginePhase::Stopped);
                         break;
                     }
                     Some(answer) => {
-                        world.resolve_blocker(&blocker.id);
                         let text = answer.trim().to_string();
-                        if !text.is_empty() {
+                        let auto_cleared = text.starts_with('\u{1}');
+                        world.resolve_blocker(&blocker.id);
+                        if auto_cleared {
+                            notes.push(
+                                "The human-verification check cleared in the browser panel; Teachflow continued by itself."
+                                    .to_string(),
+                            );
+                            world.push_feedback(
+                                "The user completed the human-verification check in the browser panel."
+                                    .to_string(),
+                            );
+                        } else if !text.is_empty() {
                             world.push_feedback(format!(
                                 "User resolved the {} blocker: {text}",
                                 blocker.kind.label()
@@ -4374,7 +4511,7 @@ fn human_blocker_message(blocker: &Blocker) -> String {
             blocker.description
         ),
         BlockerKind::Captcha => format!(
-            "A CAPTCHA / human-verification challenge is blocking me.\n\n{}\n\nPlease solve it yourself in the browser, then confirm here so I can re-observe the page and continue.",
+            "A CAPTCHA / human-verification challenge is blocking me.\n\n{}\n\nTeachflow has handed you the page and paused its own computer use. Solve the check in the browser panel — Teachflow continues by itself as soon as the check is gone (or press Done to continue now).",
             blocker.description
         ),
         BlockerKind::Permission => format!(
