@@ -649,6 +649,75 @@ async fn cmd_demo(args: DemoArgs) -> anyhow::Result<i32> {
 /// Is the local model server (Ollama, LM Studio, llama.cpp) answering, and
 /// is the configured model downloaded? Advice only: the doctor reports it
 /// and carries on either way.
+/// This PC's RAM, CPU name and disk kind, for local-model advice.
+/// Linux /proc and /sys only; anything unreadable stays unknown.
+fn pc_facts() -> (Option<f64>, Option<String>, Option<String>) {
+    let ram_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines()
+            .find(|line| line.starts_with("MemTotal:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|kb| kb.parse::<f64>().ok())
+            .map(|kb| kb / 1_048_576.0)
+    });
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("model name"))
+            .map(|rest| rest.trim().trim_start_matches(':').trim().to_string())
+            .filter(|name| !name.is_empty())
+    });
+    let mut disk: Option<String> = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/block") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("loop") || name.starts_with("ram") {
+                continue;
+            }
+            let rotational = entry.path().join("queue/rotational");
+            match std::fs::read_to_string(rotational).ok().as_deref().map(str::trim) {
+                Some("1") => {
+                    disk = Some("HDD".into());
+                    break;
+                }
+                Some("0") => {
+                    let _ = disk.get_or_insert_with(|| "SSD".into());
+                }
+                _ => {}
+            }
+        }
+    }
+    (ram_gb, cpu, disk)
+}
+
+fn print_pc_advice() {
+    let (ram_gb, cpu, disk) = pc_facts();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ram) = ram_gb {
+        parts.push(format!("{ram:.1} GB RAM"));
+    }
+    if cores > 0 {
+        parts.push(format!("{cores} threads"));
+    }
+    if let Some(cpu) = &cpu {
+        parts.push(cpu.clone());
+    }
+    if let Some(disk) = &disk {
+        parts.push(disk.clone());
+    }
+    if !parts.is_empty() {
+        println!("[--]   This PC: {}", parts.join(", "));
+    }
+    println!(
+        "       {}",
+        teachflow_app::brain::local_model_advice(ram_gb.unwrap_or(0.0))
+    );
+    if disk.as_deref() == Some("HDD") {
+        println!("       Hard disk: once a model spills out of RAM into swap it slows by orders of magnitude — pick a model that fits in RAM with room spare, and close other apps while it runs.");
+    }
+}
+
 async fn probe_local_models(base_url: &str, model: &str) {
     let trimmed = base_url.trim().trim_end_matches('/');
     let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
@@ -798,6 +867,9 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
             println!("       Sign in to it once and it is remembered.");
         }
     }
+
+    // 3b. This PC, for choosing a local model
+    print_pc_advice();
 
     // 4. Attach port
     if let Some(port) = resolved.browser.attach_port {

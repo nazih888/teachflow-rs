@@ -47,6 +47,26 @@ pub fn is_local_url(base_url: &str) -> bool {
     )
 }
 
+/// Which local model fits this much RAM? Advice text, shared by the doctor
+/// and tests. Sizes are the usual Q4 downloads; the rule behind every tier:
+/// the whole model plus its context must fit in RAM, because token speed is
+/// bounded by RAM bandwidth divided by model size, and spilling to a disk
+/// (swap) is a cliff, not a slowdown.
+pub fn local_model_advice(ram_gb: f64) -> String {
+    if ram_gb <= 0.0 {
+        return "RAM unknown: start with qwen2.5:1.5b-instruct (Q4, ~1 GB) or BitNet-b1.58-2B-4T (~1.1 GB file, ~1.2 GB RAM, English-strong). The whole model plus context must fit in RAM; swapping to disk is a cliff, not a slowdown.".into();
+    }
+    if ram_gb < 4.0 {
+        format!("About {ram_gb:.0} GB RAM: use a ~1 GB model — qwen2.5:1.5b-instruct (Q4) or BitNet-b1.58-2B-4T (1.58-bit ternary, ~1.2 GB RAM, fast per token, small 4k context, weak non-English). Expect simple steps only, minutes each.")
+    } else if ram_gb < 8.0 {
+        format!("About {ram_gb:.0} GB RAM: qwen2.5:3b-instruct (Q4, ~2 GB of weights) is the sweet spot; qwen2.5-coder:1.5b for coding-only work. Keep at least 2 GB free so the model never swaps to disk. Speed ceiling is roughly RAM bandwidth divided by model size per token, so smaller really is faster here.")
+    } else if ram_gb < 16.0 {
+        format!("About {ram_gb:.0} GB RAM: a 7B-class Q4_K_M model (~5 GB, e.g. qwen2.5:7b-instruct or qwen2.5-coder:7b) fits and runs slowly; the 3B is still much faster per step.")
+    } else {
+        format!("About {ram_gb:.0} GB RAM: 14B-class Q4, or a MoE model that activates only ~3B of its weights per token (fast, but the whole file must still fit in RAM).")
+    }
+}
+
 pub fn resolve_chat_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -162,6 +182,18 @@ impl HttpBrain {
             ));
         }
         let local = is_local_url(base_url);
+        // On a weak CPU every generated token costs real time, and a small
+        // model that wanders off at high temperature breaks JSON anyway:
+        // keep local answers deterministic and not overlong (each token is
+        // seconds on old hardware). Cloud brains keep what was configured.
+        let (temperature, max_tokens) = if local {
+            (
+                temperature.min(0.3),
+                if max_tokens == 0 { 1200 } else { max_tokens.min(1600) },
+            )
+        } else {
+            (temperature, max_tokens)
+        };
         let client = reqwest::Client::builder()
             // A small model on a weak CPU can think for minutes over one
             // long prompt; a cloud-length timeout would kill every answer.
@@ -645,6 +677,27 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{addr}"), state)
+    }
+
+    #[test]
+    fn local_brain_caps_tokens_and_temperature_cloud_unchanged() {
+        let local = HttpBrain::new("http://localhost:11434/v1", None, "m", 0.9, 4000).unwrap();
+        assert!(local.json_mode);
+        assert!(local.temperature <= 0.3);
+        assert_eq!(local.max_tokens, 1600);
+        let cloud = HttpBrain::new("https://api.openai.com/v1", None, "m", 0.9, 4000).unwrap();
+        assert!(!cloud.json_mode);
+        assert_eq!(cloud.temperature, 0.9);
+        assert_eq!(cloud.max_tokens, 4000);
+    }
+
+    #[test]
+    fn local_model_advice_scales_with_ram() {
+        assert!(local_model_advice(2.0).contains("1.5b-instruct"));
+        assert!(local_model_advice(6.0).contains("3b-instruct"));
+        assert!(local_model_advice(12.0).contains("7B"));
+        assert!(local_model_advice(32.0).contains("MoE"));
+        assert!(local_model_advice(0.0).contains("RAM unknown"));
     }
 
     #[tokio::test]
