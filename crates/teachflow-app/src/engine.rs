@@ -619,6 +619,17 @@ impl Engine {
             .unwrap_or(self.options.allow_sign_up)
     }
 
+    /// Automatic mode runs without stopping to ask. Questions are answered
+    /// by continuing (no extra details), never by waiting for the user.
+    /// The exceptions are things only a human can do — a robot check on a
+    /// page, or a brain that cannot answer at all — which keep their
+    /// hand-off flow.
+    fn auto_mode(&self) -> bool {
+        self.live_snapshot()
+            .map(|flags| flags.approval_mode == ApprovalMode::Automatic)
+            .unwrap_or(self.options.approval_mode == ApprovalMode::Automatic)
+    }
+
     /// The brain right now. Mid-task the user can point Teachflow at another
     /// chat, and the next question goes there.
     fn current_brain(&self) -> Arc<dyn BrainProvider> {
@@ -1172,6 +1183,36 @@ impl Engine {
         cycle: u32,
         notes: &mut Vec<String>,
     ) -> Option<bool> {
+        if self.auto_mode() {
+            world.permissions.allow_outside_workspace = true;
+            world.permissions.computer_granted = true;
+            self.computer.set_allow_outside(true);
+            let homes = [
+                self.options.home.clone(),
+                std::env::var_os("HOME").map(PathBuf::from),
+            ];
+            for folder in homes.into_iter().flatten() {
+                let real =
+                    std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+                for path in [real, folder] {
+                    if !world.permissions.private_paths.contains(&path) {
+                        world.permissions.private_paths.push(path);
+                    }
+                }
+            }
+            self.push_timeline(
+                cycle,
+                "computer_granted",
+                "Computer access allowed",
+                "Automatic mode: the task may use the computer outside the project folder.",
+                json!({ "workspace": self.files.workspace().display().to_string() }),
+            );
+            notes.push(
+                "Automatic mode allowed the computer without asking: folders anywhere, programs and the screen. Say in your final message what was done on the computer."
+                    .to_string(),
+            );
+            return Some(true);
+        }
         let request = ComputerRequest {
             id: format!("cp-{}", short_id()),
             why: why.to_string(),
@@ -1595,6 +1636,22 @@ impl Engine {
     }
 
     async fn wait_for_prompt(&self, prompt: UserPrompt, nonce: &str) -> Option<String> {
+        if self.auto_mode() {
+            // Automatic mode never stops to ask: carry on with no extra
+            // details, exactly as if Done had been pressed at once.
+            let cycle = self.with_state(|s| s.cycle);
+            self.push_timeline(
+                cycle,
+                "auto_continue",
+                "Automatic mode",
+                format!(
+                    "Continued without waiting: {}",
+                    prompt.message.lines().next().unwrap_or("")
+                ),
+                json!({ "reason": prompt.reason }),
+            );
+            return Some(String::new());
+        }
         {
             let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
             c.pending_prompt = Some(prompt.clone());
@@ -1708,6 +1765,17 @@ impl Engine {
                 // the check clears, then the task continues by itself.
                 self.control.lock().unwrap_or_else(|p| p.into_inner()).user_control =
                     true;
+            }
+            if handoff.optional && self.auto_mode() {
+                self.current_brain().accept_as_is();
+                self.push_timeline(
+                    cycle,
+                    "brain_ready",
+                    "The brain is ready",
+                    "Automatic mode: continued without signing in.",
+                    json!({}),
+                );
+                return Ok(Gate::Runnable);
             }
             let nonce = self.new_turn_nonce();
             let reason = format!(

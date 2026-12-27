@@ -270,9 +270,17 @@ function stepView(event, state) {
   const tool = data.tool;
   const result = data.result || {};
   const target = targetOf(tool, data.input);
+  const isCommand = COMMANDS.includes(tool);
+  // A finished command shows its result, not the command itself: the
+  // command was on screen while it ran, and afterwards only what the user
+  // needs to read stays.
+  const finishedCommand = isCommand && state === 'action';
+  const output = result.output || '';
+  const firstOut = output.split('\n').map((s) => s.trim()).find(Boolean) || '';
   const line = el('summary', null, el('b', null, t(tool)));
   const stat = (text) => line.append(el('span.stat.bad', null, text));
-  if (target) line.append(el('span.on-what' + (WORD_TARGETS.includes(tool) ? '.words' : ''), { title: target }, target.split('\n')[0]));
+  if (target && !finishedCommand) line.append(el('span.on-what' + (WORD_TARGETS.includes(tool) ? '.words' : ''), { title: target }, target.split('\n')[0]));
+  else if (finishedCommand && firstOut) line.append(el('span.on-what.words', { title: firstOut, dir: 'auto' }, firstOut));
   if (result.diff) line.append(...counts(result.diff));
   if (typeof result.lines === 'number') line.append(el('span.stat.muted', null, t('lines', { n: result.lines })));
   if (state === 'policy_denied') stat(t('not_allowed'));
@@ -281,7 +289,7 @@ function stepView(event, state) {
   else if (state === 'action_failed') stat(t('failed'));
 
   const body = [];
-  if (COMMANDS.includes(tool) && target.includes('\n')) body.push(el('pre', { tabIndex: 0 }, target));
+  if (isCommand && target.includes('\n') && !finishedCommand) body.push(el('pre', { tabIndex: 0 }, target));
   if (result.diff && result.diff.lines.length) body.push(diffView(result.diff));
   if (result.output) body.push(el('pre', { tabIndex: 0 }, result.output));
   else if (state === 'action_failed') body.push(el('pre', { tabIndex: 0 }, data.error || event.detail));
@@ -291,7 +299,8 @@ function stepView(event, state) {
     line.onclick = (e) => e.preventDefault();
     line.tabIndex = -1;
   }
-  return el('details.step' + (body.length ? '' : '.flat') + (state === 'now' ? '.now' : ''), null, line, ...body);
+  return el('details.step' + (body.length ? '' : '.flat') + (state === 'now' ? '.now' : ''),
+    finishedCommand && output ? { open: true } : null, line, ...body);
 }
 
 const OUTCOMES = ['action', 'action_failed', 'policy_denied', 'approval_denied'];

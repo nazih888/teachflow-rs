@@ -258,7 +258,7 @@ The agent itself can never read or touch the chat window or any other page of th
 
 Known sites: ChatGPT, Gemini, DeepSeek, Claude. Any other AI chat website can be a provider too: type its address on the start page (or in the address bar), sign in once, and it works as the brain; it stays in the provider list afterwards. The provider can be changed any time — even mid-task; the running task continues with the new chat. Sign-in pages may offer "Continue with Google" and similar buttons, which Teachflow can press for you.
 
-The dashboard has three themes (Settings → Theme), and skills: instruction files in `~/.teachflow/skills/<name>/SKILL.md` join the planning prompt when a task matches them. A few examples ship in `skills/` and are installed automatically.
+The dashboard has three themes (Settings → Theme), and skills: instruction files in `~/.teachflow/skills/<name>/SKILL.md` join the planning prompt when a task matches them. Examples ship in `skills/` and are installed automatically — comparing products, researching and summarizing, organizing files, UI design, coding, and decision-making among them. In Automatic mode Teachflow does not stop to ask (clarification questions, optional sign-ins and the computer-access question are all answered by continuing); it only pauses where a human is genuinely required, such as a robot check on a page.
 
 Before you use it:
 
