@@ -197,7 +197,9 @@ impl Runtime {
     }
 }
 
-fn build_http_brain(settings: &BrainSettings) -> anyhow::Result<Arc<dyn BrainProvider>> {
+pub(crate) fn build_http_brain(
+    settings: &BrainSettings,
+) -> anyhow::Result<Arc<dyn BrainProvider>> {
     let brain = HttpBrain::new(
         &settings.base_url,
         settings.api_key.clone(),

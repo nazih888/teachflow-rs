@@ -310,6 +310,27 @@ impl Desk {
         settings.saved.model = Some(choice);
         settings.saved.save(&self.home);
         drop(settings);
+        // A running task continues with the new API/local brain from its
+        // next question, the same way it already does for a web chat.
+        let saved_model = self.settings().saved.model.clone();
+        if let Some(ModelChoice::Http { base_url, model }) = saved_model {
+            let settings_brain = crate::setup::BrainSettings {
+                kind: BrainProviderKind::Http,
+                base_url: base_url.clone(),
+                api_key: self.settings().key_for(&base_url),
+                model: model.clone(),
+                temperature: self.defaults.brain.temperature,
+                max_tokens: self.defaults.brain.max_tokens,
+                chat_url: String::new(),
+                chat_timeout_secs: self.defaults.brain.chat_timeout_secs,
+            };
+            let engine = self.active().as_ref().and_then(|a| a.engine.clone());
+            if let Some(engine) = engine {
+                if let Ok(brain) = crate::setup::build_http_brain(&settings_brain) {
+                    engine.swap_brain(brain);
+                }
+            }
+        }
         self.emit("settings", self.settings_view());
         Ok(())
     }
@@ -721,6 +742,10 @@ impl Desk {
         options.initial_tab_ids.clone_from(&start.tabs);
         options.checkpoint_dir = Some(self.home.join(STATE_DIR).join("checkpoints"));
         options.model = Some(model_name(&start.model));
+        if brain.kind == BrainProviderKind::Http && crate::brain::is_local_url(&brain.base_url) {
+            // A small local model reads slowly: keep its prompt short.
+            options.context_budget = options.context_budget.min(14_000);
+        }
         let request = RuntimeRequest {
             workspace: start.workspace.clone(),
             options,

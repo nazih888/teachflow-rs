@@ -35,6 +35,18 @@ fn clip(text: &str, max: usize) -> String {
 ///  - if any path segment is a version segment (`v1`, `v1beta`, `v2`, ...),
 ///    append `/chat/completions`;
 ///  - otherwise append `/v1/chat/completions`.
+/// A model server on this machine (Ollama, LM Studio, llama.cpp): answers
+/// may take minutes on a weak CPU, and strict JSON mode is safe to ask for.
+pub fn is_local_url(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal")
+    )
+}
+
 pub fn resolve_chat_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -125,6 +137,8 @@ pub struct HttpBrain {
     temperature: f32,
     max_tokens: u32,
     name: String,
+    /// Ask the server for strict JSON output (local servers only).
+    json_mode: bool,
 }
 
 impl HttpBrain {
@@ -147,8 +161,11 @@ impl HttpBrain {
                 "HTTP brain needs a model name (for example gpt-4o-mini)".into(),
             ));
         }
+        let local = is_local_url(base_url);
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
+            // A small model on a weak CPU can think for minutes over one
+            // long prompt; a cloud-length timeout would kill every answer.
+            .timeout(Duration::from_secs(if local { 1800 } else { 180 }))
             .build()
             .map_err(|e| BrainError::Request(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
@@ -159,6 +176,7 @@ impl HttpBrain {
             model,
             temperature,
             max_tokens,
+            json_mode: local,
         })
     }
 
@@ -167,7 +185,7 @@ impl HttpBrain {
     }
 
     async fn complete(&self, prompt: &str) -> Result<String, BrainError> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
@@ -179,6 +197,12 @@ impl HttpBrain {
                 { "role": "user", "content": prompt }
             ]
         });
+        if self.json_mode {
+            // Local servers (Ollama, LM Studio, llama.cpp) understand this
+            // and then every reply is parseable JSON — a small model's
+            // biggest weakness, removed. Cloud APIs are left alone.
+            body["response_format"] = json!({ "type": "json_object" });
+        }
         let mut request = self.client.post(&self.endpoint).json(&body);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);

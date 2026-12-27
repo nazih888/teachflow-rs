@@ -646,6 +646,61 @@ async fn cmd_demo(args: DemoArgs) -> anyhow::Result<i32> {
     Ok(drive(engine, args.json).await)
 }
 
+/// Is the local model server (Ollama, LM Studio, llama.cpp) answering, and
+/// is the configured model downloaded? Advice only: the doctor reports it
+/// and carries on either way.
+async fn probe_local_models(base_url: &str, model: &str) {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let url = format!("{origin}/v1/models");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return;
+    };
+    match client.get(&url).send().await {
+        Ok(response) if response.status().is_success() => {
+            let text = response.text().await.unwrap_or_default();
+            let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["data"].as_array().cloned())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            println!(
+                "[ok]   Local model server answers at {origin} ({} model(s) downloaded)",
+                ids.len()
+            );
+            if !ids.is_empty() {
+                let shown: Vec<String> = ids.iter().take(8).cloned().collect();
+                println!("       Downloaded: {}", shown.join(", "));
+            }
+            if !model.is_empty() && !ids.iter().any(|id| id == model) {
+                println!(
+                    "       [--] Model '{model}' is not downloaded yet. With Ollama: ollama pull {model}"
+                );
+            }
+        }
+        Ok(response) => {
+            println!(
+                "[--] Local model server at {origin} answered HTTP {}.",
+                response.status()
+            );
+        }
+        Err(_) => {
+            println!("[--] No local model server answers at {origin}.");
+            println!(
+                "       Start one first (for example `ollama serve`), or pick another brain in Settings."
+            );
+        }
+    }
+}
+
 async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
     let mut failures = 0usize;
     let resolved = resolve(&args.shared)?;
@@ -728,6 +783,9 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
                         resolved.brain.model,
                         if resolved.brain.api_key.is_some() { "configured" } else { "not set" }
                     );
+                    if teachflow_app::brain::is_local_url(&resolved.brain.base_url) {
+                        probe_local_models(&resolved.brain.base_url, &resolved.brain.model).await;
+                    }
                 }
                 Err(e) => {
                     failures += 1;
