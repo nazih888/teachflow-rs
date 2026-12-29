@@ -197,6 +197,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/forget", post(api_forget_project))
         .route("/api/folders", get(api_folders))
         .route("/api/model", post(api_model))
+        .route("/api/model/connect", post(api_model_connect))
         .route("/api/permissions", post(api_permissions))
         .route("/api/browser/view", post(api_browser_view))
         .route("/api/browser/hide", post(api_browser_hide))
@@ -430,6 +431,22 @@ async fn api_model(State(state): State<Arc<AppState>>, Json(body): Json<Value>) 
         .choose_model(choice, body_str(&body, "api_key"))
         .map_err(refused)?;
     Ok(Json(state.desk.settings_view()))
+}
+
+/// One-tap link to a local model server (Ollama by default): probes the
+/// server, picks the requested model when it has one, and makes it the
+/// brain — verifying first, so a dead address never becomes the choice.
+async fn api_model_connect(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let base_url = body_str(&body, "base_url")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+    let model = body_str(&body, "model").filter(|s| !s.trim().is_empty());
+    let view = state
+        .desk
+        .connect_local_model(base_url, model)
+        .await
+        .map_err(refused)?;
+    Ok(Json(view))
 }
 
 async fn api_permissions(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {

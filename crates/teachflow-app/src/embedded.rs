@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use serde_json::Value;
 use teachflow_core::permissions::STATE_DIR;
 
 /// Total RAM from /proc/meminfo (`MemTotal`), in GB.
@@ -142,6 +143,48 @@ pub async fn ensure_model_downloaded(
     Ok(path)
 }
 
+/// Model ids out of an OpenAI-compatible `GET /models` body.
+pub fn parse_model_ids(body: &Value) -> Vec<String> {
+    body.get("data")
+        .and_then(|data| data.as_array())
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ask a model server which models it has. Empty when nothing answers
+/// (connection refused, timeout, non-200, unparsable body).
+pub async fn probe_local_models(base_url: &str) -> Vec<String> {
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(3)).build() {
+        Ok(client) => client,
+        Err(_) => return Vec::new(),
+    };
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let Ok(response) = client.get(&url).send().await else { return Vec::new() };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    match response.json::<Value>().await {
+        Ok(body) => parse_model_ids(&body),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The preferred model when a server offers several: the hinted one if
+/// present (exact id, or an id starting with it — Ollama answers
+/// `qwen2.5:3b-instruct` with `qwen2.5:3b-instruct-q4_K_M`), else the first.
+pub fn pick_local_model(models: &[String], want: &str) -> String {
+    models
+        .iter()
+        .find(|m| m.as_str() == want || m.starts_with(want))
+        .cloned()
+        .unwrap_or_else(|| models[0].clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +219,24 @@ mod tests {
             assert!(url.starts_with("https://huggingface.co/Qwen/"), "{url}");
             assert!(url.ends_with(file), "{url}");
         }
+    }
+
+    #[test]
+    fn model_ids_come_out_of_the_models_body() {
+        let body = serde_json::json!({"data": [{"id": "qwen2.5:3b-instruct-q4_K_M"}, {"id": "llama3.2:1b"}, {"nope": 1}]});
+        assert_eq!(
+            parse_model_ids(&body),
+            vec!["qwen2.5:3b-instruct-q4_K_M".to_string(), "llama3.2:1b".to_string()]
+        );
+        assert!(parse_model_ids(&serde_json::json!({"data": []})).is_empty());
+        assert!(parse_model_ids(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn pick_prefers_the_hinted_model() {
+        let models = vec!["llama3.2:1b".to_string(), "qwen2.5:3b-instruct-q4_K_M".to_string()];
+        assert_eq!(pick_local_model(&models, "qwen2.5:3b-instruct"), "qwen2.5:3b-instruct-q4_K_M");
+        assert_eq!(pick_local_model(&models, "qwen2.5:7b-instruct"), "llama3.2:1b");
     }
 
     #[test]

@@ -965,6 +965,10 @@ function drawStart() {
     S.settings = await api('/api/model', { kind: 'local' });
     drawAll();
   });
+  const linkOllama = () => attempt(async () => {
+    S.settings = await api('/api/model/connect', { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:3b-instruct' });
+    drawAll();
+  });
   $('startPage').replaceChildren(
     el('h2', null, t('start_title')), el('p.muted', null, t('start_text')),
     el('div.sites', null, ...S.sites.concat(others).map((site) => el('button.site', { type: 'button', onclick: () => pickChat(site.url) },
@@ -977,6 +981,7 @@ function drawStart() {
     ...(S.browser.error ? [el('div.problem', { dir: 'auto' }, S.browser.error)] : []),
     el('div.links', null,
       el('button.link', { type: 'button', onclick: localModel }, t('use_local')),
+      el('button.link', { type: 'button', onclick: linkOllama }, t('link_ollama')),
       el('button.link', { type: 'button', onclick: settingsDialog }, t('use_key'))));
 }
 
@@ -1343,6 +1348,20 @@ function settingsDialog() {
     closePanel();
     drawAll();
   });
+  const connStatus = el('p.muted', null, S.settings.local_status || '');
+  const connectLocal = (url, modelName) => async () => {
+    base.value = url;
+    if (modelName) name.value = modelName;
+    connStatus.textContent = t('api_connecting');
+    try {
+      S.settings = await api('/api/model/connect', { base_url: url, model: modelName || undefined });
+      connStatus.textContent = S.settings.local_status || '';
+      if (model() && model().kind === 'http' && model().model) name.value = model().model;
+      drawAll();
+    } catch (problem) {
+      connStatus.textContent = problem.message || String(problem);
+    }
+  };
   const allowIn = el('input', { type: 'checkbox', checked: !!S.settings.allow_sign_in });
   allowIn.onchange = () => attempt(async () => { S.settings = await api('/api/permissions', { allow_sign_in: allowIn.checked }); });
   const allowUp = el('input', { type: 'checkbox', checked: !!S.settings.allow_sign_up });
@@ -1362,20 +1381,21 @@ function settingsDialog() {
       button('DeepSeek API', () => { base.value = 'https://api.deepseek.com/v1'; name.value = 'deepseek-chat'; }),
       button('OpenAI API', () => { base.value = 'https://api.openai.com/v1'; name.value = 'gpt-4o-mini'; })),
     el('div.row', null,
-      button(t('api_local_ollama'), () => { base.value = 'http://localhost:11434/v1'; name.value = 'qwen2.5:3b-instruct'; }),
-      button(t('api_local_lmstudio'), () => { base.value = 'http://localhost:1234/v1'; name.value = ''; }),
-      button(t('api_local_llama'), () => { base.value = 'http://localhost:8080/v1'; name.value = ''; })),
+      button(t('api_local_ollama'), connectLocal('http://localhost:11434/v1', 'qwen2.5:3b-instruct')),
+      button(t('api_local_lmstudio'), connectLocal('http://localhost:1234/v1', '')),
+      button(t('api_local_llama'), connectLocal('http://localhost:8080/v1', ''))),
     el('div.row', null,
-      button(t('api_local_15'), () => { base.value = 'http://localhost:11434/v1'; name.value = 'qwen2.5:1.5b-instruct'; }),
-      button(t('api_local_coder'), () => { base.value = 'http://localhost:11434/v1'; name.value = 'qwen2.5-coder:1.5b'; }),
-      button(t('api_local_bitnet'), () => { base.value = 'http://localhost:8080/v1'; name.value = 'BitNet-b1.58-2B-4T'; })),
+      button(t('api_local_15'), connectLocal('http://localhost:11434/v1', 'qwen2.5:1.5b-instruct')),
+      button(t('api_local_coder'), connectLocal('http://localhost:11434/v1', 'qwen2.5-coder:1.5b')),
+      button(t('api_local_bitnet'), connectLocal('http://localhost:8080/v1', 'BitNet-b1.58-2B-4T'))),
     el('div.row', null,
-      button(t('api_local_feather'), () => { base.value = 'http://localhost:8080/v1'; name.value = 'BitNet-b1.58-2B-4T'; })),
+      button(t('api_local_feather'), connectLocal('http://localhost:8080/v1', 'BitNet-b1.58-2B-4T'))),
     el('div.row', null,
-      button(t('api_network_exo'), () => { base.value = 'http://localhost:52415/v1'; name.value = ''; }),
-      button(t('api_network_mesh'), () => { base.value = 'http://localhost:9337/v1'; name.value = ''; }),
+      button(t('api_network_exo'), connectLocal('http://localhost:52415/v1', '')),
+      button(t('api_network_mesh'), connectLocal('http://localhost:9337/v1', '')),
       button(t('api_network_lan'), () => { base.value = 'http://192.168.1.100:8080/v1'; name.value = ''; })),
     el('p.muted', null, t('api_tip')),
+    connStatus,
     el('label.check', null, advisorFirst, ' ' + t('advisor_first')),
     el('label', null, t('base_url'), base), el('label', null, t('model'), name), el('label', null, t('api_key'), secret),
     el('h3', null, t('computer_use')), el('p.muted', null, t('browsing_free')),

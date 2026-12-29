@@ -243,6 +243,40 @@ impl Desk {
     /// Download Teachflow's own model (once) and make it the brain. It
     /// runs inside Teachflow on this computer — no other program to
     /// install or start. Safe to call repeatedly; runs once at a time.
+    /// Connect to a model server on this (or a nearby) computer: ask it
+    /// which models it has, pick the requested one when present, and
+    /// make it the brain. Verified against the running server before
+    /// anything is saved, so a dead address never becomes the choice —
+    /// and failures say exactly how to start the server.
+    pub async fn connect_local_model(
+        self: &Arc<Self>,
+        base_url: String,
+        model_hint: Option<String>,
+    ) -> Result<Value, Refusal> {
+        let base = base_url.trim().trim_end_matches('/').to_string();
+        if base.is_empty() {
+            return refuse("bad_address", "a local model needs an http(s) address");
+        }
+        let models = crate::embedded::probe_local_models(&base).await;
+        if models.is_empty() {
+            let hint = if base.contains("11434") {
+                format!("No model server answered at {base}. Is Ollama running? Start it with: ollama serve — then pull the model once: ollama pull qwen2.5:3b-instruct")
+            } else {
+                format!("No model server answered at {base}. Is your local model server running (Ollama, LM Studio, llama.cpp)?")
+            };
+            self.set_local_status(hint.clone());
+            return refuse("local_unreachable", hint);
+        }
+        let want = model_hint
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("qwen2.5:3b-instruct");
+        let model = crate::embedded::pick_local_model(&models, want);
+        self.set_local_status(format!("Connected: {model} at {base}."));
+        self.choose_model(ModelChoice::Http { base_url: base, model }, None)?;
+        Ok(self.settings_view())
+    }
+
     pub fn start_embedded_model(self: &Arc<Self>) {
         use std::sync::atomic::Ordering;
         if self.local_hunting.swap(true, Ordering::SeqCst) {

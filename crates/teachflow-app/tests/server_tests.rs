@@ -392,6 +392,64 @@ async fn a_fresh_app_prepares_its_own_model_instead_of_the_demo() {
 }
 
 #[tokio::test]
+async fn connecting_to_a_dead_local_server_says_how_to_start_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let response = server
+        .post("/api/model/connect", json!({ "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:3b-instruct" }))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "local_unreachable", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("ollama serve"), "{body}");
+}
+
+#[tokio::test]
+async fn linking_ollama_picks_the_model_and_answers_through_it() {
+    // A tiny fake Ollama: /v1/models + /v1/chat/completions over raw TCP.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if request.contains("/v1/models") {
+                    json!({ "object": "list", "data": [{ "id": "llama3.2:1b" }, { "id": "qwen2.5:3b-instruct-q4_K_M" }] }).to_string()
+                } else {
+                    json!({ "choices": [{ "message": { "role": "assistant", "content": "Hello from Ollama." } }] }).to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let connected = server
+        .post("/api/model/connect", json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }))
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+    let settings: Value = connected.json().await.unwrap();
+    assert_eq!(settings["model"]["kind"], "http", "{settings}");
+    assert_eq!(settings["model"]["model"], "qwen2.5:3b-instruct-q4_K_M", "{settings}");
+    assert!(settings["local_status"].as_str().unwrap().contains("Connected"), "{settings}");
+
+    // A plain question now answers through the linked local model.
+    let id = server.say(json!({ "text": "hello" })).await;
+    let turn = server.finished(&id).await;
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["answer"], "Hello from Ollama.", "{turn}");
+}
+
+#[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;
