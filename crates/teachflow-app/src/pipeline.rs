@@ -523,8 +523,9 @@ pub fn embed(text: &str, dim: usize) -> Vec<f32> {
         *counts.entry(*t).or_default() += 1;
     }
     let n = toks.len() as f32;
+    let dim = v.len();
     for (t, c) in counts {
-        v[(t as usize) % v.len()] += c as f32 / n;
+        v[(t as usize) % dim] += c as f32 / n;
     }
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
