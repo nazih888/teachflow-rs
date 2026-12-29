@@ -1,6 +1,7 @@
 ---
 name: UI design
 description: Design clean, usable, accessible interfaces — layout, type, color, states
+links: api-design
 ---
 
 When the task involves designing or building an interface (web page, app

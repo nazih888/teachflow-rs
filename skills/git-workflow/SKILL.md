@@ -1,6 +1,7 @@
 ---
 name: Git workflow and versioning
 description: Git workflow and versioning — atomic commits, check status and diff before committing, meaningful messages, and never destructive commands without explicit confirmation
+links: verification-before-completion, code-review
 ---
 
 Git is the safety net: commits are save points, history is documentation.

@@ -2551,6 +2551,14 @@ impl Engine {
                     analysis_prompt.push_str(&block);
                 }
             }
+            // Local memory: a compact map of the whole workspace, built on
+            // this machine. The brain plans with the full picture of every
+            // file and folder without any of them being sent to it whole;
+            // steps read the individual files they actually need.
+            let workspace_map = self.files.workspace_map();
+            if !workspace_map.is_empty() {
+                analysis_prompt.push_str(&workspace_map);
+            }
             let mut attempts = 0;
             let analyzed = loop {
                 attempts += 1;

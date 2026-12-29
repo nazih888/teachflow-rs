@@ -1,6 +1,7 @@
 ---
 name: Steelman and premortem
 description: Steelman the opposing view and run a premortem — build the strongest case against your plan, imagine it has already failed, and convert both into checks
+links: critical-thinking, calibrated-confidence
 ---
 
 Before committing to a plan, recommendation, or conclusion that matters,

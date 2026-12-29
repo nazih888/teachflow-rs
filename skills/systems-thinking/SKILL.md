@@ -1,6 +1,7 @@
 ---
 name: Systems thinking
 description: Systems thinking — feedback loops, second-order effects, bottlenecks and leverage points, why fixing one part moves the problem elsewhere
+links: counterfactuals, causal-reasoning
 ---
 
 When a situation involves many actors, incentives, or moving parts — or a

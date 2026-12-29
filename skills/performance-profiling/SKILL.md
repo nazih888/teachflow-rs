@@ -1,6 +1,7 @@
 ---
 name: Performance optimization
 description: Performance optimization by measurement — baseline first, profile to find the real bottleneck, fix only that, re-measure, then guard against regression
+links: systematic-debugging
 ---
 
 Performance work without measurement is guessing, and guessing adds

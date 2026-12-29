@@ -180,6 +180,63 @@ impl FileAdapter {
         Ok(entries)
     }
 
+
+    /// A compact map of the whole workspace for the brain's planning
+    /// prompt: paths, kinds, sizes and the first heading of text files.
+    /// Built locally, so a task can be planned against every file while
+    /// only the files a step actually needs are ever read in full — the
+    /// chat never has to swallow the codebase, and a local brain keeps
+    /// its short context for the work itself.
+    pub fn workspace_map(&self) -> String {
+        let Ok(entries) = self.list_files() else {
+            return String::new();
+        };
+        if entries.is_empty() {
+            return String::new();
+        }
+        let dirs = entries.iter().filter(|e| e.kind == "dir").count();
+        let mut out = format!(
+            "\n\n## Workspace map (built locally from {} entries: {} folders, {} files)\nIn this workspace. You do not have file contents yet — read a file when a step needs it. Paths below are exact.\n",
+            entries.len(),
+            dirs,
+            entries.len() - dirs
+        );
+        let total = entries.len();
+        let mut shown = 0usize;
+        for entry in &entries {
+            let mut line = if entry.kind == "dir" {
+                format!("- {}/", entry.path.trim_end_matches('/'))
+            } else {
+                let size = if entry.bytes >= 1024 * 1024 {
+                    format!("{:.1} MB", entry.bytes as f64 / 1048576.0)
+                } else if entry.bytes >= 1024 {
+                    format!("{:.1} KB", entry.bytes as f64 / 1024.0)
+                } else {
+                    format!("{} B", entry.bytes)
+                };
+                format!("- {} ({} · {})", entry.path, entry.kind, size)
+            };
+            if entry.kind != "dir" {
+                if let Some(heading) = first_heading(&self.workspace.join(&entry.path)) {
+                    line.push_str(&format!(" — {heading}"));
+                }
+            }
+            if out.len() + line.len() > 6000 {
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+            shown += 1;
+        }
+        if shown < total {
+            out.push_str(&format!(
+                "… and {} more entries not shown. List a folder to see inside it.\n",
+                total - shown
+            ));
+        }
+        out
+    }
+
     /// The entries of one folder, a few levels deep.
     pub fn list_dir(&self, raw: &str, allow_outside: bool) -> ComputerResult<ActionResult> {
         let dir = self.resolve(raw, allow_outside)?.path().to_path_buf();
@@ -581,6 +638,69 @@ pub fn make_artifact(path: &Path, bytes: &[u8]) -> Artifact {
     }
 }
 
+
+/// The first heading-like line (`# Title`, `//! docs`, `"""doc`) of a
+/// text file, searched in its first few non-empty lines.
+fn first_heading(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "rs"
+            | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "sh"
+    ) {
+        return None;
+    }
+    use std::io::Read;
+    let mut buf = vec![0u8; 4096];
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let triple_quote = "\u{22}\u{22}\u{22}";
+    let mut seen = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        seen += 1;
+        if seen > 5 {
+            break;
+        }
+        let stripped = t
+            .strip_prefix("# ")
+            .or_else(|| t.strip_prefix("//!"))
+            .or_else(|| t.strip_prefix("///"))
+            .or_else(|| t.strip_prefix(triple_quote));
+        if let Some(s) = stripped {
+            let s = s.trim().trim_end_matches('#').trim();
+            if !s.is_empty() {
+                return Some(s.chars().take(90).collect());
+            }
+        }
+    }
+    None
+}
+
 pub fn guess_kind(name: &str) -> String {
     let ext = Path::new(name)
         .extension()
@@ -794,5 +914,27 @@ mod tests {
         let (_dir, files) = adapter();
         let state = files.state_dir().unwrap();
         assert_eq!(std::fs::read_to_string(state.join(".gitignore")).unwrap(), "*\n");
+    }
+
+    #[test]
+    fn workspace_map_shows_headings_and_skips_hidden() {
+        let (_dir, files) = adapter();
+        std::fs::create_dir_all(files.workspace().join("src")).unwrap();
+        std::fs::write(files.workspace().join("README.md"), "# My Project\n\nDocs.\n").unwrap();
+        std::fs::write(
+            files.workspace().join("src").join("main.rs"),
+            "//! The app entry\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(files.workspace().join("data.bin"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::create_dir_all(files.workspace().join(".git")).unwrap();
+        std::fs::write(files.workspace().join(".git").join("config"), "secret\n").unwrap();
+        let map = files.workspace_map();
+        assert!(map.contains("README.md"), "{map}");
+        assert!(map.contains("My Project"), "{map}");
+        assert!(map.contains("src/main.rs"), "{map}");
+        assert!(map.contains("The app entry"), "{map}");
+        assert!(!map.contains(".git/config"), "{map}");
+        assert!(map.len() <= 6500, "{}", map.len());
     }
 }

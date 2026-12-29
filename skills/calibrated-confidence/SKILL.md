@@ -1,6 +1,7 @@
 ---
 name: Calibrated confidence
 description: Calibrated confidence and metacognition — honest ranges instead of fake precision, sanity checks, stating what would change your mind
+links: self-evaluation, bayesian-reasoning
 ---
 
 A number without its uncertainty is a trap for the reader. Calibrate:

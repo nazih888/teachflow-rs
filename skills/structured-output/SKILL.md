@@ -1,6 +1,7 @@
 ---
 name: Structured output reliability
 description: Reliable JSON and structured answers — schema first, enums for closed sets, one example, strict validation, retry with the error instead of silent repair
+links: verification-before-completion, self-evaluation
 ---
 
 When producing or fixing machine-readable output (JSON, typed objects,

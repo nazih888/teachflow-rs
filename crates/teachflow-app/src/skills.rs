@@ -9,9 +9,14 @@ use teachflow_core::permissions::STATE_DIR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
+    /// Folder/file id (`coding`, `deep-resolve`, …): what `links:` names.
+    pub id: String,
     pub name: String,
     pub description: String,
     pub body: String,
+    /// Associated skills (by id or name) that spread in after this one
+    /// matches a task — the memory-association half of a skill network.
+    pub links: Vec<String>,
 }
 
 pub fn skills_dir(home: &Path) -> PathBuf {
@@ -58,6 +63,7 @@ pub fn load(home: &Path) -> Vec<Skill> {
 fn parse(text: &str, fallback_name: &str) -> Skill {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
     let mut body = text.trim();
     if let Some(rest) = body.strip_prefix("---") {
         if let Some(end) = rest.find("\n---") {
@@ -73,6 +79,13 @@ fn parse(text: &str, fallback_name: &str) -> Skill {
                     match key.trim() {
                         "name" if !value.is_empty() => name = Some(value),
                         "description" if !value.is_empty() => description = Some(value),
+                        "links" if !value.is_empty() => {
+                            links = value
+                                .split(',')
+                                .map(|part| part.trim().to_string())
+                                .filter(|part| !part.is_empty())
+                                .collect();
+                        }
                         _ => {}
                     }
                 }
@@ -90,9 +103,11 @@ fn parse(text: &str, fallback_name: &str) -> Skill {
     });
     let body: String = body.chars().take(4000).collect();
     Skill {
+        id: fallback_name.to_string(),
         name,
         description,
         body,
+        links,
     }
 }
 
@@ -140,7 +155,18 @@ pub fn relevant<'a>(skills: &'a [Skill], task: &str) -> Vec<&'a Skill> {
 /// the full text of the skills that fit this task. Empty when there are no
 /// skills.
 pub fn prompt_block(home: &Path, task: &str) -> String {
-    let skills = load(home);
+    block_for(&load(home), task)
+}
+
+fn norm_key(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        out.push(if c.is_alphanumeric() { c } else { '-' });
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn block_for(skills: &[Skill], task: &str) -> String {
     if skills.is_empty() {
         return String::new();
     }
@@ -149,11 +175,45 @@ pub fn prompt_block(home: &Path, task: &str) -> String {
          When a skill fits this task, follow it fully and weave its guidance \
          into the plan; say so in the plan when you do.\n",
     );
-    for skill in &skills {
+    for skill in skills {
         out.push_str(&format!("- {}: {}\n", skill.name, skill.description));
     }
-    for skill in relevant(&skills, task) {
+    let primary = relevant(skills, task);
+    for skill in &primary {
         out.push_str(&format!("\n### Skill: {}\n{}\n", skill.name, skill.body));
+    }
+    // Spreading activation, the way association works in memory: skills a
+    // primary match links to follow it in — full text while the block
+    // stays small enough for a weak local model, a one-line pointer
+    // beyond that.
+    let mut shown: HashSet<String> = primary.iter().map(|s| norm_key(&s.id)).collect();
+    let mut linked_chars = 0usize;
+    for skill in &primary {
+        for link in &skill.links {
+            let key = norm_key(link);
+            let Some(other) = skills
+                .iter()
+                .find(|s| norm_key(&s.id) == key || norm_key(&s.name) == key)
+            else {
+                continue;
+            };
+            if !shown.insert(norm_key(&other.id)) {
+                continue;
+            }
+            let body_len = other.body.chars().count();
+            if linked_chars + body_len <= 7000 {
+                linked_chars += body_len;
+                out.push_str(&format!(
+                    "\n### Skill (linked): {}\n{}\n",
+                    other.name, other.body
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- Linked skill available: {}: {}\n",
+                    other.name, other.description
+                ));
+            }
+        }
     }
     out
 }
@@ -189,17 +249,38 @@ mod tests {
     }
 
     #[test]
+    fn linked_skills_spread_after_a_primary_match() {
+        let primary = parse(
+            "---\nname: Main skill\ndescription: does the main thing\nlinks: helper-skill\n---\nPrimary body text.\n",
+            "main-skill",
+        );
+        assert_eq!(primary.links, vec!["helper-skill".to_string()]);
+        assert_eq!(primary.id, "main-skill");
+        let helper = parse(
+            "---\nname: Helper\ndescription: unrelated other words\n---\nzzz unique helper text\n",
+            "helper-skill",
+        );
+        let block = block_for(&[primary, helper], "do the main thing please");
+        assert!(block.contains("Primary body text."), "{block}");
+        assert!(block.contains("zzz unique helper text"), "{block}");
+    }
+
+    #[test]
     fn relevance_picks_the_matching_skill() {
         let skills = vec![
             Skill {
+                id: "compare-products".into(),
                 name: "compare-products".into(),
                 description: "Compare prices and specifications of products".into(),
                 body: "Make a table.".into(),
+                links: Vec::new(),
             },
             Skill {
+                id: "organize-files".into(),
                 name: "organize-files".into(),
                 description: "Sort files into folders".into(),
                 body: "List first.".into(),
+                links: Vec::new(),
             },
         ];
         let picked = relevant(&skills, "compare these laptops and their prices");

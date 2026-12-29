@@ -1,6 +1,7 @@
 ---
 name: Decision-making
 description: Make sound decisions under uncertainty — options, trade-offs, reversibility
+links: bayesian-reasoning, fermi-estimation, steelman-premortem
 ---
 
 When the task requires choosing between paths, approaches or recommendations:

@@ -1,6 +1,7 @@
 ---
 name: Systematic debugging
 description: Systematic debugging — reproduce first, gather evidence at component boundaries, single hypothesis tested minimally, fix the root cause not the symptom
+links: deep-resolve, test-driven-development, verification-before-completion
 ---
 
 For any bug, failing test, or unexpected behaviour: find the root cause

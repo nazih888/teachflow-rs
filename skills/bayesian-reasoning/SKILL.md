@@ -1,6 +1,7 @@
 ---
 name: Bayesian reasoning
 description: Bayesian reasoning with probabilities — base rates first, weight of evidence, updating beliefs step by step without jumping to conclusions
+links: calibrated-confidence, fermi-estimation
 ---
 
 When judging how likely something is, or how much evidence should move you:

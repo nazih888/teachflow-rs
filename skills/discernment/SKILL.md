@@ -1,6 +1,7 @@
 ---
 name: Discernment nudges
 description: After a consequential answer, add two or three short questions helping the user verify key facts, probe the reasoning, and notice missing context before acting
+links: self-evaluation, calibrated-confidence
 ---
 
 People take a confident, well-structured AI answer at face value — usually

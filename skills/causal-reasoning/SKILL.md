@@ -1,6 +1,7 @@
 ---
 name: Causal reasoning
 description: Causal reasoning — separate cause from correlation, spot confounders reverse causation and selection bias, choose a fair test or comparison
+links: deep-resolve, counterfactuals
 ---
 
 When someone claims "X causes/contributes to/stops Y", or you must decide

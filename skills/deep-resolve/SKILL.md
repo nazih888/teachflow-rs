@@ -1,6 +1,7 @@
 ---
 name: Deep resolve — root cause
 description: Root-cause analysis for recurring or expensive problems that resist easy fixes — five why-trees, honest evidence, eliminate-bypass-patch ranking of solutions
+links: mece-breakdown, causal-reasoning, critical-thinking
 ---
 
 Use only for genuinely hard problems: failures that keep coming back,

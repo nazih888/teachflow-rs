@@ -1,6 +1,7 @@
 ---
 name: Coding
 description: Write and change code carefully — read first, smallest change, prove it works
+links: reading-codebases, test-driven-development, verification-before-completion, code-review, ui-design
 ---
 
 When the task involves writing or changing code:

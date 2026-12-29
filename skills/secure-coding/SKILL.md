@@ -1,6 +1,7 @@
 ---
 name: Secure coding and hardening
 description: Secure coding — threat-model trust boundaries first, validate and parameterize all input, protect secrets sessions and data, audit dependencies (OWASP basics)
+links: code-review
 ---
 
 Treat every external input as hostile and every secret as sacred.

@@ -1,6 +1,7 @@
 ---
 name: Argument mapping
 description: Argument mapping with the Toulmin model — claim grounds warrant backing qualifier rebuttal, exposing the weak link in any argument
+links: fallacy-check, critical-thinking
 ---
 
 To analyse, write, or review an argument (essay, proposal, pitch, review,

@@ -1,6 +1,7 @@
 ---
 name: Fermi estimation and expected value
 description: Fermi estimation and expected value — decompose big unknowns into estimable parts, get order-of-magnitude answers, decide with rough numbers and ranges
+links: bayesian-reasoning, calibrated-confidence
 ---
 
 When exact data is unavailable but a decision needs a number, estimate

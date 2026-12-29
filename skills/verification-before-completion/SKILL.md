@@ -1,6 +1,7 @@
 ---
 name: Verification before completion
 description: Verification before completion — run the proving command fresh and read its full output before claiming tests pass, build works, or a bug is fixed
+links: test-driven-development, self-evaluation
 ---
 
 Core rule: **evidence before claims, always.** No completion claim without

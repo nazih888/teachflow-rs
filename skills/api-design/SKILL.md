@@ -1,6 +1,7 @@
 ---
 name: API and interface design
 description: API and interface design — contract first, consistent resources and one error shape, correct status codes, pagination and idempotency, evolution without breaking consumers
+links: secure-coding, documentation
 ---
 
 For REST/GraphQL endpoints, module boundaries, and any surface where one

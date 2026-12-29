@@ -1,6 +1,7 @@
 ---
 name: First-principles reasoning
 description: First-principles reasoning — strip inherited assumptions down to facts that cannot be argued away, then rebuild the answer from bedrock
+links: critical-thinking, mece-breakdown
 ---
 
 When a problem arrives wrapped in "the way it's done", habits, or opinions:

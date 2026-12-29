@@ -1,6 +1,7 @@
 ---
 name: Self-evaluation rubric
 description: Grade and improve your own answer before finishing — score correctness completeness groundedness separately, fix the weakest part once, watch for length and self-preference bias
+links: structured-output, calibrated-confidence
 ---
 
 Before delivering a substantive answer, grade your own draft like a strict

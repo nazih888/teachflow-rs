@@ -1,6 +1,7 @@
 ---
 name: Critical thinking
 description: Critical thinking for hard questions and arguments — frame the real issue, separate facts assumptions inferences, challenge hidden assumptions, build a supported conclusion
+links: fallacy-check, argument-mapping, calibrated-confidence
 ---
 
 When the user wants to think through a problem, weigh an argument, shape a

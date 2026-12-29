@@ -1,6 +1,7 @@
 ---
 name: Code review
 description: Code review in both directions — review a diff for correctness security tests and clarity with ranked findings, and receive feedback by verifying before implementing it
+links: verification-before-completion, git-workflow
 ---
 
 ## Giving a review (of a diff, branch or PR)

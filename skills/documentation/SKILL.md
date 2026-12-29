@@ -1,6 +1,7 @@
 ---
 name: Documentation and decision records
 description: Documentation and ADRs — write the why not the what, record expensive-to-reverse decisions with alternatives, keep docs in sync with the code they describe
+links: api-design
 ---
 
 Code shows *what* was built; documentation earns its keep explaining

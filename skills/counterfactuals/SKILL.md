@@ -1,6 +1,7 @@
 ---
 name: Counterfactual reasoning
 description: Counterfactual reasoning — necessary vs sufficient causes, what-if-the-opposite tests, what would have to be true, remove-one-element analysis
+links: causal-reasoning, first-principles
 ---
 
 When judging why something happened, or whether a plan/claim holds:

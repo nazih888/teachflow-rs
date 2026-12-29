@@ -1,6 +1,7 @@
 ---
 name: MECE breakdown
 description: MECE decomposition — split any problem into mutually exclusive collectively exhaustive parts so nothing is missed or double-counted
+links: deep-resolve, implementation-planning
 ---
 
 When a problem, list, budget, plan or set of causes feels too big or

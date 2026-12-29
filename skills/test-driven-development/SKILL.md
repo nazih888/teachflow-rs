@@ -1,6 +1,7 @@
 ---
 name: Test-driven development
 description: Test-driven development — write a failing test first, watch it fail for the right reason, minimal code to green, then refactor with tests staying green
+links: verification-before-completion, systematic-debugging
 ---
 
 For new features, bug fixes and behaviour changes, work red-green-refactor.
