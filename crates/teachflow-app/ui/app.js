@@ -1368,6 +1368,8 @@ function settingsDialog() {
       button(t('api_local_coder'), () => { base.value = 'http://localhost:11434/v1'; name.value = 'qwen2.5-coder:1.5b'; }),
       button(t('api_local_bitnet'), () => { base.value = 'http://localhost:8080/v1'; name.value = 'BitNet-b1.58-2B-4T'; })),
     el('div.row', null,
+      button(t('api_local_feather'), () => { base.value = 'http://localhost:8080/v1'; name.value = 'BitNet-b1.58-2B-4T'; })),
+    el('div.row', null,
       button(t('api_network_exo'), () => { base.value = 'http://localhost:52415/v1'; name.value = ''; }),
       button(t('api_network_mesh'), () => { base.value = 'http://localhost:9337/v1'; name.value = ''; }),
       button(t('api_network_lan'), () => { base.value = 'http://192.168.1.100:8080/v1'; name.value = ''; })),

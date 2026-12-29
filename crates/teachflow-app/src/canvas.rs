@@ -22,6 +22,15 @@ Teachflow will simply start fresh.\n";
 
 /// The file is kept near this size; older lessons roll off the top.
 const MAX_FILE_CHARS: usize = 48_000;
+/// Teachflow's drive, woven into every prompt and every skill it writes:
+/// finish completely and verifiably, in the fewest reliable steps, reusing
+/// what it has already learned — and whenever a step has no effect, change
+/// approach instead of repeating it. Quality and speed are not extras;
+/// they are how the next attempt gets better than the last.
+pub fn drive_block() -> &'static str {
+    "DRIVE — be thirsty: reach the goal completely, and prove it with evidence before saying done. Prefer the fewest reliable steps: search boxes, shortcuts and direct addresses beat long click trails; batch independent reads. Reuse the Canvas lessons and skills above before inventing a new way. If a click or step has no effect, change approach — never repeat the same thing and hope. Quality first, speed second, shortcuts never at the cost of either. When something unexpected happens, note the lesson so it is never paid for twice."
+}
+
 
 pub fn canvas_path(state_dir: &Path) -> PathBuf {
     state_dir.join("canvas.md")
@@ -67,8 +76,9 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
         clip(&steps.join(" → "), 300)
     };
     let entry = format!(
-        "\n## {when} — {outcome}\n- Goal: {}\n- Plan: {}\n- Note: {}\n",
+        "\n## {when} — {outcome}\n- Goal: {}\n- Plan ({} steps): {}\n- Note: {}\n",
         clip(&one_line(goal), 180),
+        steps.len(),
         plan,
         clip(&one_line(note), 300)
     );
@@ -168,8 +178,13 @@ pub fn draft_skill(
         body.push_str(&format!("links: {link}\n"));
     }
     body.push_str("---\n\n");
+    let heading = if outcome == "completed" {
+        "What worked (the plan, in order)"
+    } else {
+        "What was tried (the task did not finish — a lesson in what to avoid or change, not a recipe)"
+    };
     body.push_str(&format!(
-        "Learned {} from a task that ended as: {}.\n\nGoal was: {}\n\nWhat worked (the plan, in order):\n",
+        "Learned {} from a task that ended as: {}.\n\nGoal was: {}\n\n{heading}:\n",
         Utc::now().format("%Y-%m-%d"),
         outcome,
         goal_one
@@ -186,7 +201,7 @@ pub fn draft_skill(
         body.push_str(&format!("\nLesson note: {}\n", clip(&note_one, 300)));
     }
     body.push_str(
-        "\nReuse this approach where it fits the current files and pages — it is experience distilled from one task, not a fixed script. Teachflow wrote this skill itself; edit or delete it freely.\n",
+        "\n## Thirst — faster and better next time\n- Fewest reliable steps: prefer search boxes, shortcuts and direct addresses over long click trails; batch independent reads instead of one-by-one.\n- Verify with evidence before saying done; if a step had no effect, change approach instead of repeating it.\n- Reuse this skill and the Canvas standing lessons before inventing a new way; improve this skill when you learn something better.\n\nReuse this approach where it fits the current files and pages — it is experience distilled from one task, not a fixed script. Teachflow wrote this skill itself; edit or delete it freely.\n",
     );
     std::fs::write(dir.join("SKILL.md"), body).ok()?;
     Some(dir)
@@ -276,7 +291,26 @@ mod tests {
             ""
         )
         .is_none());
-        assert_eq!(crate::skills::load(home.path()).len(), 1);
+        // A failed task also teaches: it drafts a lesson-skill.
+        let failed = draft_skill(
+            home.path(),
+            "Book train tickets for Friday",
+            "failed",
+            &["Search trains".into()],
+            "the site hid prices behind sign-in",
+        )
+        .expect("failed-task draft created");
+        let failed_text = std::fs::read_to_string(failed.join("SKILL.md")).unwrap();
+        assert!(failed_text.contains("did not finish"), "{failed_text}");
+        assert!(failed_text.contains("Thirst"), "{failed_text}");
+        assert_eq!(crate::skills::load(home.path()).len(), 2);
+    }
+
+    #[test]
+    fn drive_block_demands_verified_speed() {
+        let drive = drive_block();
+        assert!(drive.contains("evidence"));
+        assert!(drive.contains("fewest reliable steps"));
     }
 
     #[test]

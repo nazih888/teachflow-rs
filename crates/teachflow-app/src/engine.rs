@@ -2576,6 +2576,7 @@ impl Engine {
                     self.files.state_dir().map(|d| d.display().to_string()).unwrap_or_default()
                 ));
             }
+            analysis_prompt.push_str(&format!("\n\n{}\n", crate::canvas::drive_block()));
             let mut attempts = 0;
             let analyzed = loop {
                 attempts += 1;
@@ -3301,6 +3302,7 @@ impl Engine {
                     ),
                     _ => prompt,
                 };
+            let prompt = format!("{}\n\n---\n{prompt}", crate::canvas::drive_block());
             let _turn_nonce = self.new_turn_nonce();
             let brain = self.current_brain();
             let answer = match self.until_stopped(brain.decide(&prompt, &world)).await {
@@ -4263,9 +4265,11 @@ impl Engine {
                 &steps,
                 final_message.as_deref().or(error_msg.as_deref()).unwrap_or(""),
             );
-            if phase == EnginePhase::Completed {
+            if matches!(phase, EnginePhase::Completed | EnginePhase::Failed) {
                 // Growth: a finished task also drafts a reusable skill
                 // from itself, filed under ~/.teachflow/skills/auto-*.
+                // A failed task teaches too — its draft is a lesson in
+                // what to avoid, so mistakes are only paid for once.
                 if let Some(home) = &self.options.home {
                     let _ = crate::canvas::draft_skill(
                         home,

@@ -857,6 +857,58 @@ impl BrowserAdapter {
         Ok(value)
     }
 
+    /// Codex-grade click targeting: find a point inside the element's box
+    /// where the element is actually the topmost hit — not covered by an
+    /// overlay or sticky bar — trying the center first, then edge midpoints
+    /// and corners. Returns (x, y, verified_hit); `None` when the page
+    /// could not be asked.
+    async fn verified_click_point(
+        &self,
+        client: &mut CdpClient,
+        ref_id: &str,
+        ox: f64,
+        oy: f64,
+        w: f64,
+        h: f64,
+    ) -> Option<(f64, f64, bool)> {
+        let num = |v: f64| serde_json::to_string(&v).unwrap_or_else(|_| "0".to_string());
+        let expr = format!(
+            r#"(function(){{
+                const refs = window.__tfRefs;
+                if (!refs || !refs.get({r})) return {{ hit:false }};
+                const el = refs.get({r});
+                const pts = [[0.5,0.5],[0.25,0.5],[0.75,0.5],[0.5,0.25],[0.5,0.75],[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]];
+                for (const [fx, fy] of pts) {{
+                    const px = {x0} + {wd} * fx;
+                    const py = {y0} + {ht} * fy;
+                    const hit = document.elementFromPoint(px, py);
+                    if (hit && (hit === el || el.contains(hit) || hit.contains(el))) {{
+                        return {{ hit:true, x:px, y:py }};
+                    }}
+                }}
+                return {{ hit:false, x:{cx}, y:{cy} }};
+            }})()"#,
+            r = serde_json::to_string(ref_id).unwrap_or_else(|_| "\"\"".to_string()),
+            x0 = num(ox),
+            y0 = num(oy),
+            wd = num(w),
+            ht = num(h),
+            cx = num(ox + w / 2.0),
+            cy = num(oy + h / 2.0)
+        );
+        let value = client.evaluate(&expr).await.ok()?;
+        let hit = value.get("hit").and_then(|v| v.as_bool()).unwrap_or(false);
+        let x = value
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(ox + w / 2.0);
+        let y = value
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(oy + h / 2.0);
+        Some((x, y, hit))
+    }
+
     async fn action_click(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
         let mut client = self.connect(tab_id).await?;
         let info = match self.ensure_visible(&mut client, ref_id).await {
@@ -866,10 +918,8 @@ impl BrowserAdapter {
                 return Err(err);
             }
         };
-        let x = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
-        let y = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if width < 1.0 || height < 1.0 {
@@ -878,6 +928,13 @@ impl BrowserAdapter {
                 "{ref_id} has no clickable size"
             )));
         }
+        let (x, y, verified) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, Some(hit)),
+            None => (ox + width / 2.0, oy + height / 2.0, None),
+        };
         let label = info
             .get("label")
             .and_then(|v| v.as_str())
@@ -917,24 +974,30 @@ impl BrowserAdapter {
             )
             .await
             .map_err(ComputerError::Cdp)?;
-        sleep(Duration::from_millis(260)).await;
+        sleep(Duration::from_millis(120)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(8)).await;
         let (url, title) = self.page_info(&mut client).await;
         let details = Self::page_details(&mut client).await;
         client.close().await;
+        let cover_note = if verified == Some(false) {
+            "; warning: the click point is covered by another element — the click may have missed"
+        } else {
+            ""
+        };
         let mut out = ActionResult::ok(format!(
             "Clicked [{ref_id}] {} \"{}\"; now on {} — \"{}\"{}",
             role,
             label,
             if url.is_empty() { "(unknown address)" } else { &url },
             title,
-            details.summary()
+            format!("{}{}", details.summary(), cover_note)
         ));
         out.mutated = true;
         out.navigated = true;
         out.data = json!({
             "ref": ref_id, "label": label, "role": role,
-            "url": url, "title": title, "ready": ready, "details": details.summary()
+            "url": url, "title": title, "ready": ready, "details": details.summary(),
+            "point": [x, y], "verified_hit": verified
         });
         Ok(out)
     }
@@ -1265,10 +1328,17 @@ impl BrowserAdapter {
             .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
             .unwrap_or_default();
         let info = self.ensure_visible(&mut client, ref_id).await?;
-        let x = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
-        let y = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (x, y, _) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, hit),
+            None => (ox + width / 2.0, oy + height / 2.0, true),
+        };
         let _ = client
             .call(
                 "Input.dispatchMouseEvent",

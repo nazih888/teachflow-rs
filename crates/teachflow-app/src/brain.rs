@@ -79,7 +79,9 @@ pub fn local_model_advice(ram_gb: f64) -> String {
     if ram_gb <= 0.0 {
         return "RAM unknown: start with qwen2.5:1.5b-instruct (Q4, ~1 GB) or BitNet-b1.58-2B-4T (~1.1 GB file, ~1.2 GB RAM, English-strong). The whole model plus context must fit in RAM; swapping to disk is a cliff, not a slowdown.".into();
     }
-    if ram_gb < 4.0 {
+    if ram_gb < 2.0 {
+        format!("About {ram_gb:.0} GB RAM — feather tier (watch-class hardware): run a 1.58-bit ternary model such as BitNet-b1.58-2B-4T via bitnet.cpp/llama.cpp (~1.2 GB RAM total), or a 700M-class GGUF at Q4 (~0.5 GB). Teachflow itself stays light: keep the context at 2048, one step at a time, close every other app. Expect minutes per step — simple goals only, but it genuinely runs.")
+    } else if ram_gb < 4.0 {
         format!("About {ram_gb:.0} GB RAM: use a ~1 GB model — qwen2.5:1.5b-instruct (Q4) or BitNet-b1.58-2B-4T (1.58-bit ternary, ~1.2 GB RAM, fast per token, small 4k context, weak non-English). Expect simple steps only, minutes each.")
     } else if ram_gb < 8.0 {
         format!("About {ram_gb:.0} GB RAM: qwen2.5:3b-instruct (Q4, ~2 GB of weights) is the sweet spot; qwen2.5-coder:1.5b for coding-only work. Keep at least 2 GB free so the model never swaps to disk. Speed ceiling is roughly RAM bandwidth divided by model size per token, so smaller really is faster here.")
@@ -209,7 +211,19 @@ impl HttpBrain {
         // model that wanders off at high temperature breaks JSON anyway:
         // keep local answers deterministic and not overlong (each token is
         // seconds on old hardware). Cloud brains keep what was configured.
-        let (temperature, max_tokens) = if local {
+        // Feather profile: tiny/ternary models (BitNet 1.58-bit, sub-1B)
+        // on watch-class hardware. Every token is precious — cap replies
+        // hard so a step finishes in seconds-to-a-minute, not forever.
+        let tiny = {
+            let m = model.to_lowercase();
+            m.contains("bitnet") || m.contains("700m") || m.contains("0.5b") || m.contains("350m")
+        };
+        let (temperature, max_tokens) = if local && tiny {
+            (
+                temperature.min(0.2),
+                if max_tokens == 0 { 700 } else { max_tokens.min(700) },
+            )
+        } else if local {
             (
                 temperature.min(0.3),
                 if max_tokens == 0 { 1200 } else { max_tokens.min(1600) },
@@ -247,7 +261,7 @@ impl HttpBrain {
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object."
+                    "content": format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
                 },
                 { "role": "user", "content": prompt }
             ]
@@ -381,7 +395,7 @@ impl BrainProvider for CompositeBrain {
         prompt: &str,
     ) -> Result<GoalAnalysis, BrainError> {
         let question = format!(
-            "I need to get something done using a web browser and computer tools. The goal is:\n\n{raw_goal}\n\nWhat is the best way to do it? Give me a practical step-by-step plan: each step in order, which websites or tools to use, what to look for or check at each step, and any pitfalls to avoid. Plain text, concise — no JSON."
+            "I need to get something done using a web browser and computer tools. The goal is:\n\n{raw_goal}\n\nWhat is the best way to do it? Give me a practical step-by-step plan: each step in order, which websites or tools to use, what to look for or check at each step, and any pitfalls to avoid. Be thirsty for quality and speed: reach the goal in the fewest reliable steps, verify each step with evidence, and reuse what already works instead of repeating blindly. Plain text, concise — no JSON."
         );
         let advice = self
             .advisor
@@ -800,6 +814,20 @@ mod tests {
     }
 
     #[test]
+    fn feather_models_are_capped_harder() {
+        let tiny = HttpBrain::new(
+            "http://localhost:8080/v1",
+            None,
+            "BitNet-b1.58-2B-4T",
+            0.7,
+            4000,
+        )
+        .unwrap();
+        assert!(tiny.temperature <= 0.2);
+        assert_eq!(tiny.max_tokens, 700);
+    }
+
+    #[test]
     fn local_brain_caps_tokens_and_temperature_cloud_unchanged() {
         let local = HttpBrain::new("http://localhost:11434/v1", None, "m", 0.9, 4000).unwrap();
         assert!(local.json_mode);
@@ -845,6 +873,7 @@ mod tests {
         assert!(local_model_advice(6.0).contains("3b-instruct"));
         assert!(local_model_advice(12.0).contains("7B"));
         assert!(local_model_advice(32.0).contains("MoE"));
+        assert!(local_model_advice(1.5).contains("feather"));
         assert!(local_model_advice(0.0).contains("RAM unknown"));
     }
 
