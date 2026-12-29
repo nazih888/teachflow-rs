@@ -961,6 +961,10 @@ function drawStart() {
     return chat === modelChat() && usable(chat.status) ? t('st_in_use') : t('st_' + chat.status);
   };
   const others = S.browser.chats.filter((c) => !S.sites.some((s) => originOf(s.url) === originOf(c.url)));
+  const localModel = () => attempt(async () => {
+    S.settings = await api('/api/model', { kind: 'local' });
+    drawAll();
+  });
   $('startPage').replaceChildren(
     el('h2', null, t('start_title')), el('p.muted', null, t('start_text')),
     el('div.sites', null, ...S.sites.concat(others).map((site) => el('button.site', { type: 'button', onclick: () => pickChat(site.url) },
@@ -969,8 +973,10 @@ function drawStart() {
       el('input', { type: 'text', id: 'customSite', placeholder: t('custom_site_ph'), dir: 'ltr' }),
       el('button.link', { type: 'button', onclick: () => { const v = $('customSite').value.trim(); if (v) pickChat(v); } }, t('custom_site_add'))),
     el('p.muted', null, t('custom_site_hint')),
+    ...(S.settings.local_status ? [el('p.muted', null, S.settings.local_status)] : []),
     ...(S.browser.error ? [el('div.problem', { dir: 'auto' }, S.browser.error)] : []),
     el('div.links', null,
+      el('button.link', { type: 'button', onclick: localModel }, t('use_local')),
       el('button.link', { type: 'button', onclick: settingsDialog }, t('use_key'))));
 }
 

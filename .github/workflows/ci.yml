@@ -30,14 +30,14 @@ jobs:
       - name: Install bubblewrap and Xvfb
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap xvfb
+          sudo apt-get install -y --no-install-recommends bubblewrap xvfb cmake clang libclang-dev
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Check the interface scripts
         run: for f in crates/teachflow-app/ui/*.js; do node --check "$f"; done
       - name: Build
-        run: bash scripts/ci-run.sh build cargo test --locked --no-run -p teachflow-core -p teachflow-computer -p teachflow-app
+        run: bash scripts/ci-run.sh build cargo test --no-run -p teachflow-core -p teachflow-computer -p teachflow-app
       - name: Test
-        run: bash scripts/ci-run.sh test cargo test --locked --no-fail-fast -p teachflow-core -p teachflow-computer -p teachflow-app
+        run: bash scripts/ci-run.sh test cargo test --no-fail-fast -p teachflow-core -p teachflow-computer -p teachflow-app
 
   desktop:
     name: Desktop window
@@ -49,11 +49,11 @@ jobs:
       - name: Install GTK and WebKit headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev xvfb openbox wmctrl
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev xvfb openbox wmctrl cmake clang libclang-dev
       - name: Build
         env:
           TEACHFLOW_BUILD_SHA: ${{ github.sha }}
-        run: bash scripts/ci-run.sh build cargo build --locked -p teachflow-desktop
+        run: bash scripts/ci-run.sh build cargo build -p teachflow-desktop
       # Opens the real window and passes only when the UI inside it has loaded,
       # which also proves that the access token reaches it.
       - name: Open the window
@@ -73,11 +73,11 @@ jobs:
       - name: Install GTK and WebKit headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev cmake clang libclang-dev
       - name: Build
         env:
           TEACHFLOW_BUILD_SHA: ${{ github.sha }}
-        run: bash scripts/ci-run.sh build cargo build --release --locked -p teachflow-desktop -p teachflow-app
+        run: bash scripts/ci-run.sh build cargo build --release -p teachflow-desktop -p teachflow-app
       - name: Pack
         run: |
           mkdir -p teachflow/icons

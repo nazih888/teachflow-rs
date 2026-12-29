@@ -355,6 +355,43 @@ async fn projects_are_folders_that_exist_and_are_not_ours() {
 }
 
 #[tokio::test]
+async fn a_fresh_app_prepares_its_own_model_instead_of_the_demo() {
+    std::env::set_var("TEACHFLOW_NO_AUTO_MODEL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(
+        dir.path().to_path_buf(),
+        ServerDefaults {
+            brain: BrainSettings { kind: BrainProviderKind::Chat, ..Default::default() },
+            browser: BrowserSettings::default(),
+            options: EngineOptions::default(),
+            mock: false,
+            brain_chosen: false,
+        },
+    );
+    let server = Server::run(state).await;
+    // Nothing chosen yet: a message is refused, and the refusal explains
+    // the built-in model instead of silently running anything.
+    let refused = server.post("/api/messages", json!({ "text": "hello" })).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(refused.json::<Value>().await.unwrap()["code"], "choose_model");
+    // Preparing the built-in model runs by itself at startup and reports in
+    // (here: skipped by the test environment, no download in CI).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let state: Value = server.signed_get("/api/state").await.json().await.unwrap();
+        let status = state["settings"]["local_status"].as_str().unwrap_or("");
+        if status.contains("skipped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "local_status never reported: {state}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Still nothing chosen: the demo is never the silent default.
+    let state: Value = server.signed_get("/api/state").await.json().await.unwrap();
+    assert!(state["settings"]["model"].is_null());
+}
+
+#[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;

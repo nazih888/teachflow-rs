@@ -449,6 +449,243 @@ impl BrainProvider for CompositeBrain {
 }
 
 // ---------------------------------------------------------------------------
+// EmbeddedBrain — the model inside Teachflow itself
+// ---------------------------------------------------------------------------
+
+/// Teachflow's own brain: a GGUF model running in-process through
+/// llama.cpp on this computer's CPU and RAM. No server to install or
+/// start and no sign-in — the weights are downloaded once into
+/// Teachflow's data folder (see `crate::embedded`) and every reply is
+/// generated locally. Generation is serialized (one reply at a time) on
+/// a blocking thread, so a slow CPU never freezes the UI.
+pub struct EmbeddedBrain {
+    name: String,
+    model_path: std::path::PathBuf,
+    ctx_size: u32,
+    temperature: f32,
+    max_tokens: u32,
+    loaded: Arc<std::sync::Mutex<Option<LoadedEmbedded>>>,
+}
+
+struct LoadedEmbedded {
+    backend: llama_cpp_2::llama_backend::LlamaBackend,
+    model: llama_cpp_2::model::LlamaModel,
+}
+
+impl EmbeddedBrain {
+    pub fn from_settings(settings: &crate::setup::BrainSettings) -> Result<Self, BrainError> {
+        let model_path = std::path::PathBuf::from(settings.model_path.trim());
+        if model_path.as_os_str().is_empty() {
+            return Err(BrainError::NotConfigured(
+                "the built-in model has no file yet (it downloads on first use)".into(),
+            ));
+        }
+        Ok(Self {
+            name: "embedded".to_string(),
+            model_path,
+            ctx_size: crate::embedded::context_size_for_ram(crate::embedded::pc_ram_gb()),
+            temperature: settings.temperature,
+            max_tokens: if settings.max_tokens == 0 { 1200 } else { settings.max_tokens.min(1200) },
+            loaded: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
+    async fn complete(
+        &self,
+        system: &str,
+        prompt: &str,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<String, BrainError> {
+        let text = chatml_prompt(system, prompt);
+        let loaded = self.loaded.clone();
+        let path = self.model_path.clone();
+        let ctx_size = self.ctx_size;
+        tokio::task::spawn_blocking(move || {
+            generate_embedded(loaded, &path, ctx_size, &text, temperature, max_tokens)
+        })
+        .await
+        .map_err(|e| BrainError::Request(format!("embedded model task failed: {e}")))?
+    }
+
+    fn json_system() -> String {
+        format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
+    }
+
+    async fn ask_json<T>(
+        &self,
+        prompt: &str,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<T, BrainError> {
+        let temperature = self.temperature.min(0.3);
+        let reply = self
+            .complete(&Self::json_system(), prompt, temperature, self.max_tokens)
+            .await?;
+        match parse(&reply) {
+            Ok(value) => Ok(value),
+            Err(first_error) => {
+                tracing::warn!(error = %first_error, "embedded model reply failed to parse; retrying once with a repair instruction");
+                let repair = format!(
+                    "{prompt}\n\n---\nYour previous reply could not be used: {first_error}\nReply again with ONLY the single valid JSON object required above. No markdown fences, no prose."
+                );
+                let second = self
+                    .complete(&Self::json_system(), &repair, temperature, self.max_tokens)
+                    .await?;
+                parse(&second).map_err(|err| {
+                    BrainError::InvalidResponse(format!(
+                        "model reply was still invalid after one repair attempt: {err}"
+                    ))
+                })
+            }
+        }
+    }
+}
+
+/// ChatML wrapping for the Qwen2.5 instruct models Teachflow downloads.
+fn chatml_prompt(system: &str, prompt: &str) -> String {
+    format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+}
+
+fn generate_embedded(
+    loaded: Arc<std::sync::Mutex<Option<LoadedEmbedded>>>,
+    model_path: &std::path::Path,
+    ctx_size: u32,
+    prompt: &str,
+    temperature: f32,
+    max_tokens: u32,
+) -> Result<String, BrainError> {
+    use llama_cpp_2::context::params::LlamaContextParams;
+    use llama_cpp_2::llama_batch::LlamaBatch;
+    use llama_cpp_2::model::params::LlamaModelParams;
+    use llama_cpp_2::sampling::LlamaSampler;
+    use std::num::NonZeroU32;
+
+    let mut guard = loaded
+        .lock()
+        .map_err(|_| BrainError::Request("embedded model lock poisoned".into()))?;
+    if guard.is_none() {
+        let backend = llama_cpp_2::llama_backend::LlamaBackend::init()
+            .map_err(|e| BrainError::Request(format!("llama backend init failed: {e:?}")))?;
+        let model_params = LlamaModelParams::default();
+        let model =
+            llama_cpp_2::model::LlamaModel::load_from_file(&backend, model_path, &model_params)
+                .map_err(|e| {
+                    BrainError::Request(format!(
+                        "cannot load model {}: {e:?}",
+                        model_path.display()
+                    ))
+                })?;
+        *guard = Some(LoadedEmbedded { backend, model });
+    }
+    let loaded = guard.as_ref().expect("just loaded");
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8) as i32;
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(Some(NonZeroU32::new(ctx_size.max(512)).expect("non-zero")))
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads);
+    let mut ctx = loaded
+        .model
+        .new_context(&loaded.backend, ctx_params)
+        .map_err(|e| BrainError::Request(format!("cannot create llama context: {e:?}")))?;
+    let n_ctx = ctx.n_ctx() as usize;
+    let budget = n_ctx
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(16)
+        .max(64);
+    let vocab = loaded.model.vocab();
+    let mut tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    if tokens.len() > budget {
+        // Keep the instructions at the start and the latest state at the
+        // end; drop the middle of an over-long prompt.
+        let head = budget / 4;
+        let tail = tokens.split_off(tokens.len() - (budget - head));
+        tokens.truncate(head);
+        tokens.extend(tail);
+    }
+    let mut batch = LlamaBatch::new(ctx_size as usize, 1);
+    let last = tokens.len().saturating_sub(1) as i32;
+    for (i, token) in tokens.iter().enumerate() {
+        batch
+            .add(*token, i as i32, &[0], i as i32 == last)
+            .map_err(|e| BrainError::Request(format!("llama batch failed: {e:?}")))?;
+    }
+    ctx.decode(&mut batch)
+        .map_err(|e| BrainError::Request(format!("llama decode failed: {e:?}")))?;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(1234)
+        | 1;
+    let mut sampler = if temperature <= 0.05 {
+        LlamaSampler::chain_simple([LlamaSampler::dist(seed), LlamaSampler::greedy()])
+    } else {
+        LlamaSampler::chain_simple([
+            LlamaSampler::top_k(40),
+            LlamaSampler::top_p(0.95, 1),
+            LlamaSampler::temp(temperature),
+            LlamaSampler::dist(seed),
+        ])
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut n_cur = batch.n_tokens();
+    let n_ctx_i = n_ctx as i32;
+    let mut generated: u32 = 0;
+    while generated < max_tokens && n_cur < n_ctx_i {
+        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        sampler.accept(token);
+        if vocab.is_eog(token) {
+            break;
+        }
+        bytes.extend_from_slice(&vocab.token_to_piece(token, true, None));
+        generated += 1;
+        batch.clear();
+        batch
+            .add(token, n_cur, &[0], true)
+            .map_err(|e| BrainError::Request(format!("llama batch failed: {e:?}")))?;
+        n_cur += 1;
+        if generated < max_tokens {
+            ctx.decode(&mut batch)
+                .map_err(|e| BrainError::Request(format!("llama decode failed: {e:?}")))?;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+#[async_trait]
+impl BrainProvider for EmbeddedBrain {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        let temperature = if self.temperature <= 0.3 { 0.7 } else { self.temperature.min(0.7) };
+        self.complete(
+            "Answer the user's message directly and helpfully in plain text. No JSON and no code fences unless the user asks for them.",
+            prompt,
+            temperature,
+            700,
+        )
+        .await
+    }
+
+    async fn analyze(
+        &self,
+        _raw_goal: &str,
+        _baseline: &TaskSpec,
+        prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        self.ask_json(prompt, protocol::parse_goal_analysis).await
+    }
+
+    async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
+        self.ask_json(prompt, |text| protocol::parse_decision(text, world)).await
+    }
+}
+
+// ---------------------------------------------------------------------------
 // DemoBrain — deterministic, world-aware, offline
 // ---------------------------------------------------------------------------
 
@@ -1172,5 +1409,13 @@ mod tests {
         let text = brain.ask_text("what is your name").await.unwrap();
         assert!(text.contains("offline demo"), "{text}");
         assert!(text.contains("no AI model is connected"), "{text}");
+    }
+
+    #[test]
+    fn chatml_prompt_wraps_system_and_user() {
+        let text = chatml_prompt("SYS", "hello");
+        assert!(text.starts_with("<|im_start|>system\nSYS<|im_end|>"), "{text}");
+        assert!(text.contains("<|im_start|>user\nhello<|im_end|>"), "{text}");
+        assert!(text.trim_end().ends_with("<|im_start|>assistant"), "{text}");
     }
 }

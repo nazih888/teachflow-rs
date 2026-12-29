@@ -27,6 +27,7 @@ pub enum BrainProviderKind {
     Http,
     Demo,
     Chat,
+    Embedded,
 }
 
 impl BrainProviderKind {
@@ -35,6 +36,7 @@ impl BrainProviderKind {
             BrainProviderKind::Http => "http",
             BrainProviderKind::Demo => "demo",
             BrainProviderKind::Chat => "chat",
+            BrainProviderKind::Embedded => "embedded",
         }
     }
 
@@ -43,6 +45,7 @@ impl BrainProviderKind {
             "http" | "openai" | "api" => Some(BrainProviderKind::Http),
             "demo" | "mock" | "scripted" => Some(BrainProviderKind::Demo),
             "chat" | "web" | "browser" => Some(BrainProviderKind::Chat),
+            "embedded" | "local" | "builtin" | "self" => Some(BrainProviderKind::Embedded),
             _ => None,
         }
     }
@@ -70,6 +73,9 @@ pub struct BrainSettings {
     /// (see `CompositeBrain`); this brain then executes its steps.
     #[serde(default)]
     pub advisor: bool,
+    /// GGUF file for the built-in (embedded) brain. Empty for other kinds.
+    #[serde(default)]
+    pub model_path: String,
 }
 
 impl Default for BrainSettings {
@@ -86,6 +92,7 @@ impl Default for BrainSettings {
             chat_url: DEFAULT_CHAT_URL.to_string(),
             chat_timeout_secs: 300,
             advisor: false,
+            model_path: String::new(),
         }
     }
 }
@@ -173,6 +180,7 @@ pub fn build_borrowing_runtime(req: RuntimeRequest, borrowed: Borrowed) -> anyho
             }
         }
         (BrainProviderKind::Chat, None) => return Err(anyhow!("the chat is not open")),
+        (BrainProviderKind::Embedded, _) => Arc::new(crate::brain::EmbeddedBrain::from_settings(&req.brain)?),
         (BrainProviderKind::Demo, _) => Arc::new(DemoBrain::new()),
     };
     options.brain_url_markers = borrowed.chat_markers;
@@ -212,6 +220,12 @@ impl Runtime {
         });
         engine
     }
+}
+
+pub(crate) fn build_embedded_brain(
+    settings: &BrainSettings,
+) -> anyhow::Result<Arc<dyn BrainProvider>> {
+    Ok(Arc::new(crate::brain::EmbeddedBrain::from_settings(settings)?))
 }
 
 pub(crate) fn build_http_brain(
@@ -286,6 +300,7 @@ pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> a
 
     let brain: Arc<dyn BrainProvider> = match req.brain.kind {
         BrainProviderKind::Http => build_http_brain(&req.brain)?,
+        BrainProviderKind::Embedded => Arc::new(crate::brain::EmbeddedBrain::from_settings(&req.brain)?),
         BrainProviderKind::Demo => Arc::new(DemoBrain::new()),
         BrainProviderKind::Chat => {
             let chat_url = if req.brain.chat_url.trim().is_empty() {

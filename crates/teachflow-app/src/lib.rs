@@ -6,6 +6,7 @@ pub mod canvas;
 pub mod kernel;
 pub mod chat_brain;
 pub mod desk;
+pub mod embedded;
 pub mod engine;
 pub mod hub;
 pub mod server;

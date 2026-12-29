@@ -343,6 +343,10 @@ pub enum ModelChoice {
     Chat { url: String },
     Http { base_url: String, model: String },
     Demo,
+    /// The model inside Teachflow itself (see `crate::embedded`):
+    /// weights on this disk, inference on this CPU/RAM, nothing else
+    /// to install or sign in to.
+    Local,
 }
 
 /// A site the user signed in to by hand in the browser panel. Teachflow

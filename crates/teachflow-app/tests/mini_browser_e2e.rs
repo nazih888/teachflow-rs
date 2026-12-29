@@ -251,6 +251,7 @@ impl Dashboard {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_in_inside_the_app_then_the_chat_works_in_the_background() {
+    std::env::set_var("TEACHFLOW_NO_AUTO_MODEL", "1");
     let home = tempfile::tempdir().unwrap();
     if let Err(e) = resolve_chrome(&BrowserConfig::for_workspace(home.path(), true)) {
         assert!(std::env::var_os("TEACHFLOW_REQUIRE_CHROME").is_none(), "{e}");

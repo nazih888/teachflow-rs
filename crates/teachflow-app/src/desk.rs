@@ -77,6 +77,10 @@ pub struct Desk {
     screen: Arc<ScreenDesk>,
     /// Permission choices shared with the running task, changeable live.
     live: Arc<LiveSettings>,
+    /// What preparing the built-in model last reported (shown in the
+    /// chooser and settings). Empty when it has nothing to say.
+    local_status: Mutex<String>,
+    local_hunting: std::sync::atomic::AtomicBool,
 }
 
 pub fn model_name(model: &ModelChoice) -> String {
@@ -89,6 +93,7 @@ pub fn model_name(model: &ModelChoice) -> String {
         }),
         ModelChoice::Http { model, .. } => model.clone(),
         ModelChoice::Demo => "Demo".into(),
+        ModelChoice::Local => "This computer".into(),
     }
 }
 
@@ -132,6 +137,11 @@ mod tests {
     }
 
     #[test]
+    fn the_embedded_choice_is_named_for_this_computer() {
+        assert_eq!(model_name(&ModelChoice::Local), "This computer");
+    }
+
+    #[test]
     fn the_default_brain_is_a_real_chat_not_the_demo() {
         assert!(matches!(
             crate::setup::BrainSettings::default().kind,
@@ -150,6 +160,7 @@ impl Desk {
             // Named on the command line, so it goes before the last choice.
             let brain = &defaults.brain;
             saved.model = Some(match brain.kind {
+                BrainProviderKind::Embedded => ModelChoice::Local,
                 BrainProviderKind::Demo => ModelChoice::Demo,
                 BrainProviderKind::Http => ModelChoice::Http {
                     base_url: brain.base_url.clone(),
@@ -188,7 +199,7 @@ impl Desk {
             allow_sign_up: saved.allow_sign_up.unwrap_or(defaults.options.allow_sign_up),
             allow_browsing: defaults.options.allow_browsing,
         }));
-        Arc::new(Self {
+        let desk = Arc::new(Self {
             store: SessionStore::open(&home),
             home,
             defaults,
@@ -199,7 +210,17 @@ impl Desk {
             vault,
             live,
             screen,
-        })
+            local_status: Mutex::new(String::new()),
+            local_hunting: std::sync::atomic::AtomicBool::new(false),
+        });
+        // No brain chosen yet (fresh install, or a saved demo choice was
+        // just migrated away): prepare Teachflow's own model on this
+        // computer so the app can simply start working. Failure just
+        // leaves the chooser, with the reason in the status line.
+        if !desk.defaults.mock && desk.settings().saved.model.is_none() {
+            desk.start_embedded_model();
+        }
+        desk
     }
 
     pub fn home(&self) -> &Path {
@@ -208,6 +229,69 @@ impl Desk {
 
     fn settings(&self) -> MutexGuard<'_, Settings> {
         self.settings.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn local_status(&self) -> String {
+        self.local_status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn set_local_status(&self, message: String) {
+        *self.local_status.lock().unwrap_or_else(|p| p.into_inner()) = message;
+        self.emit("settings", self.settings_view());
+    }
+
+    /// Download Teachflow's own model (once) and make it the brain. It
+    /// runs inside Teachflow on this computer — no other program to
+    /// install or start. Safe to call repeatedly; runs once at a time.
+    pub fn start_embedded_model(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.local_hunting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.local_hunting.store(false, Ordering::SeqCst);
+            return;
+        }
+        self.set_local_status(
+            "Preparing Teachflow's own model (runs on this computer)…".to_string(),
+        );
+        let desk = self.clone();
+        tokio::spawn(async move {
+            let mut report = |message: String| desk.set_local_status(message);
+            match crate::embedded::ensure_model_downloaded(&desk.home, &mut report).await {
+                Ok(path) => {
+                    let file = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "model".to_string());
+                    desk.set_local_status(format!(
+                        "Teachflow's model is ready ({file}) — it runs on this computer and learns from every task."
+                    ));
+                    {
+                        let mut settings = desk.settings();
+                        settings.saved.model = Some(ModelChoice::Local);
+                        settings.saved.save(&desk.home);
+                    }
+                    desk.emit("settings", desk.settings_view());
+                    if let Some(engine) =
+                        desk.active().as_ref().and_then(|a| a.engine.clone())
+                    {
+                        let mut brain = desk.defaults.brain.clone();
+                        brain.kind = BrainProviderKind::Embedded;
+                        brain.model_path = path.to_string_lossy().into_owned();
+                        if let Ok(brain) = crate::setup::build_embedded_brain(&brain) {
+                            engine.swap_brain(brain);
+                        }
+                    }
+                }
+                Err(e) => {
+                    desk.set_local_status(format!(
+                        "Teachflow's own model is not ready: {e}. Check the connection and disk space, then try again."
+                    ));
+                }
+            }
+            desk.local_hunting.store(false, Ordering::SeqCst);
+        });
     }
 
     fn active(&self) -> MutexGuard<'_, Option<Active>> {
@@ -315,6 +399,7 @@ impl Desk {
                 .clone()
                 .unwrap_or_else(|| "midnight".to_string()),
             "advisor_first": settings.saved.advisor_first.unwrap_or(false),
+            "local_status": self.local_status(),
             "skills": crate::skills::summary(&self.home),
             "vault_key": vault_key,
             "vault_problem": vault_problem,
@@ -352,6 +437,12 @@ impl Desk {
                     return refuse("bad_address", "an API model needs an http(s) address and a model name");
                 }
                 ModelChoice::Http { base_url, model }
+            }
+            ModelChoice::Local => {
+                // Nothing is saved yet: once the model file is ready the
+                // choice becomes Local for real (see start_embedded_model).
+                self.start_embedded_model();
+                return Ok(());
             }
             ModelChoice::Demo => ModelChoice::Demo,
         };
@@ -715,7 +806,17 @@ impl Desk {
         }
 
         let Some(model) = self.settings().saved.model.clone() else {
-            return refuse("choose_model", "Choose an AI chat first.");
+            let hint = if self.local_hunting.load(std::sync::atomic::Ordering::SeqCst) {
+                "Teachflow's own model is being prepared on this computer — one moment.".to_string()
+            } else {
+                let status = self.local_status();
+                if status.is_empty() {
+                    "Choose an AI chat first, or use the model inside Teachflow.".to_string()
+                } else {
+                    status
+                }
+            };
+            return refuse("choose_model", hint);
         };
         let session = match session_id {
             Some(id) => match self.store.get(id) {
@@ -770,6 +871,13 @@ impl Desk {
                 brain.base_url.clone_from(base_url);
                 brain.model.clone_from(model);
                 brain.api_key = self.settings().key_for(base_url);
+            }
+            ModelChoice::Local => {
+                brain.kind = BrainProviderKind::Embedded;
+                brain.model_path = crate::embedded::model_path(&self.home)
+                    .to_string_lossy()
+                    .into_owned();
+                brain.chat_url = String::new();
             }
             ModelChoice::Demo => brain.kind = BrainProviderKind::Demo,
         }
