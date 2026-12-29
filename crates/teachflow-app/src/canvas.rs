@@ -14,14 +14,14 @@
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 
-const HEADER: &str = "# Canvas — lessons Teachflow learned in this workspace\n\
+pub(crate) const HEADER: &str = "# Canvas — lessons Teachflow learned in this workspace\n\
 \n\
 Teachflow writes a short lesson here after each task and reads this file \
 back before planning the next one. Safe to read, edit or delete — \
 Teachflow will simply start fresh.\n";
 
 /// The file is kept near this size; older lessons roll off the top.
-const MAX_FILE_CHARS: usize = 48_000;
+pub(crate) const MAX_FILE_CHARS: usize = 48_000;
 /// Teachflow's drive, woven into every prompt and every skill it writes:
 /// finish completely and verifiably, in the fewest reliable steps, reusing
 /// what it has already learned — and whenever a step has no effect, change
@@ -35,6 +35,32 @@ pub fn drive_block() -> &'static str {
 pub fn canvas_path(state_dir: &Path) -> PathBuf {
     state_dir.join("canvas.md")
 }
+/// Write a file atomically: sibling temp file, then rename over the
+/// target. A crash mid-write leaves the previous version intact — the
+/// learning kernel relies on this so memory can never be half-written.
+pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, content)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 
 /// The most recent canvas text that fits `max_chars`, ready to join a
 /// prompt. `None` when there is no canvas yet or it is empty.
@@ -95,7 +121,7 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
         let tail: String = text.chars().skip(total.saturating_sub(keep)).collect();
         text = format!("{header}{tail}");
     }
-    let _ = std::fs::write(&path, text);
+    let _ = atomic_write(&path, &text);
 }
 
 
@@ -103,7 +129,7 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
 /// repeated notes into a "standing lessons" section (most frequent
 /// first, like a memory that keeps what recurs) and keep only the recent
 /// entries word-for-word. Deterministic — no model involved.
-fn consolidate(text: &str) -> String {
+pub(crate) fn consolidate(text: &str) -> String {
     let header_end = text.find("\n## ").map(|i| i + 1).unwrap_or(0);
     let header = &text[..header_end];
     let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
@@ -203,7 +229,7 @@ pub fn draft_skill(
     body.push_str(
         "\n## Thirst — faster and better next time\n- Fewest reliable steps: prefer search boxes, shortcuts and direct addresses over long click trails; batch independent reads instead of one-by-one.\n- Verify with evidence before saying done; if a step had no effect, change approach instead of repeating it.\n- Reuse this skill and the Canvas standing lessons before inventing a new way; improve this skill when you learn something better.\n\nReuse this approach where it fits the current files and pages — it is experience distilled from one task, not a fixed script. Teachflow wrote this skill itself; edit or delete it freely.\n",
     );
-    std::fs::write(dir.join("SKILL.md"), body).ok()?;
+    atomic_write(&dir.join("SKILL.md"), &body).ok()?;
     Some(dir)
 }
 

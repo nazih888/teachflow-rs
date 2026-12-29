@@ -1871,7 +1871,7 @@ impl Engine {
             ("stopped", "Task stopped")
         };
         if let Ok(state_dir) = self.files.state_dir() {
-            crate::canvas::record_lesson(
+            crate::kernel::record(
                 &state_dir,
                 &self.options.goal,
                 kind,
@@ -2569,7 +2569,7 @@ impl Engine {
                 analysis_prompt.push_str(&workspace_map);
             }
             if let Some(canvas) =
-                crate::canvas::load_excerpt_from(self.files.state_dir().ok().as_deref(), 4000)
+                crate::kernel::excerpt(self.files.state_dir().ok().as_deref(), 4000)
             {
                 analysis_prompt.push_str(&format!(
                     "\n\n## Canvas — lessons from past tasks in this workspace\nPersistent memory Teachflow wrote itself ({}/canvas.md). Follow lessons that fit this task; ignore the rest.\n{canvas}",
@@ -3295,7 +3295,7 @@ impl Engine {
                 },
             );
             let prompt =
-                match crate::canvas::load_excerpt_from(self.files.state_dir().ok().as_deref(), 3000)
+                match crate::kernel::excerpt(self.files.state_dir().ok().as_deref(), 3000)
                 {
                     Some(canvas) if !canvas.is_empty() => format!(
                         "Canvas — lessons from past tasks in this workspace (persistent memory; use what fits):\n{canvas}\n\n---\n{prompt}"
@@ -4261,7 +4261,7 @@ impl Engine {
                 _ => "ended",
             };
             let steps: Vec<String> = world.plan.steps.iter().map(|s| s.title.clone()).collect();
-            crate::canvas::record_lesson(
+            crate::kernel::record(
                 &state_dir,
                 &world.goal,
                 outcome,
@@ -4274,7 +4274,7 @@ impl Engine {
                 // A failed task teaches too — its draft is a lesson in
                 // what to avoid, so mistakes are only paid for once.
                 if let Some(home) = &self.options.home {
-                    let _ = crate::canvas::draft_skill(
+                    let _ = crate::kernel::draft(
                         home,
                         &world.goal,
                         outcome,

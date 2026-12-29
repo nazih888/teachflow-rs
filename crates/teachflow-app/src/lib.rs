@@ -3,6 +3,7 @@
 
 pub mod brain;
 pub mod canvas;
+pub mod kernel;
 pub mod chat_brain;
 pub mod desk;
 pub mod engine;

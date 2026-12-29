@@ -871,6 +871,16 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
     // 3b. This PC, for choosing a local model
     print_pc_advice();
 
+    // 3c. Learning kernel: the memory Teachflow grows from experience.
+    {
+        let state_dir = resolved.workspace.join(".teachflow");
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        println!(
+            "[ok]   {}",
+            teachflow_app::kernel::health_line(&state_dir, home.as_deref())
+        );
+    }
+
     // 4. Attach port
     if let Some(port) = resolved.browser.attach_port {
         let url = format!("http://127.0.0.1:{port}/json/version");
