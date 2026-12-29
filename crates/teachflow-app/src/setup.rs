@@ -1,8 +1,10 @@
 //! Runtime assembly: wires a brain provider, a computer adapter (real Chrome
 //! via raw CDP, or the deterministic in-memory mock) and the engine together.
 
-use crate::brain::{ChatBrain, DemoBrain, HttpBrain};
+use crate::brain::{DemoBrain, HttpBrain};
+use crate::chat_brain::{brain_markers_for_url, ChatBrain};
 use crate::engine::{Engine, EngineOptions};
+use crate::signin::SharedVault;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use teachflow_computer::{
-    BrowserAdapter, BrowserConfig, ComputerController, FileAdapter, MockComputer,
+    BrowserAdapter, BrowserConfig, ComputerController, FileAdapter, MockComputer, ScreenDesk,
 };
 use teachflow_core::computer::AgentComputer;
 use teachflow_core::provider::BrainProvider;
@@ -25,6 +27,7 @@ pub enum BrainProviderKind {
     Http,
     Demo,
     Chat,
+    Embedded,
 }
 
 impl BrainProviderKind {
@@ -33,6 +36,7 @@ impl BrainProviderKind {
             BrainProviderKind::Http => "http",
             BrainProviderKind::Demo => "demo",
             BrainProviderKind::Chat => "chat",
+            BrainProviderKind::Embedded => "embedded",
         }
     }
 
@@ -41,6 +45,7 @@ impl BrainProviderKind {
             "http" | "openai" | "api" => Some(BrainProviderKind::Http),
             "demo" | "mock" | "scripted" => Some(BrainProviderKind::Demo),
             "chat" | "web" | "browser" => Some(BrainProviderKind::Chat),
+            "embedded" | "local" | "builtin" | "self" => Some(BrainProviderKind::Embedded),
             _ => None,
         }
     }
@@ -64,19 +69,30 @@ pub struct BrainSettings {
     pub max_tokens: u32,
     pub chat_url: String,
     pub chat_timeout_secs: u64,
+    /// Advisor mode: a chat brain answers one best-plan question first
+    /// (see `CompositeBrain`); this brain then executes its steps.
+    #[serde(default)]
+    pub advisor: bool,
+    /// GGUF file for the built-in (embedded) brain. Empty for other kinds.
+    #[serde(default)]
+    pub model_path: String,
 }
 
 impl Default for BrainSettings {
     fn default() -> Self {
         Self {
-            kind: BrainProviderKind::Demo,
+            // A real chat by default. The scripted demo brain must
+            // never be what a fresh install silently runs.
+            kind: BrainProviderKind::Chat,
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: None,
             model: DEFAULT_MODEL.to_string(),
             temperature: 0.1,
             max_tokens: 2400,
             chat_url: DEFAULT_CHAT_URL.to_string(),
-            chat_timeout_secs: 180,
+            chat_timeout_secs: 300,
+            advisor: false,
+            model_path: String::new(),
         }
     }
 }
@@ -93,6 +109,7 @@ impl BrainSettings {
             "max_tokens": self.max_tokens,
             "chat_url": self.chat_url,
             "chat_timeout_secs": self.chat_timeout_secs,
+            "advisor": self.advisor,
         })
     }
 }
@@ -121,6 +138,76 @@ pub struct Runtime {
     pub brain: Arc<dyn BrainProvider>,
     pub browser: Option<Arc<BrowserAdapter>>,
     pub workspace: PathBuf,
+    /// Knows which files the task changed.
+    pub files: FileAdapter,
+}
+
+/// What a task gets from the dashboard, where the browser and the chat live
+/// longer than one task.
+#[derive(Default)]
+pub struct Borrowed {
+    pub browser: Option<Arc<BrowserAdapter>>,
+    pub chat: Option<Arc<ChatBrain>>,
+    /// Sites of all open chats, off-limits to the agent.
+    pub chat_markers: Vec<String>,
+    /// The folder with the signed-in browser profile.
+    pub private_dir: Option<PathBuf>,
+    /// The saved sign-ins the task may fill from.
+    pub vault: Option<SharedVault>,
+    /// Teachflow's own screen, shared with the dashboard.
+    pub screen: Option<Arc<ScreenDesk>>,
+}
+
+/// Build a runtime around things that belong to somebody else. Ending the task
+/// leaves them open.
+pub fn build_borrowing_runtime(req: RuntimeRequest, borrowed: Borrowed) -> anyhow::Result<Runtime> {
+    let files = FileAdapter::new(&req.workspace)
+        .map_err(|e| anyhow!("cannot use the folder {}: {e}", req.workspace.display()))?;
+    let mut options = req.options;
+    let brain: Arc<dyn BrainProvider> = match (req.brain.kind, borrowed.chat) {
+        (BrainProviderKind::Http, Some(chat)) if req.brain.advisor => {
+            options.brain_tab_id = Some(chat.tab_id().to_string());
+            let executor = build_http_brain(&req.brain)?;
+            Arc::new(crate::brain::CompositeBrain::new(chat, executor))
+        }
+        (BrainProviderKind::Http, _) => build_http_brain(&req.brain)?,
+        (BrainProviderKind::Chat, Some(chat)) => {
+            options.brain_tab_id = Some(chat.tab_id().to_string());
+            if req.brain.advisor {
+                Arc::new(crate::brain::CompositeBrain::new(chat.clone(), chat))
+            } else {
+                chat
+            }
+        }
+        (BrainProviderKind::Chat, None) => return Err(anyhow!("the chat is not open")),
+        (BrainProviderKind::Embedded, _) => Arc::new(crate::brain::EmbeddedBrain::from_settings(&req.brain)?),
+        (BrainProviderKind::Demo, _) => Arc::new(DemoBrain::new()),
+    };
+    options.brain_url_markers = borrowed.chat_markers;
+    if let Some(browser) = &borrowed.browser {
+        browser.use_files(files.clone());
+    }
+    let mut controller = ComputerController::new(borrowed.browser.clone(), files.clone()).borrow_browser();
+    if let Some(dir) = borrowed.private_dir {
+        controller = controller.hide_from_terminal(dir);
+    }
+    if let Some(screen) = &borrowed.screen {
+        controller = controller.use_screen(screen.clone());
+    }
+    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
+    let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+    if let Some(vault) = &borrowed.vault {
+        engine.set_vault(vault.clone());
+    }
+    let engine = Arc::new(engine);
+    Ok(Runtime {
+        engine,
+        computer,
+        brain,
+        browser: borrowed.browser,
+        workspace: req.workspace,
+        files,
+    })
 }
 
 impl Runtime {
@@ -135,7 +222,15 @@ impl Runtime {
     }
 }
 
-fn build_http_brain(settings: &BrainSettings) -> anyhow::Result<Arc<dyn BrainProvider>> {
+pub(crate) fn build_embedded_brain(
+    settings: &BrainSettings,
+) -> anyhow::Result<Arc<dyn BrainProvider>> {
+    Ok(Arc::new(crate::brain::EmbeddedBrain::from_settings(settings)?))
+}
+
+pub(crate) fn build_http_brain(
+    settings: &BrainSettings,
+) -> anyhow::Result<Arc<dyn BrainProvider>> {
     let brain = HttpBrain::new(
         &settings.base_url,
         settings.api_key.clone(),
@@ -147,28 +242,12 @@ fn build_http_brain(settings: &BrainSettings) -> anyhow::Result<Arc<dyn BrainPro
     Ok(Arc::new(brain))
 }
 
-fn is_known_chat_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    if !lower.starts_with("http") {
-        return false;
-    }
-    [
-        "chatgpt.com",
-        "chat.openai.com",
-        "gemini.google.com",
-        "claude.ai",
-        "chat.deepseek.com",
-    ]
-    .iter()
-    .any(|host| lower.contains(host))
-}
-
 /// Build a ready-to-run [`Runtime`].
 ///
 /// * `mock` or the `demo` provider → `MockComputer` + `DemoBrain` (offline).
 /// * `http` → real Chrome + any OpenAI-compatible endpoint.
-/// * `chat` → real Chrome + experimental web-chat brain (no API key).
-pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
+/// * `chat` → real Chrome + a signed-in web chat as the brain (no API key).
+pub async fn build_runtime(req: RuntimeRequest, vault: Option<SharedVault>) -> anyhow::Result<Runtime> {
     let workspace = req.workspace.clone();
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("cannot create workspace {}", workspace.display()))?;
@@ -181,23 +260,29 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
     if use_mock {
         let mock = MockComputer::new(&workspace)
             .map_err(|e| anyhow!("cannot initialise mock computer: {e}"))?;
+        // The same files, so that the changes made through it are known.
+        let files = mock.files().clone();
         let computer: Arc<dyn AgentComputer> = Arc::new(mock);
         let brain: Arc<dyn BrainProvider> = match req.brain.kind {
             BrainProviderKind::Http => build_http_brain(&req.brain)?,
             _ => Arc::new(DemoBrain::new()),
         };
-        let engine = Arc::new(Engine::new(
-            options,
-            brain.clone(),
-            computer.clone(),
-            files,
-        ));
+        if !matches!(req.brain.kind, BrainProviderKind::Http) {
+            // The demo's shop does not exist; there is nothing to approve.
+            options.trusted_origins.push(DemoBrain::SHOP_ORIGIN.to_string());
+        }
+        let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+        if let Some(vault) = &vault {
+            engine.set_vault(vault.clone());
+        }
+        let engine = Arc::new(engine);
         return Ok(Runtime {
             engine,
             computer,
             brain,
             browser: None,
             workspace,
+            files,
         });
     }
 
@@ -215,6 +300,7 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
 
     let brain: Arc<dyn BrainProvider> = match req.brain.kind {
         BrainProviderKind::Http => build_http_brain(&req.brain)?,
+        BrainProviderKind::Embedded => Arc::new(crate::brain::EmbeddedBrain::from_settings(&req.brain)?),
         BrainProviderKind::Demo => Arc::new(DemoBrain::new()),
         BrainProviderKind::Chat => {
             let chat_url = if req.brain.chat_url.trim().is_empty() {
@@ -222,66 +308,50 @@ pub async fn build_runtime(req: RuntimeRequest) -> anyhow::Result<Runtime> {
             } else {
                 req.brain.chat_url.trim()
             };
-            let tabs = browser
-                .list_tabs()
-                .await
-                .map_err(|e| anyhow!("cannot list browser tabs: {e}"))?;
-            let wanted_host = url::Url::parse(chat_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()));
-            let existing = tabs.iter().find(|t| {
-                let lower = t.url.to_lowercase();
-                lower.starts_with("http")
-                    && (wanted_host
-                        .as_deref()
-                        .map(|h| lower.contains(h))
-                        .unwrap_or(false)
-                        || is_known_chat_url(&lower))
-            });
-            let tab = match existing {
-                Some(tab) => tab.clone(),
-                None => browser
-                    .open_tab(chat_url, Some("Teachflow Brain"))
-                    .await
-                    .map_err(|e| anyhow!("cannot open the chat page {chat_url}: {e}"))?,
+            let timeout = Duration::from_secs(req.brain.chat_timeout_secs.max(30));
+            let brain = match ChatBrain::open(browser.clone(), chat_url, timeout).await {
+                Ok(brain) => brain,
+                Err(e) => {
+                    browser.shutdown().await;
+                    return Err(anyhow!("{e}"));
+                }
             };
-            browser.set_brain_tab(Some(tab.id.clone()));
-            let host_marker = url::Url::parse(&tab.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-                .unwrap_or_default();
-            let markers: Vec<String> = if host_marker.is_empty() {
-                Vec::new()
+            options.brain_tab_id = Some(brain.tab_id().to_string());
+            options.brain_url_markers = brain_markers_for_url(chat_url);
+            let brain: Arc<dyn BrainProvider> = Arc::new(brain);
+            if req.brain.advisor {
+                Arc::new(crate::brain::CompositeBrain::new(brain.clone(), brain))
             } else {
-                vec![host_marker]
-            };
-            options.brain_tab_id = Some(tab.id.clone());
-            options.brain_url_markers = markers;
-            let brain = ChatBrain::new(
-                browser.clone(),
-                tab.id.clone(),
-                &tab.url,
-                Duration::from_secs(req.brain.chat_timeout_secs.max(30)),
-            );
-            Arc::new(brain)
+                brain
+            }
         }
     };
 
-    let controller = ComputerController::new(Some(browser.clone()), files.clone());
-    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
-    let engine = Arc::new(Engine::new(
-        options,
-        brain.clone(),
-        computer.clone(),
-        files,
+    let screen = Arc::new(ScreenDesk::new(
+        workspace.join(teachflow_core::permissions::STATE_DIR),
+        workspace.clone(),
     ));
+    let controller = ComputerController::new(Some(browser.clone()), files.clone()).use_screen(screen);
+    let computer: Arc<dyn AgentComputer> = Arc::new(controller);
+    let mut engine = Engine::new(options, brain.clone(), computer.clone(), files.clone());
+    if let Some(vault) = &vault {
+        engine.set_vault(vault.clone());
+    }
+    let engine = Arc::new(engine);
     Ok(Runtime {
         engine,
         computer,
         brain,
         browser: Some(browser),
         workspace,
+        files,
     })
+}
+
+/// Sign-ins that are gone when the run ends: the command line never saves a
+/// login to disk unless the dashboard asks it to.
+pub fn in_memory_vault() -> SharedVault {
+    Arc::new(std::sync::Mutex::new(crate::vault::Vault::in_memory()))
 }
 
 /// Resolve a Chrome path or report a helpful error.

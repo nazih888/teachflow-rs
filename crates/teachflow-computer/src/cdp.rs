@@ -33,7 +33,9 @@ impl CdpClient {
         }
     }
 
-    async fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    /// Send a command without waiting for its result, which arrives later as a
+    /// message with the returned id.
+    pub async fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({ "id": id, "method": method, "params": params });
@@ -41,6 +43,27 @@ impl CdpClient {
             .send(Message::Text(payload.to_string().into()))
             .await
             .map_err(|e| format!("failed to send CDP command {method}: {e}"))?;
+        Ok(id)
+    }
+
+    /// The next result or event. Dropping the future loses nothing.
+    pub async fn next_message(&mut self) -> Result<Value, String> {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(value) = serde_json::from_str(&text.to_string()) {
+                        return Ok(value);
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => return Err("DevTools connection closed".into()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(format!("DevTools read error: {e}")),
+            }
+        }
+    }
+
+    async fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.send(method, params).await?;
         loop {
             let message = self
                 .ws

@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum CompletionStatus {
     VerifiedComplete,
+    /// Everything is marked done, but at least one requirement rests on the
+    /// brain's word instead of something the engine observed.
+    CompleteOnClaims,
+    /// A plain answer; nothing was done that could be checked.
+    Answered,
     PartiallyComplete,
     NeedsUserInput,
     Blocked,
@@ -21,6 +26,8 @@ impl CompletionStatus {
     pub fn label(&self) -> &'static str {
         match self {
             CompletionStatus::VerifiedComplete => "verified complete",
+            CompletionStatus::CompleteOnClaims => "complete, partly unconfirmed",
+            CompletionStatus::Answered => "answered",
             CompletionStatus::PartiallyComplete => "partially complete",
             CompletionStatus::NeedsUserInput => "needs user input",
             CompletionStatus::Blocked => "blocked",
@@ -52,12 +59,36 @@ pub struct CompletionReport {
     pub human_blockers: Vec<String>,
     pub evidence_ids: Vec<String>,
     pub has_verified_evidence: bool,
+    /// Stated requirements with no engine-verified evidence behind them.
+    #[serde(default)]
+    pub claimed_only: Vec<String>,
     pub can_finish: bool,
     pub limitations: Vec<String>,
     pub checked_at: DateTime<Utc>,
 }
 
 impl CompletionReport {
+    /// The user only wanted an answer. Nothing was done, so there is nothing
+    /// to check.
+    pub fn answered() -> Self {
+        Self {
+            status: CompletionStatus::Answered,
+            summary: "Answered.".to_string(),
+            requirements: Vec::new(),
+            unsatisfied_requirements: Vec::new(),
+            missing_deliverables: Vec::new(),
+            delivered_deliverables: Vec::new(),
+            open_blockers: Vec::new(),
+            human_blockers: Vec::new(),
+            evidence_ids: Vec::new(),
+            has_verified_evidence: false,
+            claimed_only: Vec::new(),
+            can_finish: true,
+            limitations: Vec::new(),
+            checked_at: Utc::now(),
+        }
+    }
+
     pub fn verified(&self) -> bool {
         self.status == CompletionStatus::VerifiedComplete
     }
@@ -238,9 +269,22 @@ pub fn evaluate_completion(
             evidence_ids.push(evidence.id.clone());
         }
     }
-    let has_verified_evidence = !evidence_ids.is_empty()
-        || verification.map(|v| v.reached).unwrap_or(false)
+    let is_verified = |id: &String| {
+        world
+            .knowledge
+            .evidence
+            .iter()
+            .any(|e| e.verified && e.id == *id)
+    };
+    let has_verified_evidence = verification.map(|v| v.reached).unwrap_or(false)
         || world.knowledge.evidence.iter().any(|e| e.verified);
+    let claimed_only: Vec<String> = world
+        .spec
+        .explicit_requirements
+        .iter()
+        .filter(|r| !r.removed && r.satisfied && !r.evidence_ids.iter().any(is_verified))
+        .map(|r| format!("{}: {}", r.id, r.description))
+        .collect();
 
     let all_satisfied = !active.is_empty() && unsatisfied_requirements.is_empty();
     let deliverables_ok = missing_deliverables.is_empty();
@@ -248,6 +292,9 @@ pub fn evaluate_completion(
     let mut limitations: Vec<String> = Vec::new();
     for statement in &unsatisfied_requirements {
         limitations.push(format!("Unresolved requirement: {statement}"));
+    }
+    for statement in &claimed_only {
+        limitations.push(format!("Not confirmed by an observation: {statement}"));
     }
     for deliverable in &missing_deliverables {
         limitations.push(format!("Missing deliverable: {deliverable}"));
@@ -269,10 +316,12 @@ pub fn evaluate_completion(
     } else if !open_blockers.is_empty() {
         CompletionStatus::Blocked
     } else if all_satisfied && deliverables_ok {
-        if has_verified_evidence {
+        if !has_verified_evidence {
+            CompletionStatus::Unverified
+        } else if claimed_only.is_empty() {
             CompletionStatus::VerifiedComplete
         } else {
-            CompletionStatus::Unverified
+            CompletionStatus::CompleteOnClaims
         }
     } else if requested_finish
         && (!unsatisfied_requirements.is_empty() || !missing_deliverables.is_empty())
@@ -300,6 +349,10 @@ pub fn evaluate_completion(
             delivered_deliverables.len(),
             evidence_ids.len()
         ),
+        CompletionStatus::CompleteOnClaims => format!(
+            "Complete, but {} stated requirement(s) are not confirmed by anything Teachflow observed.",
+            claimed_only.len()
+        ),
         CompletionStatus::PartiallyComplete => format!(
             "Partially complete: {} requirement(s) unresolved and {} deliverable(s) missing.",
             unsatisfied_requirements.len(),
@@ -313,6 +366,7 @@ pub fn evaluate_completion(
             "Blocked: {} open blocker(s) prevent verified completion.",
             open_blockers.len()
         ),
+        CompletionStatus::Answered => "Answered.".to_string(),
         CompletionStatus::Failed => "Failed: the task could not be completed.".to_string(),
         CompletionStatus::Unverified => {
             if all_satisfied && deliverables_ok {
@@ -339,6 +393,7 @@ pub fn evaluate_completion(
         human_blockers,
         evidence_ids,
         has_verified_evidence,
+        claimed_only,
         limitations,
         checked_at: Utc::now(),
     }
@@ -414,6 +469,34 @@ mod tests {
         let report = evaluate_completion(&w, true, Some("Here is the answer you asked for."), None);
         assert_eq!(report.status, CompletionStatus::Unverified);
         assert!(!report.can_finish);
+    }
+
+    #[test]
+    fn unverified_claims_do_not_make_a_task_verified() {
+        let mut w = world();
+        let claim = Evidence::new("I compared them all", "brain", false);
+        let claim_id = claim.id.clone();
+        w.knowledge.evidence.push(claim);
+        let ids: Vec<String> = w.spec.all_requirements().map(|r| r.id.clone()).collect();
+        for id in ids {
+            let req = w.spec.requirement_mut(&id).unwrap();
+            req.satisfied = true;
+            req.evidence_ids.push(claim_id.clone());
+        }
+        for deliverable in &mut w.spec.deliverables {
+            deliverable.completed = true;
+        }
+        let report = evaluate_completion(&w, true, Some("Here is the answer you asked for."), None);
+        assert_eq!(report.status, CompletionStatus::Unverified);
+
+        // Something unrelated was observed: finished, but labelled honestly.
+        w.knowledge
+            .evidence
+            .push(Evidence::new("The page changed", "verification:click", true));
+        let report = evaluate_completion(&w, true, Some("Here is the answer you asked for."), None);
+        assert_eq!(report.status, CompletionStatus::CompleteOnClaims);
+        assert!(!report.can_finish);
+        assert_eq!(report.claimed_only.len(), w.spec.explicit_requirements.len());
     }
 
     #[test]

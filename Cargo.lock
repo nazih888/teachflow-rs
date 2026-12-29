@@ -3104,7 +3104,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "teachflow-app"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3113,10 +3113,12 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "getrandom 0.2.17",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "teachflow-computer",
  "teachflow-core",
  "tempfile",
@@ -3130,13 +3132,14 @@ dependencies = [
 
 [[package]]
 name = "teachflow-computer"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "libc",
  "regex",
  "reqwest",
  "serde",
@@ -3147,13 +3150,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "url",
  "uuid",
 ]
 
 [[package]]
 name = "teachflow-core"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3170,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "teachflow-desktop"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",

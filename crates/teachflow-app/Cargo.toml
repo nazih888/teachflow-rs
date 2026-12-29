@@ -27,6 +27,9 @@ base64.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 url.workspace = true
+sha2.workspace = true
+getrandom = "0.2"
+llama-cpp-2 = { version = "=0.1.161", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

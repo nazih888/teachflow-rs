@@ -430,6 +430,9 @@ pub fn normalize_goal_analysis(mut value: Value) -> Value {
     if let Some(questions) = obj.get_mut("clarification_questions") {
         string_array(questions);
     }
+    if obj.get("reply").map(|v| !v.is_string()).unwrap_or(false) {
+        obj.remove("reply");
+    }
     if !obj.contains_key("needs_clarification") {
         let has_questions = obj
             .get("clarification_questions")
@@ -466,12 +469,28 @@ fn canonical_tool(tool: &str) -> String {
         "sleep" | "pause" | "delay" => "wait",
         "read" | "read_text_file" | "open_file" => "read_file",
         "write" | "write_text_file" | "save_file_content" => "write_file",
-        "ls" | "list_dir" | "list_directory" | "dir" => "list_files",
+        "edit" | "replace" | "str_replace" | "replace_in_file" | "modify_file" => "edit_file",
+        "ls" | "list_directory" | "dir" | "list_folder" => "list_dir",
+        "cp" | "copy" | "copy_path" => "copy_file",
+        "mv" | "move" | "rename" | "rename_file" | "move_path" => "move_file",
+        "delete" | "remove" | "remove_file" | "delete_file" | "delete_folder" | "trash" => "delete_path",
+        "grep" | "search" | "find" | "find_in_files" | "search_code" => "search_files",
         "bash" | "shell" | "run" | "exec" | "execute" | "execute_command" | "terminal"
         | "run_command" | "shell_command" => "terminal_exec",
         "spawn" | "start_process" | "background_command" => "terminal_spawn",
         "ask" | "ask_user_for_help" | "request_user" | "request_help" | "handoff"
         | "request_intervention" => "ask_user",
+        "login" | "log_in" | "signin" | "sign_in_to" | "log_in_to" => "sign_in",
+        "signup" | "register" | "create_account" | "sign_up_for" => "sign_up",
+        "open_app" | "start_app" | "open_program" | "start_program" | "run_app" | "launch"
+        | "open_application" | "start_application" => "launch_app",
+        "screenshot_screen" | "look_at_screen" | "screen" | "observe_desktop" | "see_screen"
+        | "look_screen" => "observe_screen",
+        "click_screen" | "desktop_click" | "mouse_click" | "click_desktop" => "click_at",
+        "doubleclick" | "dblclick" | "double_click_at" => "double_click",
+        "mouse_over" | "hover_over" | "mouseover" | "move_mouse" => "hover",
+        "type_screen" | "type_desktop" | "desktop_type" | "type_on_computer" => "type_on_screen",
+        "press_screen" | "press_key_screen" | "desktop_press" | "hotkey_screen" => "press_on_screen",
         "done" | "complete" | "finish_task" | "task_complete" => "finish",
         other => other,
     }
@@ -565,6 +584,10 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             required_string(map, "tab_id");
             required_string(map, "ref");
         }
+        "double_click" | "hover" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+        }
         "type_text" => {
             required_string(map, "tab_id");
             required_string(map, "ref");
@@ -647,6 +670,24 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             }
             required_string(map, "content");
         }
+        "edit_file" => {
+            for (key, names) in [
+                ("path", &["path", "file", "file_path", "filename"][..]),
+                ("old_text", &["old_text", "old", "old_string", "old_str", "find", "search"][..]),
+                ("new_text", &["new_text", "new", "new_string", "new_str", "replace", "replacement"][..]),
+            ] {
+                // An edit without its new text would quietly delete the old one.
+                let text = take_string(map, names)
+                    .ok_or_else(|| format!("edit_file needs '{key}' (new_text may be empty to delete the passage)"))?;
+                map.insert(key.to_string(), Value::String(text));
+            }
+        }
+        "search_files" => {
+            if let Some(query) = take_string(map, &["query", "pattern", "text", "regex"]) {
+                map.insert("query".to_string(), Value::String(query));
+            }
+            required_string(map, "query");
+        }
         "terminal_exec" | "terminal_spawn" => {
             if let Some(command) = take_string(map, &["command", "cmd", "script", "code"]) {
                 map.insert("command".to_string(), Value::String(command));
@@ -672,6 +713,7 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
                 .to_lowercase();
             let reason = match reason.as_str() {
                 "login" | "auth" | "authentication" | "sign_in" => "login",
+                "computer" | "computer_access" | "access" | "outside_workspace" => "computer_access",
                 "captcha" | "cloudflare" | "challenge" | "anti_bot" | "bot_check" => "captcha",
                 "permission" | "approval" | "confirm" | "confirmation" => "permission",
                 "missing_tab" | "tab" | "no_tab" => "missing_tab",
@@ -686,10 +728,117 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
             }
             required_string(map, "message");
         }
+        "sign_in" => {
+            required_string(map, "tab_id");
+            if let Some(mode) = take_string(map, &["mode", "kind", "type"]) {
+                let lower = mode.to_lowercase();
+                let mode = if ["sign_up", "signup", "register", "new_account", "new", "create"].contains(&lower.as_str()) {
+                    "sign_up"
+                } else {
+                    "login"
+                };
+                map.insert("mode".to_string(), Value::String(mode.to_string()));
+            }
+        }
+        "sign_up" => required_string(map, "tab_id"),
+        "launch_app" => {
+            if let Some(command) = take_string(map, &["command", "app", "application", "program", "name", "cmd"]) {
+                map.insert("command".to_string(), Value::String(command));
+            }
+            required_string(map, "command");
+            match map.get("args") {
+                Some(Value::Array(items)) => {
+                    let args: Vec<Value> = items
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(text) => Value::String(text.clone()),
+                            other => Value::String(other.to_string()),
+                        })
+                        .collect();
+                    map.insert("args".to_string(), Value::Array(args));
+                }
+                Some(Value::String(text)) => {
+                    let args: Vec<Value> = text.split_whitespace().map(|w| Value::String(w.to_string())).collect();
+                    map.insert("args".to_string(), Value::Array(args));
+                }
+                _ => {
+                    map.insert("args".to_string(), Value::Array(vec![]));
+                }
+            }
+        }
+        "observe_screen" => {}
+        "click_at" => {
+            if let Some(cell) = take_string(map, &["cell", "grid", "position", "at", "target", "point"]) {
+                map.insert("cell".to_string(), Value::String(cell));
+            }
+            for key in ["x", "y"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Ok(n) = text.trim().parse::<f64>() {
+                        map.insert(key.to_string(), json!(n));
+                    }
+                }
+            }
+            if let Some(button) = take_string(map, &["button", "mouse_button"]) {
+                let lower = button.to_lowercase();
+                let button = match lower.as_str() {
+                    "right" | "secondary" => "right",
+                    "middle" => "middle",
+                    _ => "left",
+                };
+                map.insert("button".to_string(), Value::String(button.to_string()));
+            }
+            if !map.contains_key("double") {
+                let double = map.get("double_click").and_then(|v| v.as_bool()).unwrap_or(false);
+                map.insert("double".to_string(), Value::Bool(double));
+            }
+            if map.get("cell").map(|v| v.as_str().map(|s| s.trim().is_empty()).unwrap_or(true)).unwrap_or(true)
+                && !(map.get("x").and_then(|v| v.as_f64()).is_some() && map.get("y").and_then(|v| v.as_f64()).is_some())
+            {
+                return Err("click_at needs a grid cell from the last screen picture (for example \"C4\") or x and y from 0 to 1".to_string());
+            }
+        }
+        "type_on_screen" => {
+            if let Some(text) = take_string(map, &["text", "value", "content", "input"]) {
+                map.insert("text".to_string(), Value::String(text));
+            }
+            required_string(map, "text");
+            if !map.contains_key("submit") {
+                map.insert("submit".to_string(), Value::Bool(false));
+            }
+        }
+        "press_on_screen" => {
+            if let Some(key) = take_string(map, &["key", "keys", "shortcut", "key_name", "text"]) {
+                map.insert("key".to_string(), Value::String(key));
+            }
+            required_string(map, "key");
+        }
+        "list_dir" => {
+            if map.get("path").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(path) = take_string(map, &["folder", "dir", "directory", "file"]) {
+                    map.insert("path".to_string(), Value::String(path));
+                }
+            }
+        }
+        "copy_file" | "move_file" => {
+            if let Some(from) = take_string(map, &["from", "source", "src", "path", "old_path"]) {
+                map.insert("from".to_string(), Value::String(from));
+            }
+            if let Some(to) = take_string(map, &["to", "destination", "dest", "dst", "new_path", "new_name", "target"]) {
+                map.insert("to".to_string(), Value::String(to));
+            }
+            required_string(map, "from");
+            required_string(map, "to");
+        }
+        "delete_path" => {
+            if let Some(path) = take_string(map, &["path", "file", "folder", "target", "name"]) {
+                map.insert("path".to_string(), Value::String(path));
+            }
+            required_string(map, "path");
+        }
         "list_tabs" | "list_files" | "terminal_list_jobs" => {}
         other => {
             return Err(format!(
-                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, list_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, ask_user, finish"
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, double_click, hover, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, list_dir, copy_file, move_file, delete_path, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
             ));
         }
     }
@@ -964,6 +1113,8 @@ pub fn fill_action_defaults(action: &mut ComputerAction, world: &WorldState) {
     match action {
         ComputerAction::Navigate { tab_id, .. }
         | ComputerAction::Click { tab_id, .. }
+        | ComputerAction::DoubleClick { tab_id, .. }
+        | ComputerAction::Hover { tab_id, .. }
         | ComputerAction::TypeText { tab_id, .. }
         | ComputerAction::Press { tab_id, .. }
         | ComputerAction::SelectOption { tab_id, .. }
@@ -982,6 +1133,8 @@ pub fn fill_action_defaults(action: &mut ComputerAction, world: &WorldState) {
     }
     match action {
         ComputerAction::Click { ref_id, .. }
+        | ComputerAction::DoubleClick { ref_id, .. }
+        | ComputerAction::Hover { ref_id, .. }
         | ComputerAction::TypeText { ref_id, .. }
         | ComputerAction::SelectOption { ref_id, .. }
         | ComputerAction::UploadFile { ref_id, .. }
@@ -1060,9 +1213,444 @@ fn validate_decision(mut decision: BrainDecision) -> Result<BrainDecision, Strin
     Ok(decision)
 }
 
+
+// ---------------------------------------------------------------------------
+// Prose fallback: when a chat answers in plain words instead of JSON,
+// interpret the words. A chat that explains, lists steps, names a page
+// element `[e5]`, quotes text to type, or shows a code block can still
+// drive actions — the reply is turned into the same decision/analysis
+// structures the JSON protocol produces. When nothing sensible matches,
+// the original JSON error is returned so the repair retry still fires.
+// ---------------------------------------------------------------------------
+
+fn prose_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn prose_goal_analysis(text: &str) -> Option<GoalAnalysis> {
+    if text.trim().chars().count() < 20 {
+        return None;
+    }
+    let lines = prose_lines(text);
+    let mut steps: Vec<PlanStepDraft> = Vec::new();
+    for line in &lines {
+        let t = line.trim_start_matches('#').trim();
+        let stripped = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .or_else(|| t.strip_prefix("• "))
+            .map(str::to_string)
+            .or_else(|| {
+                let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 {
+                    let rest = &t[digits..];
+                    rest.strip_prefix(". ")
+                        .or_else(|| rest.strip_prefix(") "))
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        if let Some(s) = stripped {
+            let s = s.trim();
+            if s.len() >= 3 {
+                steps.push(PlanStepDraft {
+                    title: clip_chars(s, 160),
+                    ..Default::default()
+                });
+            }
+        }
+        if steps.len() >= 12 {
+            break;
+        }
+    }
+    let objective = lines
+        .iter()
+        .find(|l| !l.starts_with('#') && !l.starts_with("- ") && !l.starts_with("* "))
+        .map(|l| {
+            clip_chars(
+                l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+                    .trim(),
+                240,
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Complete the request".to_string());
+    if steps.is_empty() {
+        steps.push(PlanStepDraft {
+            title: clip_chars(&objective, 160),
+            ..Default::default()
+        });
+    }
+    Some(GoalAnalysis {
+        task_spec: TaskSpec::new(objective),
+        initial_plan: steps,
+        needs_clarification: false,
+        clarification_questions: Vec::new(),
+        reply: None,
+    })
+}
+
+fn is_ref_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0] == b'e' && b[1..].iter().all(|c| c.is_ascii_digit())
+}
+
+/// The first element reference in the text: `[e12]` preferred, then a
+/// standalone `e12` word. Returns the token and its byte position.
+fn first_ref(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' && j > i + 1 {
+                let tok = &text[i + 1..j];
+                if is_ref_token(tok) {
+                    return Some((tok.to_string(), i));
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut start = 0usize;
+    for (idx, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        if ch.is_whitespace() {
+            let w = text[start..idx].trim_matches(|c: char| !c.is_alphanumeric());
+            if is_ref_token(w) {
+                return Some((w.to_string(), start));
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn element_exists(world: &WorldState, ref_id: &str) -> bool {
+    let want = Observation::norm_ref(ref_id);
+    world
+        .last_observation
+        .as_ref()
+        .is_some_and(|o| o.elements.iter().any(|e| Observation::norm_ref(&e.id) == want))
+}
+
+fn search_box(world: &WorldState) -> Option<String> {
+    let o = world.last_observation.as_ref()?;
+    o.elements
+        .iter()
+        .find(|e| {
+            let role = e.role.to_lowercase();
+            let it = e.input_type.clone().unwrap_or_default().to_lowercase();
+            role.contains("search") || role.contains("textbox") || it == "search"
+        })
+        .map(|e| e.id.clone())
+}
+
+fn quoted_text(text: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        if let Some(a) = text.find(q) {
+            let rest = &text[a + q.len_utf8()..];
+            if let Some(b) = rest.find(q) {
+                let s = &rest[..b];
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fenced_block(text: &str) -> Option<(String, String)> {
+    let start = text.find("```")?;
+    let rest = &text[start + 3..];
+    let nl = rest.find('\n')?;
+    let lang = rest[..nl].trim().to_string();
+    let body = &rest[nl + 1..];
+    let end = body.find("```")?;
+    Some((lang, body[..end].trim_end().to_string()))
+}
+
+fn first_url(text: &str) -> Option<String> {
+    for cand in text.split_whitespace() {
+        let c = cand.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';' | ':'));
+        if c.starts_with("http://") || c.starts_with("https://") {
+            return Some(c.trim_end_matches('.').to_string());
+        }
+    }
+    None
+}
+
+fn path_token(text: &str) -> Option<String> {
+    for cand in text.split_whitespace() {
+        let c = cand.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';' | ':'));
+        if c.contains('/') || c.contains('.') {
+            let ext = c.rsplit('.').next().unwrap_or("");
+            if [
+                "rs", "py", "md", "txt", "json", "toml", "html", "css", "js", "ts", "go", "java",
+                "sh",
+            ]
+            .contains(&ext)
+                && !c.starts_with("http")
+            {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn path_token_before_fence(text: &str) -> Option<String> {
+    let upto = text.find("```").map(|i| &text[..i]).unwrap_or(text);
+    for line in upto.lines().rev().take(3) {
+        if let Some(p) = path_token(line) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn search_term(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    for mark in ["search for ", "search the web for "] {
+        if let Some(i) = lower.find(mark) {
+            let rest = &text[i + mark.len()..];
+            let line = rest
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !line.is_empty() {
+                return Some(clip_chars(line, 200));
+            }
+        }
+    }
+    None
+}
+
+fn backtick_command(text: &str) -> Option<String> {
+    let mut it = text.split('`');
+    it.next()?;
+    let cmd = it.next()?.trim();
+    if !cmd.is_empty() && !cmd.contains('\n') {
+        Some(cmd.to_string())
+    } else {
+        None
+    }
+}
+
+/// Interpret a plain-prose chat reply as the next action. The first
+/// recognisable pattern wins, in this order: fenced code (write the named
+/// file, or run it as a shell command), open a named URL, click/type a
+/// referenced element, press Enter, search for a term, read a named file,
+/// run a backticked command, extract page text, or finish.
+fn prose_decision(text: &str, world: &WorldState) -> Option<BrainDecision> {
+    let lower = text.to_lowercase();
+    let purpose = prose_lines(text)
+        .first()
+        .map(|l| clip_chars(l, 160))
+        .unwrap_or_else(|| "From the chat's reply".to_string());
+    let mk = |action: ComputerAction| BrainDecision {
+        purpose: purpose.clone(),
+        action: Some(action),
+        confidence: 0.35,
+        uncertainty: 0.65,
+        ..Default::default()
+    };
+
+    if let Some((lang, body)) = fenced_block(text) {
+        let lang = lang.to_lowercase();
+        if matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh" | "console") {
+            return Some(mk(ComputerAction::TerminalExec {
+                command: body,
+                timeout_ms: None,
+                allow_outside_workspace: None,
+                background: None,
+            }));
+        }
+        if let Some(path) = path_token_before_fence(text) {
+            return Some(mk(ComputerAction::WriteFile {
+                path,
+                content: body,
+            }));
+        }
+    }
+
+    if let Some(url) = first_url(text) {
+        if ["open", "visit", "go to", "navigate", "browse"]
+            .iter()
+            .any(|v| lower.contains(v))
+        {
+            return Some(mk(ComputerAction::OpenTab {
+                url,
+                name: None,
+            }));
+        }
+    }
+
+    let tab = world.active_or_first_tab()?;
+
+    if let Some((ref_id, at)) = first_ref(text) {
+        if element_exists(world, &ref_id) {
+            let before = text[..at].to_lowercase();
+            let window: String = before
+                .chars()
+                .skip(before.chars().count().saturating_sub(80))
+                .collect();
+            let typing = window.contains("type")
+                || window.contains("enter")
+                || window.contains("write");
+            let clicking = window.contains("click")
+                || window.contains("press")
+                || window.contains("open")
+                || window.contains("select");
+            let hovering = window.contains("hover")
+                || window.contains("mouse over")
+                || window.contains("move the mouse")
+                || window.contains("move your mouse");
+            if hovering && !typing {
+                return Some(mk(ComputerAction::Hover {
+                    tab_id: tab.clone(),
+                    ref_id,
+                }));
+            }
+            if typing {
+                if let Some(typed) = quoted_text(text) {
+                    return Some(mk(ComputerAction::TypeText {
+                        tab_id: tab.clone(),
+                        ref_id,
+                        text: typed,
+                    }));
+                }
+            }
+            if clicking {
+                if window.contains("double") {
+                    return Some(mk(ComputerAction::DoubleClick {
+                        tab_id: tab.clone(),
+                        ref_id,
+                    }));
+                }
+                return Some(mk(ComputerAction::Click {
+                    tab_id: tab.clone(),
+                    ref_id,
+                }));
+            }
+            if let Some(typed) = quoted_text(text) {
+                return Some(mk(ComputerAction::TypeText {
+                    tab_id: tab.clone(),
+                    ref_id,
+                    text: typed,
+                }));
+            }
+            return Some(mk(ComputerAction::Click {
+                tab_id: tab,
+                ref_id,
+            }));
+        }
+    }
+
+    if lower.contains("press enter") || lower.contains("hit enter") {
+        return Some(mk(ComputerAction::Press {
+            tab_id: tab.clone(),
+            key: "Enter".into(),
+        }));
+    }
+
+    if let Some(term) = search_term(text) {
+        if let Some(el) = search_box(world) {
+            return Some(mk(ComputerAction::TypeText {
+                tab_id: tab.clone(),
+                ref_id: el,
+                text: term,
+            }));
+        }
+    }
+
+    if lower.contains("read") {
+        if let Some(path) = path_token(text) {
+            return Some(mk(ComputerAction::ReadFile { path }));
+        }
+    }
+
+    if lower.contains("run ") {
+        if let Some(cmd) = backtick_command(text) {
+            return Some(mk(ComputerAction::TerminalExec {
+                command: cmd,
+                timeout_ms: None,
+                allow_outside_workspace: None,
+                background: None,
+            }));
+        }
+    }
+
+    if lower.contains("extract") || lower.contains("read the page") {
+        if let Some(id) = world
+            .last_observation
+            .as_ref()
+            .and_then(|o| o.elements.first().map(|e| e.id.clone()))
+        {
+            return Some(mk(ComputerAction::ExtractText {
+                tab_id: tab.clone(),
+                ref_id: id,
+            }));
+        }
+    }
+
+    if ["task complete", "task is complete", "all steps are complete", "all done", "finished"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        return Some(mk(ComputerAction::Finish {
+            message: clip_chars(text.trim(), 300),
+        }));
+    }
+
+    None
+}
+
 /// Parse a brain decision from free-form model output.
 pub fn parse_decision(text: &str, world: &WorldState) -> Result<BrainDecision, String> {
-    let value = extract_json_object(text)?;
+    let value = match extract_json_object(text) {
+        Ok(value) => value,
+        Err(json_error) => {
+            // Not JSON at all: interpret the prose reply instead of
+            // failing. If that also finds nothing, the JSON error is
+            // returned so the repair retry explains the expected format.
+            return match prose_decision(text, world) {
+                Some(mut decision) => {
+                    if let Some(action) = &mut decision.action {
+                        fill_action_defaults(action, world);
+                    }
+                    match validate_decision(decision) {
+                        Ok(valid) => Ok(valid),
+                        Err(_) => Err(json_error),
+                    }
+                }
+                None => Err(json_error),
+            };
+        }
+    };
     let mut value = normalize_decision(value);
     if let Some(error) = value
         .as_object_mut()
@@ -1081,7 +1669,14 @@ pub fn parse_decision(text: &str, world: &WorldState) -> Result<BrainDecision, S
 
 /// Parse an intent analysis from free-form model output.
 pub fn parse_goal_analysis(text: &str) -> Result<GoalAnalysis, String> {
-    let value = extract_json_object(text)?;
+    let value = match extract_json_object(text) {
+        Ok(value) => value,
+        Err(json_error) => {
+            // A chat that answered in plain words with a step list still
+            // gives us a usable plan (see prose_goal_analysis).
+            return prose_goal_analysis(text).ok_or(json_error);
+        }
+    };
     let value = normalize_goal_analysis(value);
     serde_json::from_value(value)
         .map_err(|err| format!("intent analysis does not match the protocol: {err}"))
@@ -1102,6 +1697,158 @@ mod tests {
         let mut world = WorldState::new("t", "goal", spec, plan, permissions);
         world.environment.active_tab_id = Some("tab1".into());
         world
+    }
+
+    fn world_with_elements() -> WorldState {
+        let mut w = world();
+        let el = |id: &str, role: &str, tag: &str, label: &str, input_type: Option<&str>| UIElement {
+            id: id.into(),
+            role: role.into(),
+            label: label.into(),
+            text: String::new(),
+            value: None,
+            placeholder: None,
+            href: None,
+            src: None,
+            tag: tag.into(),
+            input_type: input_type.map(str::to_string),
+            bounds: Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 20.0,
+            },
+            visible: true,
+            enabled: true,
+            checked: None,
+            selected: None,
+            expanded: None,
+            readonly: false,
+            secret: false,
+            identifier: None,
+            region: None,
+            context: None,
+            sources: vec![],
+            confidence: 0.9,
+            spatial: SpatialRelations::default(),
+        };
+        w.last_observation = Some(Observation {
+            id: "o1".into(),
+            tab_id: "tab1".into(),
+            url: "https://shop.example/".into(),
+            title: "Shop".into(),
+            captured_at: chrono::Utc::now(),
+            viewport: Viewport {
+                width: 1280.0,
+                height: 800.0,
+            },
+            scroll: ScrollOffset::default(),
+            elements: vec![
+                el("e5", "textbox", "input", "Search", Some("search")),
+                el("e2", "button", "button", "Search", None),
+            ],
+            regions: vec![],
+            page_type: InterfaceType::SearchResults,
+            state: PageState::default(),
+            text_excerpt: "Shop".into(),
+            document_text_length: 4,
+            screenshot_path: None,
+            screenshot_digest: None,
+            content_hash: "h".into(),
+            source_channels: vec![],
+            accessibility_summary: vec![],
+            auth_form: None,
+        });
+        w
+    }
+
+    #[test]
+    fn prose_plan_becomes_a_goal_analysis() {
+        let text = "Here is the best way to compare monitors:\n1. Open the shop search page\n2. Search for monitors under $300\n3. Compare the first three results\n- Check USB-C on each one";
+        let analysis = parse_goal_analysis(text).unwrap();
+        assert!(
+            analysis.task_spec.objective.contains("best way"),
+            "{}",
+            analysis.task_spec.objective
+        );
+        assert_eq!(analysis.initial_plan.len(), 4);
+        assert!(analysis.initial_plan[0].title.contains("Open the shop"));
+    }
+
+    #[test]
+    fn prose_click_and_type_become_actions() {
+        let w = world_with_elements();
+        let click = parse_decision("Now click [e2] to run the search.", &w).unwrap();
+        assert!(matches!(
+            click.action,
+            Some(ComputerAction::Click { ref ref_id, .. }) if ref_id == "e2"
+        ));
+        let typing = parse_decision("Type \"monitors\" into [e5] and press enter.", &w).unwrap();
+        assert!(matches!(
+            &typing.action,
+            Some(ComputerAction::TypeText { ref_id, text, .. }) if ref_id == "e5" && text == "monitors"
+        ));
+        let searching = parse_decision("Search for wireless headphones", &w).unwrap();
+        assert!(matches!(
+            &searching.action,
+            Some(ComputerAction::TypeText { ref_id, text, .. }) if ref_id == "e5" && text == "wireless headphones"
+        ));
+    }
+
+    #[test]
+    fn prose_double_click_and_hover_become_actions() {
+        let w = world_with_elements();
+        let dbl = parse_decision("Double-click [e2] to open the folder.", &w).unwrap();
+        assert!(matches!(
+            dbl.action,
+            Some(ComputerAction::DoubleClick { ref ref_id, .. }) if ref_id == "e2"
+        ));
+        let hov = parse_decision("Hover over [e2] to reveal the menu.", &w).unwrap();
+        assert!(matches!(
+            hov.action,
+            Some(ComputerAction::Hover { ref ref_id, .. }) if ref_id == "e2"
+        ));
+    }
+
+    #[test]
+    fn json_double_click_and_hover_parse() {
+        let text = r#"{"action":{"tool":"double_click","ref":"e3"}}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::DoubleClick { tab_id, ref_id } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e3");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let text = r#"{"action":{"tool":"hover","ref":"e4"}}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::Hover { tab_id, ref_id } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e4");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prose_url_codeblock_and_finish_become_actions() {
+        let w = world_with_elements();
+        let open = parse_decision("Open https://shop.example/deals please", &w).unwrap();
+        assert!(matches!(
+            &open.action,
+            Some(ComputerAction::OpenTab { url, .. }) if url == "https://shop.example/deals"
+        ));
+        let write = parse_decision(
+            "Save it to notes.md:\n```markdown\n# Deals\n- Monitor A\n```",
+            &w,
+        )
+        .unwrap();
+        assert!(matches!(
+            &write.action,
+            Some(ComputerAction::WriteFile { path, content }) if path == "notes.md" && content.contains("Monitor A")
+        ));
+        let done = parse_decision("All done — the comparison is complete.", &w).unwrap();
+        assert!(matches!(done.action, Some(ComputerAction::Finish { .. })));
     }
 
     #[test]
@@ -1144,6 +1891,32 @@ mod tests {
         }
         let expected = decision.expected_outcome.unwrap();
         assert_eq!(expected.kind, OutcomeKind::DialogVisible);
+    }
+
+    #[test]
+    fn edits_and_searches_accept_the_usual_names() {
+        let text = r#"{"tool":"str_replace","file_path":"src/a.rs","old_string":"let a = 1;","new_string":""}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::EditFile { path, old_text, new_text } => {
+                assert_eq!((path.as_str(), old_text.as_str(), new_text.as_str()), ("src/a.rs", "let a = 1;", ""));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let incomplete = r#"{"action":{"tool":"edit_file","path":"a.rs","old_text":"x"}}"#;
+        assert!(parse_decision(incomplete, &world()).unwrap_err().contains("new_text"));
+        let text = r#"{"action":{"tool":"grep","pattern":"fn main"}}"#;
+        assert!(matches!(
+            parse_decision(text, &world()).unwrap().action.unwrap(),
+            ComputerAction::SearchFiles { query, path: None } if query == "fn main"
+        ));
+    }
+
+    #[test]
+    fn a_plain_answer_needs_no_task() {
+        let analysis = parse_goal_analysis(r#"{"turn":"t-1","reply":"Hello! What shall we build?"}"#).unwrap();
+        assert_eq!(analysis.reply.as_deref(), Some("Hello! What shall we build?"));
+        let analysis = parse_goal_analysis(r#"{"objective":"x","reply":null}"#).unwrap();
+        assert_eq!(analysis.reply, None);
     }
 
     #[test]

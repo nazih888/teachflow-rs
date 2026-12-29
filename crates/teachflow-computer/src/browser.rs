@@ -7,11 +7,12 @@
 //! WebSocket and send CDP commands directly.
 
 use crate::cdp::CdpClient;
+use crate::display::{end_with_parent, HiddenDisplay};
 use crate::files::{make_artifact, sanitize_filename, sha256_hex, FileAdapter};
 use crate::perception::{build_observation, parse_raw_snapshot, AxSummary, SNAPSHOT_JS};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +34,11 @@ pub struct BrowserConfig {
     pub window_height: u32,
     pub profile_dir: PathBuf,
     pub downloads_dir: PathBuf,
-    /// Extra URL fragments used to recognize the brain's chat tab.
+    /// Sites (origins or host names) reserved for the brain's chat.
     pub brain_url_markers: Vec<String>,
+    /// Keep Chrome's windows off the user's screen, because its pages are shown
+    /// inside Teachflow. Uses a hidden display, or headless mode without one.
+    pub hidden: bool,
 }
 
 impl BrowserConfig {
@@ -49,6 +53,7 @@ impl BrowserConfig {
             profile_dir: state.join("chrome-profile"),
             downloads_dir: workspace.join("downloads"),
             brain_url_markers: Vec::new(),
+            hidden: false,
         }
     }
 }
@@ -60,9 +65,16 @@ pub struct BrowserAdapter {
     attached: bool,
     child: Mutex<Option<Child>>,
     http: reqwest::Client,
-    files: FileAdapter,
-    brain_tab_id: Mutex<Option<String>>,
+    files: Mutex<FileAdapter>,
+    brain_tabs: Mutex<HashSet<String>>,
+    /// Which tab opened which; learned once per tab.
+    openers: Mutex<HashMap<String, Option<String>>>,
+    display: Mutex<Option<HiddenDisplay>>,
     closed: AtomicBool,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl BrowserAdapter {
@@ -89,8 +101,10 @@ impl BrowserAdapter {
                 attached: true,
                 child: Mutex::new(None),
                 http,
-                files,
-                brain_tab_id: Mutex::new(None),
+                files: Mutex::new(files),
+                brain_tabs: Mutex::default(),
+                openers: Mutex::default(),
+                display: Mutex::new(None),
                 closed: AtomicBool::new(false),
             };
             adapter.wait_for_version(Duration::from_secs(3)).await?;
@@ -102,9 +116,25 @@ impl BrowserAdapter {
         std::fs::create_dir_all(&cfg.profile_dir)
             .map_err(|e| ComputerError::Browser(format!("cannot create Chrome profile dir: {e}")))?;
 
+        let mut display = None;
+        let mut headless = cfg.headless;
+        if cfg.hidden && !headless {
+            let state = cfg.profile_dir.parent().unwrap_or(&cfg.profile_dir);
+            match HiddenDisplay::start(state).await {
+                Ok(started) => display = Some(started),
+                Err(reason) => {
+                    tracing::warn!("no hidden display ({reason}); Chrome runs without a window, which some chats refuse");
+                    headless = true;
+                }
+            }
+        }
+
         let mut cmd = Command::new(&chrome);
+        if let Some(display) = &display {
+            display.apply_to(&mut cmd);
+            cmd.arg("--ozone-platform=x11");
+        }
         cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-allow-origins=*")
             .arg(format!("--user-data-dir={}", cfg.profile_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
@@ -112,9 +142,14 @@ impl BrowserAdapter {
             .arg("--disable-component-update")
             .arg("--disable-sync")
             .arg("--disable-features=Translate,MediaRouter,OptimizationHints")
+            // The chat and the work page are open side by side, and the one
+            // behind must keep rendering or its content never arrives.
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
             .arg(format!("--window-size={},{}", cfg.window_width, cfg.window_height))
             .arg("--window-position=40,40");
-        if cfg.headless {
+        if headless {
             cmd.arg("--headless=new").arg("--disable-gpu");
         }
         if let Ok(extra) = std::env::var("TEACHFLOW_CHROME_ARGS") {
@@ -127,6 +162,7 @@ impl BrowserAdapter {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        end_with_parent(&mut cmd);
 
         let child = cmd.spawn().map_err(|e| {
             ComputerError::Browser(format!("failed to launch Chrome at '{chrome}': {e}"))
@@ -140,8 +176,10 @@ impl BrowserAdapter {
             attached: false,
             child: Mutex::new(Some(child)),
             http,
-            files,
-            brain_tab_id: Mutex::new(None),
+            files: Mutex::new(files),
+            brain_tabs: Mutex::default(),
+            openers: Mutex::default(),
+            display: Mutex::new(display),
             closed: AtomicBool::new(false),
         };
         if let Err(err) = adapter.wait_for_version(Duration::from_secs(25)).await {
@@ -165,30 +203,60 @@ impl BrowserAdapter {
         self.attached
     }
 
-    pub fn files(&self) -> &FileAdapter {
-        &self.files
+    pub fn files(&self) -> FileAdapter {
+        locked(&self.files).clone()
     }
 
-    pub fn set_brain_tab(&self, tab_id: Option<String>) {
-        if let Ok(mut guard) = self.brain_tab_id.lock() {
-            *guard = tab_id;
+    /// Screenshots, uploads and downloads belong to the task that is running.
+    pub fn use_files(&self, files: FileAdapter) {
+        *locked(&self.files) = files;
+    }
+
+    /// Reserve a tab, and every window it opens, for a chat.
+    pub fn add_brain_tab(&self, tab_id: &str) {
+        locked(&self.brain_tabs).insert(tab_id.to_string());
+    }
+
+    /// `tab_id`, the tab that opened it, and so on.
+    fn ancestry(&self, tab_id: &str) -> Vec<String> {
+        let openers = locked(&self.openers);
+        let mut line = vec![tab_id.to_string()];
+        while let Some(Some(opener)) = line.last().and_then(|id| openers.get(id)) {
+            if line.contains(opener) {
+                break;
+            }
+            line.push(opener.clone());
         }
-    }
-
-    pub fn brain_tab_id(&self) -> Option<String> {
-        self.brain_tab_id.lock().ok().and_then(|g| g.clone())
+        line
     }
 
     fn is_brain_tab(&self, tab_id: &str, url: &str) -> bool {
-        if self.brain_tab_id().as_deref() == Some(tab_id) {
+        let line = self.ancestry(tab_id);
+        let brains = locked(&self.brain_tabs);
+        if line.iter().any(|id| brains.contains(id)) {
             return true;
         }
-        let url_lower = url.to_lowercase();
         self.cfg
             .brain_url_markers
             .iter()
-            .filter(|m| !m.is_empty())
-            .any(|marker| url_lower.contains(&marker.to_lowercase()))
+            .any(|marker| url_matches_marker(url, marker))
+    }
+
+    /// Can the user see and use this browser? False only for a headless Chrome
+    /// that Teachflow started itself.
+    pub fn is_visible(&self) -> bool {
+        self.attached || !(self.cfg.headless || self.cfg.hidden)
+    }
+
+    /// Does Chrome run on a hidden display? The alternative to that and to a
+    /// visible window is headless mode.
+    pub fn has_hidden_display(&self) -> bool {
+        locked(&self.display).is_some()
+    }
+
+    /// The hidden display Chrome runs on, if it has one.
+    pub fn display_number(&self) -> Option<u32> {
+        locked(&self.display).as_ref().map(|d| d.number())
     }
 
     #[allow(unused_assignments)]
@@ -235,6 +303,40 @@ impl BrowserAdapter {
             .json::<Value>()
             .await
             .map_err(|e| ComputerError::Browser(format!("invalid /json/version response: {e}")))
+    }
+
+    /// Find out who opened the tabs that are new. A chat's sign-in window has
+    /// to stay out of the agent's reach like the chat itself.
+    async fn learn_openers(&self, targets: &[Value]) {
+        let ids = |list: &[Value], key: &str| -> Vec<String> {
+            list.iter().filter_map(|t| t[key].as_str().map(str::to_string)).collect()
+        };
+        let known = |id: &String| locked(&self.openers).contains_key(id);
+        let new = ids(targets, "id");
+        if new.iter().all(known) {
+            return;
+        }
+        let Ok(all) = self.call_browser("Target.getTargets", json!({})).await else {
+            return;
+        };
+        let mut openers = locked(&self.openers);
+        for target in all["targetInfos"].as_array().into_iter().flatten() {
+            if let Some(id) = target["targetId"].as_str() {
+                openers.insert(id.to_string(), target["openerId"].as_str().map(str::to_string));
+            }
+        }
+        for id in new {
+            openers.entry(id).or_insert(None);
+        }
+    }
+
+    /// A tab and the windows that it opened, directly or indirectly.
+    pub async fn windows_of(&self, tab_id: &str) -> ComputerResult<Vec<TabInfo>> {
+        let tabs = self.list_tabs().await?;
+        Ok(tabs
+            .into_iter()
+            .filter(|t| self.ancestry(&t.id).iter().any(|id| id == tab_id))
+            .collect())
     }
 
     async fn targets(&self) -> ComputerResult<Vec<Value>> {
@@ -285,12 +387,9 @@ impl BrowserAdapter {
     }
 
     pub async fn list_tabs(&self) -> ComputerResult<Vec<TabInfo>> {
-        Ok(self
-            .targets()
-            .await?
-            .iter()
-            .filter_map(|t| self.target_to_tab(t))
-            .collect())
+        let targets = self.targets().await?;
+        self.learn_openers(&targets).await;
+        Ok(targets.iter().filter_map(|t| self.target_to_tab(t)).collect())
     }
 
     async fn ws_url(&self, tab_id: &str) -> ComputerResult<String> {
@@ -333,6 +432,15 @@ impl BrowserAdapter {
     }
 
     pub async fn open_tab(&self, url: &str, _name: Option<&str>) -> ComputerResult<TabInfo> {
+        if self.cfg.hidden && !self.attached {
+            // A tab in the window of a chat would put the chat in the
+            // background, where it stops drawing.
+            return self.open_window(url, self.cfg.window_width, self.cfg.window_height).await;
+        }
+        self.open_in_tab(url).await
+    }
+
+    async fn open_in_tab(&self, url: &str) -> ComputerResult<TabInfo> {
         let target_url = if url.trim().is_empty() { "about:blank" } else { url };
         let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
         let resp = self
@@ -382,12 +490,110 @@ impl BrowserAdapter {
         })
     }
 
+    /// Send one command to the browser itself rather than to a page.
+    async fn call_browser(&self, method: &str, params: Value) -> ComputerResult<Value> {
+        let version = self.version().await?;
+        let ws = version
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ComputerError::Browser("Chrome did not report a browser endpoint".into()))?;
+        let mut client = CdpClient::connect(ws).await.map_err(ComputerError::Cdp)?;
+        let result = client.call(method, params).await;
+        client.close().await;
+        result.map_err(ComputerError::Cdp)
+    }
+
+    /// Open `url` in its own small window. Unlike a background tab, a window
+    /// keeps rendering while the agent works somewhere else. Falls back to a
+    /// normal tab when the browser cannot create windows.
+    pub async fn open_window(&self, url: &str, width: u32, height: u32) -> ComputerResult<TabInfo> {
+        self.create_window(url, width, height, Duration::from_secs(12)).await
+    }
+
+    /// The same, but return at once while the page is still loading.
+    pub async fn open_window_early(&self, url: &str, width: u32, height: u32) -> ComputerResult<TabInfo> {
+        self.create_window(url, width, height, Duration::from_millis(200)).await
+    }
+
+    async fn create_window(
+        &self,
+        url: &str,
+        width: u32,
+        height: u32,
+        wait: Duration,
+    ) -> ComputerResult<TabInfo> {
+        let url = if url.trim().is_empty() { "about:blank" } else { url };
+        let created = self
+            .call_browser(
+                "Target.createTarget",
+                json!({ "url": url, "newWindow": true, "width": width, "height": height }),
+            )
+            .await;
+        let id = match created
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("targetId"))
+            .and_then(|v| v.as_str())
+        {
+            Some(id) => id.to_string(),
+            None => return self.open_in_tab(url).await,
+        };
+        let _ = self.wait_ready(&id, wait).await;
+        self.list_tabs()
+            .await?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or(ComputerError::TabNotFound(id))
+    }
+
+    /// Put a tab in front of the user, for the moments when they have to act.
+    pub async fn bring_to_front(&self, tab_id: &str) {
+        let _ = self.call_cdp(tab_id, "Page.bringToFront", json!({})).await;
+    }
+
+    /// Sign out of a site that the user signed in to by hand: the browser
+    /// forgets its cookies, its storage and what the site may keep.
+    pub async fn forget_site(&self, origin: &str) {
+        let Ok(url) = url::Url::parse(origin) else { return };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let Ok(version) = self.version().await else { return };
+        let Some(ws) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).map(str::to_string) else {
+            return;
+        };
+        let Ok(mut client) = CdpClient::connect(&ws).await else { return };
+        for method in [
+            "Storage.clearDataForOrigin",
+            "Storage.clearCookies",
+        ] {
+            let params = if method == "Storage.clearDataForOrigin" {
+                json!({ "origin": url.origin().ascii_serialization(), "storageTypes": "all" })
+            } else {
+                json!({ "browserContextId": "default" })
+            };
+            let _ = client.call(method, params).await;
+        }
+        client.close().await;
+    }
+
     pub async fn close_tab(&self, tab_id: &str) -> ComputerResult<()> {
-        if self.brain_tab_id().as_deref() == Some(tab_id) {
+        if self.is_brain_tab(tab_id, "") {
             return Err(ComputerError::Policy(
                 "refusing to close the brain's own tab".into(),
             ));
         }
+        self.close_any_tab(tab_id).await
+    }
+
+    /// Close a chat that is no longer wanted.
+    pub async fn close_brain_tab(&self, tab_id: &str) -> ComputerResult<()> {
+        self.close_any_tab(tab_id).await?;
+        locked(&self.brain_tabs).remove(tab_id);
+        Ok(())
+    }
+
+    async fn close_any_tab(&self, tab_id: &str) -> ComputerResult<()> {
         // Make sure the tab exists first.
         self.ws_url(tab_id).await?;
         let resp = self
@@ -433,6 +639,26 @@ impl BrowserAdapter {
         }
     }
 
+    /// What the page says when it did not arrive: a net error, a refused
+    /// certificate, an empty body.
+    async fn page_details(client: &mut CdpClient) -> PageDetails {
+        let value = client
+            .evaluate(
+                r#"(() => ({
+                    text: String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+                    ready: document.readyState,
+                    blank: !document.body || document.body.children.length === 0
+                }))()"#,
+            )
+            .await
+            .unwrap_or(Value::Null);
+        PageDetails {
+            text: value["text"].as_str().unwrap_or("").to_string(),
+            ready: value["ready"].as_str().unwrap_or("").to_string(),
+            blank: value["blank"].as_bool().unwrap_or(false),
+        }
+    }
+
     async fn page_info(&self, client: &mut CdpClient) -> (String, String) {
         let url = client
             .evaluate("location.href")
@@ -468,7 +694,8 @@ impl BrowserAdapter {
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
             return Ok(None);
         };
-        let dir = self.files.screenshots_dir()?;
+        let files = self.files();
+        let dir = files.screenshots_dir()?;
         let safe_tab: String = tab_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -480,7 +707,7 @@ impl BrowserAdapter {
             short_id()
         ));
         let digest = sha256_hex(&bytes);
-        let artifact = self.files.write_bytes(&path, &bytes)?;
+        let artifact = files.write_bytes(&path, &bytes)?;
         Ok(Some((artifact.path, digest)))
     }
 
@@ -519,6 +746,10 @@ impl BrowserAdapter {
         match action {
             ComputerAction::Navigate { tab_id, url } => self.action_navigate(tab_id, url).await,
             ComputerAction::Click { tab_id, ref_id } => self.action_click(tab_id, ref_id).await,
+            ComputerAction::DoubleClick { tab_id, ref_id } => {
+                self.action_double_click(tab_id, ref_id).await
+            }
+            ComputerAction::Hover { tab_id, ref_id } => self.action_hover(tab_id, ref_id).await,
             ComputerAction::TypeText { tab_id, ref_id, text } => {
                 self.action_type(tab_id, ref_id, text).await
             }
@@ -572,12 +803,19 @@ impl BrowserAdapter {
         }
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(15)).await;
         let (final_url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
         let mut out = ActionResult::ok(format!(
-            "Navigated to {} — \"{}\"{}",
+            "Opened {}{} — \"{}\"{}{}",
             if final_url.is_empty() { url } else { &final_url },
+            if final_url.is_empty() || same_address(url, &final_url) {
+                String::new()
+            } else {
+                format!(" (forwarded from {url})")
+            },
             title,
-            if ready { "" } else { " (page still loading)" }
+            if ready { "" } else { " (page still loading)" },
+            details.summary()
         ));
         out.mutated = true;
         out.navigated = true;
@@ -585,7 +823,8 @@ impl BrowserAdapter {
             "requested_url": url,
             "url": final_url,
             "title": title,
-            "ready": ready
+            "ready": ready,
+            "details": details.summary()
         });
         Ok(out)
     }
@@ -622,7 +861,73 @@ impl BrowserAdapter {
         Ok(value)
     }
 
+    /// Codex-grade click targeting: find a point inside the element's box
+    /// where the element is actually the topmost hit — not covered by an
+    /// overlay or sticky bar — trying the center first, then edge midpoints
+    /// and corners. Returns (x, y, verified_hit); `None` when the page
+    /// could not be asked.
+    async fn verified_click_point(
+        &self,
+        client: &mut CdpClient,
+        ref_id: &str,
+        ox: f64,
+        oy: f64,
+        w: f64,
+        h: f64,
+    ) -> Option<(f64, f64, bool)> {
+        let num = |v: f64| serde_json::to_string(&v).unwrap_or_else(|_| "0".to_string());
+        let expr = format!(
+            r#"(function(){{
+                const refs = window.__tfRefs;
+                if (!refs || !refs.get({r})) return {{ hit:false }};
+                const el = refs.get({r});
+                const pts = [[0.5,0.5],[0.25,0.5],[0.75,0.5],[0.5,0.25],[0.5,0.75],[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]];
+                for (const [fx, fy] of pts) {{
+                    const px = {x0} + {wd} * fx;
+                    const py = {y0} + {ht} * fy;
+                    const hit = document.elementFromPoint(px, py);
+                    if (hit && (hit === el || el.contains(hit) || hit.contains(el))) {{
+                        return {{ hit:true, x:px, y:py }};
+                    }}
+                }}
+                return {{ hit:false, x:{cx}, y:{cy} }};
+            }})()"#,
+            r = serde_json::to_string(ref_id).unwrap_or_else(|_| "\"\"".to_string()),
+            x0 = num(ox),
+            y0 = num(oy),
+            wd = num(w),
+            ht = num(h),
+            cx = num(ox + w / 2.0),
+            cy = num(oy + h / 2.0)
+        );
+        let value = client.evaluate(&expr).await.ok()?;
+        let hit = value.get("hit").and_then(|v| v.as_bool()).unwrap_or(false);
+        let x = value
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(ox + w / 2.0);
+        let y = value
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(oy + h / 2.0);
+        Some((x, y, hit))
+    }
+
     async fn action_click(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
+        self.click_impl(tab_id, ref_id, false).await
+    }
+
+    async fn action_double_click(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+    ) -> ComputerResult<ActionResult> {
+        self.click_impl(tab_id, ref_id, true).await
+    }
+
+    /// Hover: move the mouse over the element and dwell, so hover menus
+    /// open and hover-only controls appear for the next observation.
+    async fn action_hover(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
         let mut client = self.connect(tab_id).await?;
         let info = match self.ensure_visible(&mut client, ref_id).await {
             Ok(v) => v,
@@ -631,10 +936,75 @@ impl BrowserAdapter {
                 return Err(err);
             }
         };
-        let x = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
-        let y = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if width < 1.0 || height < 1.0 {
+            client.close().await;
+            return Err(ComputerError::ElementNotFound(format!(
+                "{ref_id} has no hoverable size"
+            )));
+        }
+        let (x, y, verified) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, Some(hit)),
+            None => (ox + width / 2.0, oy + height / 2.0, None),
+        };
+        let label = info
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let role = info
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await
+            .map_err(ComputerError::Cdp)?;
+        // Dwell: hover menus animate in — give them a moment, then let
+        // the engine's post-action observation capture what appeared.
+        sleep(Duration::from_millis(450)).await;
+        client.close().await;
+        let cover_note = if verified == Some(false) {
+            "; warning: the hover point is covered by another element — hovering may reveal nothing"
+        } else {
+            ""
+        };
+        let mut out = ActionResult::ok(format!(
+            "Hovering [{ref_id}] {role} \"{label}\" at ({x:.0}, {y:.0}){cover_note}"
+        ));
+        out.data = json!({
+            "ref": ref_id, "label": label, "role": role,
+            "point": [x, y], "verified_hit": verified
+        });
+        Ok(out)
+    }
+
+    async fn click_impl(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+        double: bool,
+    ) -> ComputerResult<ActionResult> {
+        let mut client = self.connect(tab_id).await?;
+        let info = match self.ensure_visible(&mut client, ref_id).await {
+            Ok(v) => v,
+            Err(err) => {
+                client.close().await;
+                return Err(err);
+            }
+        };
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if width < 1.0 || height < 1.0 {
@@ -643,6 +1013,13 @@ impl BrowserAdapter {
                 "{ref_id} has no clickable size"
             )));
         }
+        let (x, y, verified) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, Some(hit)),
+            None => (ox + width / 2.0, oy + height / 2.0, None),
+        };
         let label = info
             .get("label")
             .and_then(|v| v.as_str())
@@ -662,43 +1039,81 @@ impl BrowserAdapter {
             .await
             .map_err(ComputerError::Cdp)?;
         sleep(Duration::from_millis(25)).await;
-        client
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed", "x": x, "y": y,
-                    "button": "left", "buttons": 1, "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(ComputerError::Cdp)?;
-        client
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased", "x": x, "y": y,
-                    "button": "left", "buttons": 0, "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(ComputerError::Cdp)?;
-        sleep(Duration::from_millis(260)).await;
+        let presses = if double { 2 } else { 1 };
+        for press in 1..=presses {
+            if press > 1 {
+                sleep(Duration::from_millis(70)).await;
+            }
+            client
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mousePressed", "x": x, "y": y,
+                        "button": "left", "buttons": 1, "clickCount": press
+                    }),
+                )
+                .await
+                .map_err(ComputerError::Cdp)?;
+            client
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseReleased", "x": x, "y": y,
+                        "button": "left", "buttons": 0, "clickCount": press
+                    }),
+                )
+                .await
+                .map_err(ComputerError::Cdp)?;
+        }
+        sleep(Duration::from_millis(120)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(8)).await;
         let (url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
+        let cover_note = if verified == Some(false) {
+            "; warning: the click point is covered by another element — the click may have missed"
+        } else {
+            ""
+        };
+        let verb = if double { "Double-clicked" } else { "Clicked" };
         let mut out = ActionResult::ok(format!(
-            "Clicked [{ref_id}] {} \"{}\" at ({x:.0}, {y:.0})",
-            role, label
+            "{verb} [{ref_id}] {} \"{}\"; now on {} — \"{}\"{}",
+            role,
+            label,
+            if url.is_empty() { "(unknown address)" } else { &url },
+            title,
+            format!("{}{}", details.summary(), cover_note)
         ));
         out.mutated = true;
+        out.navigated = true;
         out.data = json!({
             "ref": ref_id, "label": label, "role": role,
-            "url": url, "title": title, "ready": ready
+            "url": url, "title": title, "ready": ready, "details": details.summary(),
+            "point": [x, y], "verified_hit": verified, "double": double
         });
         Ok(out)
     }
 
+    /// Type into a field by real key events, so that pages built like
+    /// Google's sign-in forms (which ignore text that is set by script) take
+    /// it too. Secret fields only when `secret` is set: the caller has checked
+    /// that the user agreed to this very sign-in.
+    pub async fn type_into(&self, tab_id: &str, ref_id: &str, text: &str, secret: bool) -> ComputerResult<ActionResult> {
+        self.type_field(tab_id, ref_id, text, secret, true).await
+    }
+
     async fn action_type(&self, tab_id: &str, ref_id: &str, text: &str) -> ComputerResult<ActionResult> {
+        self.type_field(tab_id, ref_id, text, false, false).await
+    }
+
+    async fn type_field(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+        text: &str,
+        secret: bool,
+        hide_text: bool,
+    ) -> ComputerResult<ActionResult> {
         let mut client = self.connect(tab_id).await?;
         let ref_json = serde_json::to_string(ref_id).unwrap_or_else(|_| "\"\"".to_string());
         let expr = format!(
@@ -708,7 +1123,7 @@ impl BrowserAdapter {
                 if (!refs || !refs.get(ref)) return {{ ok:false, error:'element ref not found; observe again before acting' }};
                 const el = refs.get(ref);
                 const m = (window.__tfMeta && window.__tfMeta.get(ref)) || {{}};
-                if (m.secret) return {{ ok:false, error:'secret field' }};
+                if (m.secret && !window.__tfAllowSecret) return {{ ok:false, error:'secret field' }};
                 if (m.challenge) return {{ ok:false, error:'challenge control' }};
                 try {{ el.scrollIntoView({{ block:'center', inline:'center', behavior:'instant' }}); }} catch(e) {{}}
                 try {{ el.focus({{ preventScroll:true }}); }} catch(e) {{ try {{ el.focus(); }} catch(e2) {{}} }}
@@ -725,7 +1140,11 @@ impl BrowserAdapter {
                 return {{ ok:true, label: m.label || '', tag: tag }};
             }})()"#
         );
+        if secret {
+            let _ = client.evaluate("window.__tfAllowSecret = true").await;
+        }
         let value = client.evaluate(&expr).await.map_err(ComputerError::Cdp)?;
+        let _ = client.evaluate("window.__tfAllowSecret = false").await;
         if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let message = value
                 .get("error")
@@ -743,23 +1162,48 @@ impl BrowserAdapter {
             .unwrap_or("")
             .to_string();
         if !text.is_empty() {
-            client
-                .call("Input.insertText", json!({ "text": text }))
-                .await
-                .map_err(ComputerError::Cdp)?;
+            if text.chars().count() <= MAX_TYPED_KEYS {
+                for ch in text.chars() {
+                    let key = ch.to_string();
+                    let mut down = json!({
+                        "type": "keyDown", "key": key, "text": key, "unmodifiedText": key,
+                        "windowsVirtualKeyCode": 0, "nativeVirtualKeyCode": 0, "modifiers": 0
+                    });
+                    if ch == '\n' {
+                        down = json!({
+                            "type": "rawKeyDown", "key": "Enter", "code": "Enter",
+                            "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "modifiers": 0
+                        });
+                    }
+                    let _ = client.call("Input.dispatchKeyEvent", down).await;
+                    let _ = client
+                        .call(
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "keyUp", "key": key, "windowsVirtualKeyCode": 0, "nativeVirtualKeyCode": 0, "modifiers": 0 }),
+                        )
+                        .await;
+                }
+            } else {
+                client
+                    .call("Input.insertText", json!({ "text": text }))
+                    .await
+                    .map_err(ComputerError::Cdp)?;
+            }
         }
         sleep(Duration::from_millis(90)).await;
         let (url, title) = self.page_info(&mut client).await;
         client.close().await;
-        let preview: String = text.chars().take(40).collect();
-        let mut out = ActionResult::ok(format!(
-            "Typed {} character(s) into [{ref_id}] \"{label}\": \"{preview}\"",
-            text.chars().count()
-        ));
+        let count = text.chars().count();
+        let mut out = if hide_text {
+            ActionResult::ok(format!("Filled [{ref_id}] \"{label}\" ({count} characters, not shown)"))
+        } else {
+            let preview: String = text.chars().take(40).collect();
+            ActionResult::ok(format!("Typed {count} character(s) into [{ref_id}] \"{label}\": \"{preview}\""))
+        };
         out.mutated = true;
         out.data = json!({
-            "ref": ref_id, "label": label, "chars": text.chars().count(),
-            "url": url, "title": title
+            "ref": ref_id, "label": label, "chars": count,
+            "url": url, "title": title, "hidden_text": hide_text
         });
         Ok(out)
     }
@@ -800,10 +1244,12 @@ impl BrowserAdapter {
         sleep(Duration::from_millis(220)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(6)).await;
         let (url, title) = self.page_info(&mut client).await;
+        let details = Self::page_details(&mut client).await;
         client.close().await;
-        let mut out = ActionResult::ok(format!("Pressed {key}"));
+        let mut out = ActionResult::ok(format!("Pressed {key}; now on {url} — \"{title}\"{}", details.summary()));
         out.mutated = true;
-        out.data = json!({ "key": key, "url": url, "title": title, "ready": ready });
+        out.navigated = true;
+        out.data = json!({ "key": key, "url": url, "title": title, "ready": ready, "details": details.summary() });
         Ok(out)
     }
 
@@ -899,7 +1345,7 @@ impl BrowserAdapter {
     }
 
     async fn action_upload(&self, tab_id: &str, ref_id: &str, path: &str) -> ComputerResult<ActionResult> {
-        let resolved = self.files.resolve(path, true)?;
+        let resolved = self.files().resolve(path, true)?;
         let real = resolved.path().to_path_buf();
         if !real.is_file() {
             return Err(ComputerError::File(format!(
@@ -949,7 +1395,7 @@ impl BrowserAdapter {
         ref_id: &str,
         filename: Option<&str>,
     ) -> ComputerResult<ActionResult> {
-        let downloads = self.files.downloads_dir()?;
+        let downloads = self.files().downloads_dir()?;
         let mut client = self.connect(tab_id).await?;
         let download_dir = downloads.to_string_lossy().to_string();
         let set = client
@@ -974,10 +1420,17 @@ impl BrowserAdapter {
             .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
             .unwrap_or_default();
         let info = self.ensure_visible(&mut client, ref_id).await?;
-        let x = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
-        let y = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            + info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) / 2.0;
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (x, y, _) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, hit),
+            None => (ox + width / 2.0, oy + height / 2.0, true),
+        };
         let _ = client
             .call(
                 "Input.dispatchMouseEvent",
@@ -1157,9 +1610,25 @@ impl BrowserAdapter {
         }
         let child = self.child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = child {
+            // Ask first: Chrome writes cookies to disk only now and then, and a
+            // killed Chrome forgets a sign-in from a minute ago.
+            let asked = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.call_browser("Browser.close", json!({})),
+            )
+            .await;
+            if asked.is_ok()
+                && tokio::time::timeout(Duration::from_secs(6), child.wait())
+                    .await
+                    .is_ok()
+            {
+                locked(&self.display).take();
+                return;
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+        locked(&self.display).take();
     }
 }
 
@@ -1171,6 +1640,43 @@ impl Drop for BrowserAdapter {
             }
         }
     }
+}
+
+/// Longer text goes in by pasting, which is quicker and just as real.
+const MAX_TYPED_KEYS: usize = 120;
+
+/// What a page says when something went wrong, for the agent and the user.
+#[derive(Debug, Clone, Default)]
+struct PageDetails {
+    text: String,
+    ready: String,
+    blank: bool,
+}
+
+impl PageDetails {
+    fn summary(&self) -> String {
+        let lower = self.text.to_lowercase();
+        const PROBLEMS: &[&str] = &[
+            "err_", "this site can't be reached", "this site can’t be reached", "refused to connect",
+            "took too long", "not private", "certificate", "no internet", "dns", "502", "503", "504",
+            "404", "403", "not found", "forbidden", "bad gateway", "service unavailable",
+            "غير متاح", "لا يمكن الوصول",
+        ];
+        if PROBLEMS.iter().any(|p| lower.contains(p)) {
+            return format!("; the page says: \"{}\"", self.text.chars().take(220).collect::<String>());
+        }
+        if self.blank && self.ready == "complete" {
+            return "; the page is empty".to_string();
+        }
+        if self.ready == "loading" {
+            return "; the page is still loading".to_string();
+        }
+        String::new()
+    }
+}
+
+fn same_address(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,6 +1913,7 @@ mod tests {
             profile_dir: std::env::temp_dir().join("tf-profile"),
             downloads_dir: std::env::temp_dir().join("tf-downloads"),
             brain_url_markers: vec![],
+            hidden: false,
         };
         // Do not fail the whole suite on machines without Chrome.
         if let Ok(path) = resolve_chrome(&cfg) {

@@ -1,9 +1,7 @@
-//! Brain providers that talk to real models.
+//! Brain providers without a browser.
 //!
 //!  - [`HttpBrain`] — any OpenAI-compatible `/chat/completions` endpoint.
-//!  - [`ChatBrain`] — experimental: drives a web chat UI (ChatGPT, Gemini,
-//!    Claude, DeepSeek or a generic chat page) in an authorized Chrome tab
-//!    through raw CDP, without any API key.
+//!  - The web chat brain lives in [`crate::chat_brain`].
 //!  - [`DemoBrain`] — deterministic world-aware brain used by the offline demo
 //!    and mock mode; it inspects the world state on every turn so it works with
 //!    any goal and with the in-memory `MockComputer`.
@@ -11,12 +9,11 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use teachflow_computer::BrowserAdapter;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use teachflow_core::intent::baseline_plan;
 use teachflow_core::protocol;
-use teachflow_core::provider::{BrainError, BrainProvider};
+use teachflow_core::provider::{BrainError, BrainProvider, BrainReadiness};
 use teachflow_core::types::*;
 
 // ---------------------------------------------------------------------------
@@ -39,6 +36,62 @@ fn clip(text: &str, max: usize) -> String {
 ///  - if any path segment is a version segment (`v1`, `v1beta`, `v2`, ...),
 ///    append `/chat/completions`;
 ///  - otherwise append `/v1/chat/completions`.
+/// A model server on this machine or on the home network (Ollama,
+/// LM Studio, llama.cpp, an Exo/Mesh LLM cluster, a Petals-style swarm
+/// gateway): answers may take minutes on weak hardware, and strict JSON
+/// mode is safe to ask for. Private LAN ranges and Tailscale's CGNAT range
+/// count as local, so a brain spread across several old PCs gets the same
+/// long timeouts and short answers as one on this PC.
+pub fn is_local_url(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if matches!(
+        host,
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
+    ) {
+        return true;
+    }
+    if host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return matches!(a, 10 | 100) && (a == 10 || (b >= 64 && b <= 127))
+            || a == 127
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168);
+    }
+    // A bare hostname with no dot is a name on the local network
+    // (e.g. http://brainbox:8080), never a public site.
+    !host.contains('.') && !host.contains(':')
+}
+
+/// Which local model fits this much RAM? Advice text, shared by the doctor
+/// and tests. Sizes are the usual Q4 downloads; the rule behind every tier:
+/// the whole model plus its context must fit in RAM, because token speed is
+/// bounded by RAM bandwidth divided by model size, and spilling to a disk
+/// (swap) is a cliff, not a slowdown.
+pub fn local_model_advice(ram_gb: f64) -> String {
+    if ram_gb <= 0.0 {
+        return "RAM unknown: start with qwen2.5:1.5b-instruct (Q4, ~1 GB) or BitNet-b1.58-2B-4T (~1.1 GB file, ~1.2 GB RAM, English-strong). The whole model plus context must fit in RAM; swapping to disk is a cliff, not a slowdown.".into();
+    }
+    if ram_gb < 2.0 {
+        format!("About {ram_gb:.0} GB RAM — feather tier (watch-class hardware): run a 1.58-bit ternary model such as BitNet-b1.58-2B-4T via bitnet.cpp/llama.cpp (~1.2 GB RAM total), or a 700M-class GGUF at Q4 (~0.5 GB). Teachflow itself stays light: keep the context at 2048, one step at a time, close every other app. Expect minutes per step — simple goals only, but it genuinely runs.")
+    } else if ram_gb < 4.0 {
+        format!("About {ram_gb:.0} GB RAM: use a ~1 GB model — qwen2.5:1.5b-instruct (Q4) or BitNet-b1.58-2B-4T (1.58-bit ternary, ~1.2 GB RAM, fast per token, small 4k context, weak non-English). Expect simple steps only, minutes each.")
+    } else if ram_gb < 8.0 {
+        format!("About {ram_gb:.0} GB RAM: qwen2.5:3b-instruct (Q4, ~2 GB of weights) is the sweet spot; qwen2.5-coder:1.5b for coding-only work. Keep at least 2 GB free so the model never swaps to disk. Speed ceiling is roughly RAM bandwidth divided by model size per token, so smaller really is faster here.")
+    } else if ram_gb < 16.0 {
+        format!("About {ram_gb:.0} GB RAM: a 7B-class Q4_K_M model (~5 GB, e.g. qwen2.5:7b-instruct or qwen2.5-coder:7b) fits and runs slowly; the 3B is still much faster per step.")
+    } else {
+        format!("About {ram_gb:.0} GB RAM: 14B-class Q4, or a MoE model that activates only ~3B of its weights per token (fast, but the whole file must still fit in RAM).")
+    }
+}
+
 pub fn resolve_chat_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -129,6 +182,8 @@ pub struct HttpBrain {
     temperature: f32,
     max_tokens: u32,
     name: String,
+    /// Ask the server for strict JSON output (local servers only).
+    json_mode: bool,
 }
 
 impl HttpBrain {
@@ -151,8 +206,35 @@ impl HttpBrain {
                 "HTTP brain needs a model name (for example gpt-4o-mini)".into(),
             ));
         }
+        let local = is_local_url(base_url);
+        // On a weak CPU every generated token costs real time, and a small
+        // model that wanders off at high temperature breaks JSON anyway:
+        // keep local answers deterministic and not overlong (each token is
+        // seconds on old hardware). Cloud brains keep what was configured.
+        // Feather profile: tiny/ternary models (BitNet 1.58-bit, sub-1B)
+        // on watch-class hardware. Every token is precious — cap replies
+        // hard so a step finishes in seconds-to-a-minute, not forever.
+        let tiny = {
+            let m = model.to_lowercase();
+            m.contains("bitnet") || m.contains("700m") || m.contains("0.5b") || m.contains("350m")
+        };
+        let (temperature, max_tokens) = if local && tiny {
+            (
+                temperature.min(0.2),
+                if max_tokens == 0 { 700 } else { max_tokens.min(700) },
+            )
+        } else if local {
+            (
+                temperature.min(0.3),
+                if max_tokens == 0 { 1200 } else { max_tokens.min(1600) },
+            )
+        } else {
+            (temperature, max_tokens)
+        };
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
+            // A small model on a weak CPU can think for minutes over one
+            // long prompt; a cloud-length timeout would kill every answer.
+            .timeout(Duration::from_secs(if local { 1800 } else { 180 }))
             .build()
             .map_err(|e| BrainError::Request(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
@@ -163,6 +245,7 @@ impl HttpBrain {
             model,
             temperature,
             max_tokens,
+            json_mode: local,
         })
     }
 
@@ -171,18 +254,33 @@ impl HttpBrain {
     }
 
     async fn complete(&self, prompt: &str) -> Result<String, BrainError> {
-        let body = json!({
+        self.complete_inner(prompt, false).await
+    }
+
+    async fn complete_inner(&self, prompt: &str, plain: bool) -> Result<String, BrainError> {
+        let system = if plain {
+            "Answer the user's message directly and helpfully in plain text. No JSON and no code fences unless the user asks for them.".to_string()
+        } else {
+            format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
+        };
+        let mut body = json!({
             "model": self.model,
-            "temperature": self.temperature,
+            "temperature": if plain { self.temperature.min(0.7) } else { self.temperature },
             "max_tokens": self.max_tokens,
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object."
+                    "content": system
                 },
                 { "role": "user", "content": prompt }
             ]
         });
+        if self.json_mode && !plain {
+            // Local servers (Ollama, LM Studio, llama.cpp) understand this
+            // and then every reply is parseable JSON — a small model's
+            // biggest weakness, removed. Cloud APIs are left alone.
+            body["response_format"] = json!({ "type": "json_object" });
+        }
         let mut request = self.client.post(&self.endpoint).json(&body);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
@@ -238,6 +336,10 @@ impl BrainProvider for HttpBrain {
         &self.name
     }
 
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        self.complete_inner(prompt, true).await
+    }
+
     async fn analyze(
         &self,
         _raw_goal: &str,
@@ -253,310 +355,161 @@ impl BrainProvider for HttpBrain {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ChatBrain — experimental, drives a web chat UI through CDP
-// ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatSelectors {
-    pub input: String,
-    pub response: String,
-    pub send: String,
-    pub busy: String,
-}
-
-/// Selectors mirror the legacy desktop app's `chat-bridge.ts`.
-pub fn chat_selectors_for_url(url: &str) -> ChatSelectors {
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-        .unwrap_or_default();
-    match host.as_str() {
-        "chatgpt.com" | "chat.openai.com" => ChatSelectors {
-            input: r#"[data-composer-markdown][contenteditable="true"],#prompt-textarea"#.into(),
-            response: r#"[data-content-search-unit-key$=":assistant"],[data-message-author-role="assistant"]"#.into(),
-            send: r#"form button[type="submit"][aria-label="Send"],[data-testid="send-button"],button[aria-label*="Send" i],button[aria-label*="Submit" i]"#.into(),
-            busy: r#"[data-testid="stop-button"],button[aria-label*="Stop"]"#.into(),
-        },
-        "gemini.google.com" => ChatSelectors {
-            input: r#"rich-textarea [contenteditable="true"]"#.into(),
-            response: "model-response .model-response-text".into(),
-            send: "button.send-button".into(),
-            busy: r#"button[aria-label="Stop response"]"#.into(),
-        },
-        "claude.ai" => ChatSelectors {
-            input: r#"[contenteditable="true"]"#.into(),
-            response: ".font-claude-message".into(),
-            send: r#"button[aria-label*="Send Message"]"#.into(),
-            busy: r#"button[aria-label*="Stop"]"#.into(),
-        },
-        "chat.deepseek.com" => ChatSelectors {
-            input: "textarea".into(),
-            response: ".ds-markdown:not(.ds-think-content .ds-markdown)".into(),
-            send: r#"button[type="submit"], [role="button"][aria-label*="Send" i]"#.into(),
-            busy: r#"[aria-label*="Stop" i], [aria-label*="停止"], [aria-label*="إيقاف"]"#.into(),
-        },
-        _ => ChatSelectors {
-            input: r#"textarea, [contenteditable]:not([contenteditable="false"])"#.into(),
-            response: r#"[data-message-author-role="assistant"],[data-role="assistant"],[data-author="assistant"],.assistant-message,.ds-markdown,.markdown,.prose"#.into(),
-            send: r#"button[aria-label*="Send" i], button[aria-label*="Submit" i], button[title*="Send" i]"#.into(),
-            busy: r#"button[aria-label*="Stop" i], button[title*="Stop" i]"#.into(),
-        },
-    }
-}
-
-fn looks_like_chat_problem(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    [
-        "too frequent",
-        "too many messages",
-        "too many requests",
-        "rate limit",
-        "rate-limit",
-        "try again later",
-        "stream error",
-        "network error",
-        "something went wrong",
-        "طلبات كثيرة",
-        "رسائل كثيرة",
-        "请求过于频繁",
-        "حدث خطأ",
-        "خطأ في البث",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn visible_helper() -> &'static str {
-    "const __v = (e) => !!(e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && !e.closest('[aria-hidden=\"true\"]'));"
-}
-
-fn read_state_js(selectors: &ChatSelectors) -> String {
-    let response = serde_json::to_string(&selectors.response).unwrap_or_else(|_| "\"\"".into());
-    let busy = serde_json::to_string(&selectors.busy).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(" const q = (s) => { try { return Array.from(document.querySelectorAll(s)).filter(__v); } catch (e) { return []; } };");
-    js.push_str(&format!(" const responses = q({response});"));
-    js.push_str(" const last = responses.length ? responses[responses.length - 1] : null;");
-    js.push_str(" const text = last ? String(last.innerText || last.textContent || '').trim() : '';");
-    js.push_str(&format!(" const busy = q({busy}).length > 0;"));
-    js.push_str(" const body = String(document.body ? (document.body.innerText || '') : '');");
-    js.push_str(" const m = body.match(/messages? too frequent|too many (?:messages|requests)|rate.?limit|try again later|stream error|network error|something went wrong|طلبات كثيرة|رسائل كثيرة|请求过于频繁|حدث خطأ|خطأ في البث/i);");
-    js.push_str(" return { count: responses.length, text: text, busy: busy, notice: m ? m[0] : '' }; })()");
-    js
-}
-
-fn focus_input_js(input_selector: &str) -> String {
-    let input = serde_json::to_string(input_selector).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(&format!(" let el = null; try {{ el = Array.from(document.querySelectorAll({input})).find(__v); }} catch (e) {{}}"));
-    js.push_str(" if (!el) return false;");
-    js.push_str(" el.focus();");
-    js.push_str(" if ('value' in el && typeof el.select === 'function') { try { el.select(); } catch (e) {} }");
-    js.push_str(" else { try { const r = document.createRange(); r.selectNodeContents(el); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); } catch (e) {} }");
-    js.push_str(" return true; })()");
-    js
-}
-
-fn click_send_js(send_selector: &str) -> String {
-    let send = serde_json::to_string(send_selector).unwrap_or_else(|_| "\"\"".into());
-    let mut js = String::new();
-    js.push_str("(() => { ");
-    js.push_str(visible_helper());
-    js.push_str(&format!(" let buttons = []; try {{ buttons = Array.from(document.querySelectorAll({send})).filter(__v); }} catch (e) {{}}"));
-    js.push_str(" const b = buttons.find((x) => !x.disabled && x.getAttribute('aria-disabled') !== 'true');");
-    js.push_str(" if (!b) return false; b.click(); return true; })()");
-    js
-}
-
-#[derive(Debug, Clone, Default)]
-struct ChatReadState {
-    count: usize,
-    text: String,
-    busy: bool,
-    notice: String,
-}
-
-impl ChatReadState {
-    fn from_value(value: &Value) -> Result<Self, String> {
-        if !value.is_object() {
-            return Err(format!("unexpected chat state value: {}", clip(&value.to_string(), 120)));
-        }
-        Ok(Self {
-            count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            text: value.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            busy: value.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
-            notice: value.get("notice").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        })
-    }
-}
-
-pub struct ChatBrain {
-    browser: Arc<BrowserAdapter>,
-    tab_id: String,
-    selectors: ChatSelectors,
-    timeout: Duration,
+/// Advisor + executor pair (advisor mode).
+///
+/// The advisor — typically a web chat — is asked **one** plain-text
+/// question: the user's goal in normal words, "what is the best way to do
+/// this?", answered with step-by-step advice. That advice is then fed to
+/// the executor (a local/API model, or the same chat) which analyses and
+/// decides every step, following the plan. The chat therefore sees a
+/// single consultation instead of the whole task dump and the step-by-step
+/// JSON protocol, and when the executor is a local model the task details
+/// stay on this machine. If the advisor cannot answer in plain text,
+/// execution simply proceeds without advice.
+pub struct CompositeBrain {
+    advisor: Arc<dyn BrainProvider>,
+    executor: Arc<dyn BrainProvider>,
+    advice: Mutex<Option<String>>,
     name: String,
 }
 
-impl ChatBrain {
-    pub fn new(
-        browser: Arc<BrowserAdapter>,
-        tab_id: impl Into<String>,
-        page_url: &str,
-        timeout: Duration,
-    ) -> Self {
+impl CompositeBrain {
+    pub fn new(advisor: Arc<dyn BrainProvider>, executor: Arc<dyn BrainProvider>) -> Self {
+        let name = format!("advisor:{}+run:{}", advisor.name(), executor.name());
         Self {
-            browser,
-            tab_id: tab_id.into(),
-            selectors: chat_selectors_for_url(page_url),
-            timeout,
-            name: "chat:web-ui".to_string(),
+            advisor,
+            executor,
+            advice: Mutex::new(None),
+            name,
         }
     }
 
-    async fn read_state(&self) -> Result<ChatReadState, BrainError> {
-        let value = self
-            .browser
-            .evaluate(&self.tab_id, &read_state_js(&self.selectors))
+    /// The advisor's plan, once asked.
+    pub fn advice(&self) -> Option<String> {
+        self.advice.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl BrainProvider for CompositeBrain {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn analyze(
+        &self,
+        raw_goal: &str,
+        baseline: &TaskSpec,
+        prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        let question = format!(
+            "I need to get something done using a web browser and computer tools. The goal is:\n\n{raw_goal}\n\nWhat is the best way to do it? Give me a practical step-by-step plan: each step in order, which websites or tools to use, what to look for or check at each step, and any pitfalls to avoid. Be thirsty for quality and speed: reach the goal in the fewest reliable steps, verify each step with evidence, and reuse what already works instead of repeating blindly. Plain text, concise — no JSON."
+        );
+        let advice = self
+            .advisor
+            .ask_text(&question)
             .await
-            .map_err(|e| BrainError::Request(format!("cannot read chat state: {e}")))?;
-        ChatReadState::from_value(&value).map_err(BrainError::InvalidResponse)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let prompt = match &advice {
+            Some(text) => format!(
+                "{prompt}\n\n---\nAn advisor was asked for the best approach to this goal and suggested the plan below. Adapt these steps into your structured plan wherever they fit; keep every required field and the JSON format exactly as specified above.\n\nAdvisor plan:\n{text}"
+            ),
+            None => prompt.to_string(),
+        };
+        *self.advice.lock().unwrap_or_else(|p| p.into_inner()) = advice;
+        self.executor.analyze(raw_goal, baseline, &prompt).await
     }
 
-    async fn wait_until_idle(&self, mut state: ChatReadState) -> Result<ChatReadState, BrainError> {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        while state.busy && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            state = self.read_state().await?;
+    async fn decide(
+        &self,
+        prompt: &str,
+        world: &WorldState,
+    ) -> Result<BrainDecision, BrainError> {
+        match self.advice() {
+            Some(text) if !text.trim().is_empty() => {
+                let guided = format!(
+                    "Follow the advisor plan below where it fits what the page/screen actually shows; if reality differs, adapt rather than forcing a step.\n\nAdvisor plan:\n{text}\n\n---\n{prompt}"
+                );
+                self.executor.decide(&guided, world).await
+            }
+            _ => self.executor.decide(prompt, world).await,
         }
-        if state.busy {
-            return Err(BrainError::Request(
-                "the chat page is still generating a previous response; wait for it to finish".into(),
+    }
+
+    async fn readiness(&self) -> Result<BrainReadiness, BrainError> {
+        self.executor.readiness().await
+    }
+
+    fn accept_as_is(&self) {
+        self.advisor.accept_as_is();
+        self.executor.accept_as_is();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddedBrain — the model inside Teachflow itself
+// ---------------------------------------------------------------------------
+
+/// Teachflow's own brain: a GGUF model running in-process through
+/// llama.cpp on this computer's CPU and RAM. No server to install or
+/// start and no sign-in — the weights are downloaded once into
+/// Teachflow's data folder (see `crate::embedded`) and every reply is
+/// generated locally. Generation is serialized (one reply at a time) on
+/// a blocking thread, so a slow CPU never freezes the UI.
+pub struct EmbeddedBrain {
+    name: String,
+    model_path: std::path::PathBuf,
+    ctx_size: u32,
+    temperature: f32,
+    max_tokens: u32,
+    loaded: Arc<std::sync::Mutex<Option<LoadedEmbedded>>>,
+}
+
+struct LoadedEmbedded {
+    backend: llama_cpp_2::llama_backend::LlamaBackend,
+    model: llama_cpp_2::model::LlamaModel,
+}
+
+impl EmbeddedBrain {
+    pub fn from_settings(settings: &crate::setup::BrainSettings) -> Result<Self, BrainError> {
+        let model_path = std::path::PathBuf::from(settings.model_path.trim());
+        if model_path.as_os_str().is_empty() {
+            return Err(BrainError::NotConfigured(
+                "the built-in model has no file yet (it downloads on first use)".into(),
             ));
         }
-        Ok(state)
+        Ok(Self {
+            name: "embedded".to_string(),
+            model_path,
+            ctx_size: crate::embedded::context_size_for_ram(crate::embedded::pc_ram_gb()),
+            temperature: settings.temperature,
+            max_tokens: if settings.max_tokens == 0 { 1200 } else { settings.max_tokens.min(1200) },
+            loaded: Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
-    async fn send_and_read(&self, prompt: &str) -> Result<String, BrainError> {
-        let baseline = self.wait_until_idle(self.read_state().await?).await?;
+    async fn complete(
+        &self,
+        system: &str,
+        prompt: &str,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<String, BrainError> {
+        let text = chatml_prompt(system, prompt);
+        let loaded = self.loaded.clone();
+        let path = self.model_path.clone();
+        let ctx_size = self.ctx_size;
+        tokio::task::spawn_blocking(move || {
+            generate_embedded(loaded, &path, ctx_size, &text, temperature, max_tokens)
+        })
+        .await
+        .map_err(|e| BrainError::Request(format!("embedded model task failed: {e}")))?
+    }
 
-        // Focus and select the composer, then insert the prompt as real text input.
-        let focused = self
-            .browser
-            .evaluate(&self.tab_id, &focus_input_js(&self.selectors.input))
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot focus the chat input: {e}")))?;
-        if focused.as_bool() != Some(true) {
-            return Err(BrainError::Request(
-                "could not find a visible chat input box in the brain tab (sign in or open a conversation first)".into(),
-            ));
-        }
-        self.browser
-            .call_cdp(
-                &self.tab_id,
-                "Input.insertText",
-                json!({ "text": prompt }),
-            )
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot type into the chat input: {e}")))?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let clicked = self
-            .browser
-            .evaluate(&self.tab_id, &click_send_js(&self.selectors.send))
-            .await
-            .map_err(|e| BrainError::Request(format!("cannot press the chat send button: {e}")))?;
-        if clicked.as_bool() != Some(true) {
-            // Fallback for editors that send on Enter (e.g. DeepSeek).
-            let _ = self
-                .browser
-                .call_cdp(
-                    &self.tab_id,
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyDown", "key": "Enter", "code": "Enter",
-                        "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"
-                    }),
-                )
-                .await;
-            let _ = self
-                .browser
-                .call_cdp(
-                    &self.tab_id,
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                )
-                .await;
-        }
-
-        let started = Instant::now();
-        let mut last_text = String::new();
-        let mut stable_polls = 0u32;
-        let mut problem_polls = 0u32;
-        loop {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            let state = match self.read_state().await {
-                Ok(state) => state,
-                Err(_) if started.elapsed() < self.timeout => continue,
-                Err(err) => return Err(err),
-            };
-            let changed = state.count > baseline.count
-                || (!state.text.is_empty() && state.text != baseline.text);
-            if !changed {
-                if looks_like_chat_problem(&state.notice) {
-                    problem_polls += 1;
-                    if problem_polls >= 3 {
-                        return Err(BrainError::Request(format!(
-                            "chat UI reported a problem: {}",
-                            clip(&state.notice, 160)
-                        )));
-                    }
-                }
-                if started.elapsed() >= self.timeout {
-                    let suffix = if state.notice.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (page notice: {})", clip(&state.notice, 160))
-                    };
-                    return Err(BrainError::Request(format!(
-                        "no reply appeared in the chat page within {}s{suffix}",
-                        self.timeout.as_secs()
-                    )));
-                }
-                continue;
-            }
-            if state.busy || state.text.is_empty() {
-                stable_polls = 0;
-                last_text = state.text;
-                if started.elapsed() >= self.timeout {
-                    return Err(BrainError::Request(format!(
-                        "the chat reply did not finish within {}s",
-                        self.timeout.as_secs()
-                    )));
-                }
-                continue;
-            }
-            if state.text == last_text {
-                stable_polls += 1;
-            } else {
-                last_text = state.text.clone();
-                stable_polls = 0;
-            }
-            if stable_polls >= 2 {
-                return Ok(last_text);
-            }
-            if started.elapsed() >= self.timeout {
-                return Err(BrainError::Request(format!(
-                    "the chat reply did not stabilize within {}s",
-                    self.timeout.as_secs()
-                )));
-            }
-        }
+    fn json_system() -> String {
+        format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
     }
 
     async fn ask_json<T>(
@@ -564,18 +517,23 @@ impl ChatBrain {
         prompt: &str,
         parse: impl Fn(&str) -> Result<T, String>,
     ) -> Result<T, BrainError> {
-        let reply = self.send_and_read(prompt).await?;
+        let temperature = self.temperature.min(0.3);
+        let reply = self
+            .complete(&Self::json_system(), prompt, temperature, self.max_tokens)
+            .await?;
         match parse(&reply) {
             Ok(value) => Ok(value),
             Err(first_error) => {
-                tracing::warn!(error = %first_error, "chat reply failed to parse; retrying once with a repair instruction");
+                tracing::warn!(error = %first_error, "embedded model reply failed to parse; retrying once with a repair instruction");
                 let repair = format!(
-                    "Your previous reply could not be used: {first_error}. Reply again with ONLY the single valid JSON object required by the instructions above — no markdown fences and no commentary."
+                    "{prompt}\n\n---\nYour previous reply could not be used: {first_error}\nReply again with ONLY the single valid JSON object required above. No markdown fences, no prose."
                 );
-                let second = self.send_and_read(&repair).await?;
+                let second = self
+                    .complete(&Self::json_system(), &repair, temperature, self.max_tokens)
+                    .await?;
                 parse(&second).map_err(|err| {
                     BrainError::InvalidResponse(format!(
-                        "chat reply was still invalid after one repair attempt: {err}"
+                        "model reply was still invalid after one repair attempt: {err}"
                     ))
                 })
             }
@@ -583,10 +541,134 @@ impl ChatBrain {
     }
 }
 
+/// ChatML wrapping for the Qwen2.5 instruct models Teachflow downloads.
+fn chatml_prompt(system: &str, prompt: &str) -> String {
+    format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+}
+
+fn generate_embedded(
+    loaded: Arc<std::sync::Mutex<Option<LoadedEmbedded>>>,
+    model_path: &std::path::Path,
+    ctx_size: u32,
+    prompt: &str,
+    temperature: f32,
+    max_tokens: u32,
+) -> Result<String, BrainError> {
+    use llama_cpp_2::context::params::LlamaContextParams;
+    use llama_cpp_2::llama_batch::LlamaBatch;
+    use llama_cpp_2::model::params::LlamaModelParams;
+    use llama_cpp_2::sampling::LlamaSampler;
+    use std::num::NonZeroU32;
+
+    let mut guard = loaded
+        .lock()
+        .map_err(|_| BrainError::Request("embedded model lock poisoned".into()))?;
+    if guard.is_none() {
+        let backend = llama_cpp_2::llama_backend::LlamaBackend::init()
+            .map_err(|e| BrainError::Request(format!("llama backend init failed: {e:?}")))?;
+        let model_params = LlamaModelParams::default();
+        let model =
+            llama_cpp_2::model::LlamaModel::load_from_file(&backend, model_path, &model_params)
+                .map_err(|e| {
+                    BrainError::Request(format!(
+                        "cannot load model {}: {e:?}",
+                        model_path.display()
+                    ))
+                })?;
+        *guard = Some(LoadedEmbedded { backend, model });
+    }
+    let loaded = guard.as_ref().expect("just loaded");
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8) as i32;
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(Some(NonZeroU32::new(ctx_size.max(512)).expect("non-zero")))
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads);
+    let mut ctx = loaded
+        .model
+        .new_context(&loaded.backend, ctx_params)
+        .map_err(|e| BrainError::Request(format!("cannot create llama context: {e:?}")))?;
+    let n_ctx = ctx.n_ctx() as usize;
+    let budget = n_ctx
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(16)
+        .max(64);
+    let vocab = loaded.model.vocab();
+    let mut tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    if tokens.len() > budget {
+        // Keep the instructions at the start and the latest state at the
+        // end; drop the middle of an over-long prompt.
+        let head = budget / 4;
+        let tail = tokens.split_off(tokens.len() - (budget - head));
+        tokens.truncate(head);
+        tokens.extend(tail);
+    }
+    let mut batch = LlamaBatch::new(ctx_size as usize, 1);
+    let last = tokens.len().saturating_sub(1) as i32;
+    for (i, token) in tokens.iter().enumerate() {
+        batch
+            .add(*token, i as i32, &[0], i as i32 == last)
+            .map_err(|e| BrainError::Request(format!("llama batch failed: {e:?}")))?;
+    }
+    ctx.decode(&mut batch)
+        .map_err(|e| BrainError::Request(format!("llama decode failed: {e:?}")))?;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(1234)
+        | 1;
+    let mut sampler = if temperature <= 0.05 {
+        LlamaSampler::chain_simple([LlamaSampler::dist(seed), LlamaSampler::greedy()])
+    } else {
+        LlamaSampler::chain_simple([
+            LlamaSampler::top_k(40),
+            LlamaSampler::top_p(0.95, 1),
+            LlamaSampler::temp(temperature),
+            LlamaSampler::dist(seed),
+        ])
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut n_cur = batch.n_tokens();
+    let n_ctx_i = n_ctx as i32;
+    let mut generated: u32 = 0;
+    while generated < max_tokens && n_cur < n_ctx_i {
+        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        sampler.accept(token);
+        if vocab.is_eog(token) {
+            break;
+        }
+        bytes.extend_from_slice(&vocab.token_to_piece(token, true, None));
+        generated += 1;
+        batch.clear();
+        batch
+            .add(token, n_cur, &[0], true)
+            .map_err(|e| BrainError::Request(format!("llama batch failed: {e:?}")))?;
+        n_cur += 1;
+        if generated < max_tokens {
+            ctx.decode(&mut batch)
+                .map_err(|e| BrainError::Request(format!("llama decode failed: {e:?}")))?;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
 #[async_trait]
-impl BrainProvider for ChatBrain {
+impl BrainProvider for EmbeddedBrain {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        let temperature = if self.temperature <= 0.3 { 0.7 } else { self.temperature.min(0.7) };
+        self.complete(
+            "Answer the user's message directly and helpfully in plain text. No JSON and no code fences unless the user asks for them.",
+            prompt,
+            temperature,
+            700,
+        )
+        .await
     }
 
     async fn analyze(
@@ -599,8 +681,7 @@ impl BrainProvider for ChatBrain {
     }
 
     async fn decide(&self, prompt: &str, world: &WorldState) -> Result<BrainDecision, BrainError> {
-        self.ask_json(prompt, |text| protocol::parse_decision(text, world))
-            .await
+        self.ask_json(prompt, |text| protocol::parse_decision(text, world)).await
     }
 }
 
@@ -619,6 +700,8 @@ pub struct DemoBrain {
 }
 
 impl DemoBrain {
+    pub const SHOP_ORIGIN: &'static str = "https://shop.example";
+
     pub fn new() -> Self {
         Self {
             name: "demo".to_string(),
@@ -664,6 +747,13 @@ impl BrainProvider for DemoBrain {
         &self.name
     }
 
+    async fn ask_text(&self, _prompt: &str) -> Result<String, BrainError> {
+        // The demo brain has no model behind it. Answer honestly in
+        // plain text instead of letting the caller fall through to the
+        // canned shop script for a simple question.
+        Ok("This is Teachflow's offline demo: no AI model is connected, so there is no real answer to give. The demo command plays a scripted shop walkthrough; to get actual answers, choose a real AI chat or an API/local model.".to_string())
+    }
+
     async fn analyze(
         &self,
         raw_goal: &str,
@@ -676,6 +766,7 @@ impl BrainProvider for DemoBrain {
             initial_plan: baseline_plan(&spec),
             needs_clarification: false,
             clarification_questions: Vec::new(),
+            reply: None,
         };
         if analysis.task_spec.objective.trim().is_empty() {
             analysis.task_spec.objective = raw_goal.trim().to_string();
@@ -865,7 +956,7 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use teachflow_core::intent::baseline_spec;
     use teachflow_core::world;
 
@@ -906,23 +997,6 @@ mod tests {
         let legacy = json!({"choices": [{"text": "legacy"}]});
         assert_eq!(extract_chat_content(&legacy).unwrap(), "legacy");
         assert!(extract_chat_content(&json!({"choices": []})).is_err());
-    }
-
-    #[test]
-    fn chat_selectors_cover_known_hosts_and_fallback() {
-        assert!(chat_selectors_for_url("https://chatgpt.com/c/1").input.contains("prompt-textarea"));
-        assert!(chat_selectors_for_url("https://gemini.google.com/app").input.contains("rich-textarea"));
-        assert!(chat_selectors_for_url("https://claude.ai/chat/1").response.contains("font-claude-message"));
-        assert!(chat_selectors_for_url("https://chat.deepseek.com/").response.contains("ds-markdown"));
-        assert!(chat_selectors_for_url("https://chat.example.org/").input.contains("textarea"));
-    }
-
-    #[test]
-    fn rate_limit_and_problem_markers_are_detected() {
-        assert!(looks_like_chat_problem("Too many requests, try again later"));
-        assert!(looks_like_chat_problem("Rate limit exceeded"));
-        assert!(looks_like_chat_problem("حدث خطأ أثناء التوليد"));
-        assert!(!looks_like_chat_problem("Here is the JSON you asked for"));
     }
 
     const ANALYSIS_JSON: &str = r#"{
@@ -990,6 +1064,176 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{addr}"), state)
+    }
+
+    #[test]
+    fn feather_models_are_capped_harder() {
+        let tiny = HttpBrain::new(
+            "http://localhost:8080/v1",
+            None,
+            "BitNet-b1.58-2B-4T",
+            0.7,
+            4000,
+        )
+        .unwrap();
+        assert!(tiny.temperature <= 0.2);
+        assert_eq!(tiny.max_tokens, 700);
+    }
+
+    #[test]
+    fn local_brain_caps_tokens_and_temperature_cloud_unchanged() {
+        let local = HttpBrain::new("http://localhost:11434/v1", None, "m", 0.9, 4000).unwrap();
+        assert!(local.json_mode);
+        assert!(local.temperature <= 0.3);
+        assert_eq!(local.max_tokens, 1600);
+        let cloud = HttpBrain::new("https://api.openai.com/v1", None, "m", 0.9, 4000).unwrap();
+        assert!(!cloud.json_mode);
+        assert_eq!(cloud.temperature, 0.9);
+        assert_eq!(cloud.max_tokens, 4000);
+    }
+
+    #[test]
+    fn local_hosts_include_lan_and_tailscale_ranges() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://192.168.1.50:8080/v1",
+            "http://10.0.0.5:11434/v1",
+            "http://172.16.0.9/v1",
+            "http://172.31.255.1/v1",
+            "http://100.101.2.3:52415/v1",
+            "http://brainbox.local:8080/v1",
+            "http://brainbox:8080/v1",
+        ] {
+            assert!(is_local_url(url), "{url} should be local");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.deepseek.com/v1",
+            "https://8.8.8.8/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.1.1/v1",
+            "http://100.128.0.1/v1",
+            "https://example.com/v1",
+        ] {
+            assert!(!is_local_url(url), "{url} should be cloud");
+        }
+    }
+
+    #[test]
+    fn local_model_advice_scales_with_ram() {
+        assert!(local_model_advice(2.0).contains("1.5b-instruct"));
+        assert!(local_model_advice(6.0).contains("3b-instruct"));
+        assert!(local_model_advice(12.0).contains("7B"));
+        assert!(local_model_advice(32.0).contains("MoE"));
+        assert!(local_model_advice(1.5).contains("feather"));
+        assert!(local_model_advice(0.0).contains("RAM unknown"));
+    }
+
+    struct StubAdvisor {
+        advice: String,
+    }
+
+    #[async_trait::async_trait]
+    impl BrainProvider for StubAdvisor {
+        fn name(&self) -> &str {
+            "stub-advisor"
+        }
+        async fn analyze(
+            &self,
+            _goal: &str,
+            _baseline: &TaskSpec,
+            _prompt: &str,
+        ) -> Result<GoalAnalysis, BrainError> {
+            Err(BrainError::NotConfigured("advisor analyze unused".into()))
+        }
+        async fn decide(
+            &self,
+            _prompt: &str,
+            _world: &WorldState,
+        ) -> Result<BrainDecision, BrainError> {
+            Err(BrainError::NotConfigured("advisor decide unused".into()))
+        }
+        async fn ask_text(&self, _prompt: &str) -> Result<String, BrainError> {
+            Ok(self.advice.clone())
+        }
+    }
+
+    struct CapturingExecutor {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BrainProvider for CapturingExecutor {
+        fn name(&self) -> &str {
+            "stub-executor"
+        }
+        async fn analyze(
+            &self,
+            _goal: &str,
+            _baseline: &TaskSpec,
+            prompt: &str,
+        ) -> Result<GoalAnalysis, BrainError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("analyze:{prompt}"));
+            Err(BrainError::NotConfigured("stop".into()))
+        }
+        async fn decide(
+            &self,
+            prompt: &str,
+            _world: &WorldState,
+        ) -> Result<BrainDecision, BrainError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("decide:{prompt}"));
+            Err(BrainError::NotConfigured("stop".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_asks_advisor_once_and_feeds_the_plan_to_the_executor() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let brain = CompositeBrain::new(
+            Arc::new(StubAdvisor {
+                advice: "1. Open the shop site\n2. Search by price".into(),
+            }),
+            Arc::new(CapturingExecutor { seen: seen.clone() }),
+        );
+        let baseline = baseline_spec("Find a monitor");
+        let _ = brain
+            .analyze("Find a monitor under $300", &baseline, "ANALYZE PROMPT")
+            .await;
+        assert_eq!(
+            brain.advice().as_deref(),
+            Some("1. Open the shop site\n2. Search by price")
+        );
+        let world = WorldState::new(
+            "t",
+            "g",
+            baseline,
+            GoalGraph::default(),
+            PermissionState::default(),
+        );
+        let _ = brain.decide("DECIDE PROMPT", &world).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].starts_with("analyze:")
+                && seen[0].contains("ANALYZE PROMPT")
+                && seen[0].contains("Open the shop site"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("decide:")
+                && seen[1].contains("DECIDE PROMPT")
+                && seen[1].contains("Search by price"),
+            "{}",
+            seen[1]
+        );
     }
 
     #[tokio::test]
@@ -1104,6 +1348,7 @@ mod tests {
                 expanded: None,
                 readonly: false,
                 secret: false,
+                identifier: None,
                 region: None,
                 context: None,
                 sources: vec!["test".into()],
@@ -1144,7 +1389,7 @@ mod tests {
         assert!(!d3.facts.is_empty());
 
         // Engine applies the metadata; now the demo finishes.
-        world::apply_decision_updates(&mut world, &d3);
+        world::apply_decision_updates(&mut world, &d3, &world::ObservedLog::default());
         let d4 = brain.decide("", &world).await.unwrap();
         assert!(matches!(d4.action, Some(ComputerAction::Finish { .. })));
         let message = match d4.action.unwrap() {
@@ -1152,6 +1397,25 @@ mod tests {
             _ => unreachable!(),
         };
         let report = teachflow_core::completion::evaluate_completion(&world, true, Some(&message), None);
-        assert!(report.can_finish, "demo should satisfy completion: {:?}", report.limitations);
+        // The demo invents its shop data. It fills in every requirement, but none
+        // of it was observed, so it must not pass as verified.
+        assert!(report.unsatisfied_requirements.is_empty() && report.missing_deliverables.is_empty());
+        assert_eq!(report.status, teachflow_core::completion::CompletionStatus::Unverified);
+    }
+
+    #[tokio::test]
+    async fn demo_brain_answers_plain_questions_honestly() {
+        let brain = DemoBrain::new();
+        let text = brain.ask_text("what is your name").await.unwrap();
+        assert!(text.contains("offline demo"), "{text}");
+        assert!(text.contains("no AI model is connected"), "{text}");
+    }
+
+    #[test]
+    fn chatml_prompt_wraps_system_and_user() {
+        let text = chatml_prompt("SYS", "hello");
+        assert!(text.starts_with("<|im_start|>system\nSYS<|im_end|>"), "{text}");
+        assert!(text.contains("<|im_start|>user\nhello<|im_end|>"), "{text}");
+        assert!(text.trim_end().ends_with("<|im_start|>assistant"), "{text}");
     }
 }

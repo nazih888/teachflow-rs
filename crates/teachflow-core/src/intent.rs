@@ -168,6 +168,12 @@ pub fn baseline_spec(raw_goal: &str) -> TaskSpec {
     }
     spec.prohibited_actions = prohibited;
 
+    // Does it sound like the computer itself is needed? Only a hint: the
+    // engine asks the user before anything outside the project is touched.
+    if crate::desktop::wants_computer(raw_goal) {
+        spec.unknowns.push(UnknownInfo::new(COMPUTER_QUESTION, true, false));
+    }
+
     // Deliverables inferred from the requested output shape.
     fn ensure_deliverable(list: &mut Vec<Deliverable>, kind: &str, description: &str) {
         if !list.iter().any(|d| d.kind == kind) {
@@ -284,6 +290,14 @@ fn merge_requirement_list(
     merged
 }
 
+/// Is "the computer itself is needed?" one of the open questions?
+pub fn asks_for_computer(spec: &TaskSpec) -> bool {
+    spec.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION))
+}
+
+/// Start of the question that [`asks_for_computer`] looks for.
+pub const COMPUTER_QUESTION: &str = "Needs the computer itself";
+
 /// Combine the deterministic baseline with the brain's analysis.
 /// Explicit constraints extracted by the host cannot disappear.
 pub fn merge_specs(baseline: TaskSpec, analyzed: TaskSpec) -> TaskSpec {
@@ -323,6 +337,18 @@ pub fn merge_specs(baseline: TaskSpec, analyzed: TaskSpec) -> TaskSpec {
             }
         }
     };
+    // The host's own hint about the computer is not something the chat was
+    // asked; it stays only when it was in the baseline.
+    if !baseline.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION)) {
+        merged.unknowns.retain(|u| !u.question.starts_with(COMPUTER_QUESTION));
+    }
+    for unknown in &baseline.unknowns {
+        if unknown.question.starts_with(COMPUTER_QUESTION)
+            && !merged.unknowns.iter().any(|u| u.question.starts_with(COMPUTER_QUESTION))
+        {
+            merged.unknowns.push(unknown.clone());
+        }
+    }
     add_unique(&mut merged.preferences, &baseline.preferences);
     add_unique(&mut merged.prohibited_actions, &baseline.prohibited_actions);
 
@@ -463,6 +489,7 @@ pub fn questions_requiring_user(spec: &TaskSpec) -> Vec<String> {
             )
         })
         .map(|item| item.question)
+        .filter(|q| !q.starts_with(COMPUTER_QUESTION))
         .collect()
 }
 
@@ -535,6 +562,120 @@ pub fn apply_intervention(spec: &mut TaskSpec, text: &str) -> bool {
     true
 }
 
+/// Is this a plain conversational message (greeting, thanks, a direct
+/// question) rather than a task for the computer? Conversational
+/// messages get a plain-text chat answer — forcing them through the
+/// JSON task-spec ritual makes the chat emit raw schema JSON at the
+/// user, exactly the ugliness this avoids. Explicit computer work
+/// (open/download/fix/run...) always wins over chat shape.
+pub fn is_conversational(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().count() > 240 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    const TASK_MARKERS: &[&str] = &[
+        "http://",
+        "https://",
+        "www.",
+        "go to ",
+        "navigate",
+        "visit ",
+        "download",
+        "upload",
+        "click",
+        "save to",
+        "save the file",
+        "create a file",
+        "make a file",
+        "run the",
+        "execute",
+        "install",
+        "fix the",
+        "debug",
+        "delete the",
+        "remove the file",
+        "move the file",
+        "rename",
+        "cargo ",
+        "npm ",
+        "git push",
+        "search for ",
+        "search the web",
+        "look up online",
+    ];
+    if TASK_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    fn starts_with_word(lower: &str, word: &str) -> bool {
+        lower == word
+            || lower.starts_with(&format!("{word} "))
+            || lower.starts_with(&format!("{word},"))
+            || lower.starts_with(&format!("{word}،"))
+            || lower.starts_with(&format!("{word}!"))
+            || lower.starts_with(&format!("{word}."))
+            || lower.starts_with(&format!("{word}?"))
+            || lower.starts_with(&format!("{word}؟"))
+    }
+    const GREETINGS: &[&str] = &[
+        "hello",
+        "hi",
+        "hey",
+        "salam",
+        "marhaban",
+        "good morning",
+        "good evening",
+        "good afternoon",
+        "how are you",
+        "thanks",
+        "thank you",
+        "bye",
+        "goodbye",
+        "ok",
+        "okay",
+        "yes",
+        "مرحبا",
+        "سلام",
+        "شكرا",
+        "صباح الخير",
+        "مساء الخير",
+    ];
+    if GREETINGS.iter().any(|g| starts_with_word(&lower, g)) {
+        return true;
+    }
+    const QUESTION_STARTS: &[&str] = &[
+        "what",
+        "why",
+        "how",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "which",
+        "can you",
+        "could you",
+        "do you",
+        "does it",
+        "is it",
+        "are you",
+        "is there",
+        "tell me",
+        "explain",
+        "describe",
+        "translate",
+        "give me an example",
+        "ما",
+        "لماذا",
+        "كيف",
+        "متى",
+        "أين",
+        "هل",
+    ];
+    QUESTION_STARTS.iter().any(|q| starts_with_word(&lower, q))
+        || text.ends_with('?')
+        || text.ends_with('؟')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +708,23 @@ mod tests {
         assert_eq!(spec.explicit_requirements.len(), before + 1);
         assert!(apply_intervention(&mut spec, "remove: monitors"));
         assert!(spec.explicit_requirements.iter().any(|r| r.removed));
+    }
+
+    #[test]
+    fn greetings_and_questions_are_conversational() {
+        assert!(is_conversational("hello i need your answer not any model brain"));
+        assert!(is_conversational("What is the capital of France?"));
+        assert!(is_conversational("thanks!"));
+        assert!(is_conversational("سلام، كيف حالك؟"));
+        assert!(is_conversational("Explain recursion briefly"));
+    }
+
+    #[test]
+    fn computer_tasks_are_not_conversational() {
+        assert!(!is_conversational("Open https://example.com and save the first video"));
+        assert!(!is_conversational("Fix the bug in src/main.rs"));
+        assert!(!is_conversational("Download the report from the site"));
+        assert!(!is_conversational("normalize the file names in this folder"));
+        assert!(!is_conversational("Search for wireless headphones on the shop site"));
     }
 }

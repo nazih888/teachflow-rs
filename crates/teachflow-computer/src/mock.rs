@@ -186,6 +186,7 @@ fn mock_element(id: &str, role: &str, label: &str, placeholder: Option<&str>, bo
         expanded: None,
         readonly: false,
         secret: false,
+        identifier: None,
         region: Some("main-content".into()),
         context: None,
         sources: vec!["mock".into()],
@@ -217,6 +218,7 @@ pub fn simple_observation(tab_id: &str, url: &str, title: &str, elements: Vec<UI
         content_hash,
         source_channels: vec!["mock".into()],
         accessibility_summary: vec![],
+        auth_form: None,
     }
 }
 
@@ -377,6 +379,14 @@ impl AgentComputer for MockComputer {
             ComputerAction::Click { tab_id, ref_id } => {
                 Ok(self.mutate(tab_id, action, format!("Clicked [{ref_id}]")))
             }
+            ComputerAction::DoubleClick { tab_id, ref_id } => Ok(self.mutate(
+                tab_id,
+                action,
+                format!("Double-clicked [{ref_id}]"),
+            )),
+            ComputerAction::Hover { ref_id, .. } => {
+                Ok(ActionResult::ok(format!("Hovering over [{ref_id}]")))
+            }
             ComputerAction::TypeText { tab_id, ref_id, text } => Ok(self.mutate(
                 tab_id,
                 action,
@@ -459,20 +469,33 @@ impl AgentComputer for MockComputer {
                 Ok(result)
             }
             ComputerAction::WriteFile { path, content } => {
-                let artifact = self.files.write_file(path, content, false)?;
-                let mut result = ActionResult::ok(format!(
-                    "Wrote {} ({} bytes)",
-                    artifact.name, artifact.bytes
-                ));
-                result.mutated = true;
-                result.data = json!({ "path": artifact.path, "artifact": artifact });
-                result.artifact = Some(artifact);
-                Ok(result)
+                self.files.write_step(path, content, false)
+            }
+            ComputerAction::EditFile { path, old_text, new_text } => {
+                self.files.edit_step(path, old_text, new_text, false)
+            }
+            ComputerAction::SearchFiles { query, path } => {
+                self.files.search(query, path.as_deref(), false)
             }
             ComputerAction::ListFiles => {
                 let entries = self.files.list_files()?;
                 Ok(list_files_result(&entries))
             }
+            ComputerAction::ListDir { path } => self.files.list_dir(path.as_deref().unwrap_or("."), false),
+            ComputerAction::CopyFile { from, to } => self.files.copy_path(from, to, false),
+            ComputerAction::MoveFile { from, to } => self.files.move_path(from, to, false),
+            ComputerAction::DeletePath { path } => self.files.delete_path(path, false),
+            ComputerAction::ObserveScreen
+            | ComputerAction::ClickAt { .. }
+            | ComputerAction::TypeOnScreen { .. }
+            | ComputerAction::PressOnScreen { .. }
+            | ComputerAction::LaunchApp { .. } => Err(ComputerError::Unsupported(format!(
+                "this computer has no screen and no programs ({})",
+                action.tool_name()
+            ))),
+            ComputerAction::SignIn { .. } | ComputerAction::SignUp { .. } => Err(ComputerError::Unsupported(
+                "signing in is done by Teachflow itself".into(),
+            )),
             ComputerAction::TerminalExec {
                 command,
                 timeout_ms,
