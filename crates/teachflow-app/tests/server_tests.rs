@@ -4,7 +4,7 @@ use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use teachflow_app::engine::EngineOptions;
 use teachflow_app::server::{router, AppState, ServerDefaults};
 use teachflow_app::setup::{BrainProviderKind, BrainSettings, BrowserSettings};
