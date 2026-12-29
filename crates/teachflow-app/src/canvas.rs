@@ -74,6 +74,10 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
     );
     text.push_str(&entry);
     if text.chars().count() > MAX_FILE_CHARS {
+        text = consolidate(&text);
+    }
+    if text.chars().count() > MAX_FILE_CHARS {
+        // Still too big (one giant entry): fall back to keeping the tail.
         let header_end = text.find("\n## ").map(|i| i + 1).unwrap_or(0);
         let header = text[..header_end].to_string();
         let keep = MAX_FILE_CHARS.saturating_sub(header.chars().count());
@@ -82,6 +86,127 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
         text = format!("{header}{tail}");
     }
     let _ = std::fs::write(&path, text);
+}
+
+
+/// Memory consolidation: when the canvas grows past its cap, distill the
+/// repeated notes into a "standing lessons" section (most frequent
+/// first, like a memory that keeps what recurs) and keep only the recent
+/// entries word-for-word. Deterministic — no model involved.
+fn consolidate(text: &str) -> String {
+    let header_end = text.find("\n## ").map(|i| i + 1).unwrap_or(0);
+    let header = &text[..header_end];
+    let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    let mut idx = 0usize;
+    for line in text.lines() {
+        if let Some(note) = line.trim().strip_prefix("- Note:") {
+            let note = note.trim();
+            if !note.is_empty() {
+                let e = counts.entry(note.to_string()).or_insert((0, idx));
+                e.0 += 1;
+                e.1 = idx;
+            }
+        }
+        idx += 1;
+    }
+    let mut notes: Vec<(String, usize, usize)> =
+        counts.into_iter().map(|(n, (c, l))| (n, c, l)).collect();
+    notes.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    notes.truncate(20);
+    let mut standing =
+        String::from("\n## Standing lessons (consolidated from repeated experience)\n");
+    for (note, count, _) in &notes {
+        if *count > 1 {
+            standing.push_str(&format!("- {note} (seen {count}×)\n"));
+        } else {
+            standing.push_str(&format!("- {note}\n"));
+        }
+    }
+    let total = text.chars().count();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(12_000))
+        .collect();
+    let tail = match tail.find("\n## ") {
+        Some(i) => &tail[i + 1..],
+        None => &tail[..],
+    };
+    format!("{header}{standing}\n{tail}")
+}
+
+/// Growth step: turn a finished task into a reusable skill under
+/// `~/.teachflow/skills/auto-<slug>/` — Teachflow writing its own future
+/// instructions from experience. One draft per distinct goal; an existing
+/// auto-skill is never overwritten (the user may have edited it), and the
+/// draft links to the closest existing skill so it joins the network.
+/// Returns the created folder, if any.
+pub fn draft_skill(
+    home: &Path,
+    goal: &str,
+    outcome: &str,
+    steps: &[String],
+    note: &str,
+) -> Option<PathBuf> {
+    let slug = slugify(goal)?;
+    let dir = crate::skills::skills_dir(home).join(format!("auto-{slug}"));
+    if dir.exists() {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let existing = crate::skills::load(home);
+    let link = crate::skills::relevant(&existing, goal)
+        .first()
+        .map(|s| s.id.clone());
+    let goal_one = one_line(goal);
+    let mut body = format!(
+        "---\nname: Auto — {}\ndescription: Learned from a finished Teachflow task ({}): {}. Use when a similar goal appears.\n",
+        clip(&goal_one, 60),
+        outcome,
+        clip(&goal_one, 140)
+    );
+    if let Some(link) = &link {
+        body.push_str(&format!("links: {link}\n"));
+    }
+    body.push_str("---\n\n");
+    body.push_str(&format!(
+        "Learned {} from a task that ended as: {}.\n\nGoal was: {}\n\nWhat worked (the plan, in order):\n",
+        Utc::now().format("%Y-%m-%d"),
+        outcome,
+        goal_one
+    ));
+    if steps.is_empty() {
+        body.push_str("- (no plan recorded)\n");
+    } else {
+        for (i, s) in steps.iter().enumerate() {
+            body.push_str(&format!("{}. {}\n", i + 1, one_line(s)));
+        }
+    }
+    let note_one = one_line(note);
+    if !note_one.is_empty() {
+        body.push_str(&format!("\nLesson note: {}\n", clip(&note_one, 300)));
+    }
+    body.push_str(
+        "\nReuse this approach where it fits the current files and pages — it is experience distilled from one task, not a fixed script. Teachflow wrote this skill itself; edit or delete it freely.\n",
+    );
+    std::fs::write(dir.join("SKILL.md"), body).ok()?;
+    Some(dir)
+}
+
+fn slugify(goal: &str) -> Option<String> {
+    let words: Vec<String> = goal
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .take(5)
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut slug = words.join("-");
+    slug.truncate(40);
+    let slug = slug.trim_end_matches('-').to_string();
+    (!slug.is_empty()).then_some(slug)
 }
 
 fn one_line(s: &str) -> String {
@@ -101,6 +226,58 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn repeated_notes_consolidate_into_standing_lessons() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..140 {
+            record_lesson(
+                dir.path(),
+                &format!("goal number {i}"),
+                "failed",
+                &["a step".into()],
+                &"x".repeat(400),
+            );
+        }
+        record_lesson(
+            dir.path(),
+            "goal last",
+            "completed",
+            &["final step".into()],
+            "fresh unique note",
+        );
+        let text = std::fs::read_to_string(canvas_path(dir.path())).unwrap();
+        assert!(text.contains("Standing lessons"), "{text}");
+        assert!(text.contains("(seen "), "{text}");
+        assert!(text.contains("fresh unique note"), "{text}");
+        assert!(text.chars().count() <= MAX_FILE_CHARS + 700, "{}", text.chars().count());
+    }
+
+    #[test]
+    fn a_finished_task_grows_a_reusable_skill_once() {
+        let home = tempfile::tempdir().unwrap();
+        let created = draft_skill(
+            home.path(),
+            "Compare monitors under $300",
+            "completed",
+            &["Open shop".into(), "Filter by price".into()],
+            "USB-C matters",
+        )
+        .expect("first draft created");
+        let text = std::fs::read_to_string(created.join("SKILL.md")).unwrap();
+        assert!(text.contains("Compare monitors"), "{text}");
+        assert!(text.contains("Filter by price"), "{text}");
+        assert!(draft_skill(
+            home.path(),
+            "Compare monitors under $300",
+            "completed",
+            &[],
+            ""
+        )
+        .is_none());
+        assert_eq!(crate::skills::load(home.path()).len(), 1);
+    }
 
     #[test]
     fn lessons_accumulate_and_the_excerpt_caps_them() {

@@ -4263,6 +4263,19 @@ impl Engine {
                 &steps,
                 final_message.as_deref().or(error_msg.as_deref()).unwrap_or(""),
             );
+            if phase == EnginePhase::Completed {
+                // Growth: a finished task also drafts a reusable skill
+                // from itself, filed under ~/.teachflow/skills/auto-*.
+                if let Some(home) = &self.options.home {
+                    let _ = crate::canvas::draft_skill(
+                        home,
+                        &world.goal,
+                        outcome,
+                        &steps,
+                        final_message.as_deref().or(error_msg.as_deref()).unwrap_or(""),
+                    );
+                }
+            }
         }
         self.finalize_run(
             world,
