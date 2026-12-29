@@ -471,7 +471,10 @@ impl Desk {
                 brain.base_url.clone_from(base_url);
                 brain.model.clone_from(name);
                 brain.api_key = self.settings().key_for(base_url);
-                build_http_brain(&brain).map_err(|e| refuse("brain", format!("{e:#}")))
+                build_http_brain(&brain).map_err(|e| Refusal {
+                    code: "brain",
+                    message: format!("{e:#}"),
+                })
             }
             ModelChoice::Local => {
                 brain.kind = BrainProviderKind::Embedded;
@@ -479,7 +482,10 @@ impl Desk {
                     .to_string_lossy()
                     .into_owned();
                 brain.chat_url = String::new();
-                build_embedded_brain(&brain).map_err(|e| refuse("brain", format!("{e:#}")))
+                build_embedded_brain(&brain).map_err(|e| Refusal {
+                    code: "brain",
+                    message: format!("{e:#}"),
+                })
             }
             ModelChoice::Demo => Ok(Arc::new(crate::brain::DemoBrain::new())),
         }
