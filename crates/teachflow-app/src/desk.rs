@@ -210,6 +210,30 @@ fn tail_text(s: &str, max: usize) -> String {
 /// wins, then PATH, then the usual install spots. An override that
 /// does not point at a real executable means "not found" on purpose,
 /// so tests and odd setups stay deterministic.
+/// An uploaded file loaded for the plan question: its bytes when it
+/// is a picture, its text when it reads as text, neither otherwise.
+struct Loaded {
+    path: String,
+    name: String,
+    image: Option<(Vec<u8>, &'static str)>,
+    text: Option<String>,
+}
+
+/// The picture type from its first bytes, when it is one.
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 fn find_blender() -> Option<PathBuf> {
     #[cfg(unix)]
     fn usable(p: &Path) -> bool {
@@ -316,6 +340,14 @@ mod tests {
             "make-a-low-poly-chair-in-blender"
         );
         assert_eq!(slugify("   "), "plan");
+    }
+
+    #[test]
+    fn pictures_are_recognised_by_their_bytes() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(image_mime(b"GIF89a"), Some("image/gif"));
+        assert_eq!(image_mime(b"plain text"), None);
     }
 }
 
@@ -494,7 +526,11 @@ impl Desk {
     /// Ask the chosen brain how to do something on this computer.
     /// Returns the plan text and, when the answer carries one, the
     /// ready-to-run script inside it. Nothing is executed yet.
-    pub async fn make_plan(&self, goal: &str) -> Result<Value, Refusal> {
+    pub async fn make_plan(
+        &self,
+        goal: &str,
+        attachment: Option<&str>,
+    ) -> Result<Value, Refusal> {
         let goal = goal.trim();
         if goal.is_empty() {
             return refuse("empty", "say what you want to make first");
@@ -505,9 +541,53 @@ impl Desk {
                 "choose an AI brain first (a chat, an API key, Ollama, or the model inside Teachflow)",
             );
         };
+        let loaded = match attachment.filter(|p| !p.trim().is_empty()) {
+            Some(path) => Some(self.load_attachment(path)?),
+            None => None,
+        };
+        // A picture goes to an API/local vision model as a real image;
+        // anything else (or a model without eyes) is described in words
+        // and the plan's first step opens it on this PC.
+        if let (Some(att), ModelChoice::Http { base_url, model: name }) = (&loaded, &model) {
+            if let Some((bytes, mime)) = &att.image {
+                let prompt = format!(
+                    "{}\n\nThe user attached a picture ({}). Study the picture carefully: the plan must recreate exactly what is in it.",
+                    plan_prompt(goal),
+                    att.name
+                );
+                let key = self.settings().key_for(base_url);
+                if let Ok(text) = self
+                    .ask_vision(base_url, name, key, &prompt, bytes, mime)
+                    .await
+                {
+                    let script = extract_script(&text);
+                    let app = plan_app(goal, script.as_deref());
+                    return Ok(json!({ "goal": goal, "text": text, "script": script, "app": app }));
+                }
+            }
+        }
         let brain = self.plan_brain(&model).await?;
+        let mut prompt = plan_prompt(goal);
+        if let Some(att) = &loaded {
+            if let Some(text) = &att.text {
+                prompt.push_str(&format!(
+                    "\n\nThe user attached the file {} with this content:\n---\n{}\n---\nUse what is in the file.",
+                    att.name, text
+                ));
+            } else if att.image.is_some() {
+                prompt.push_str(&format!(
+                    "\n\nThe user attached a picture; it is saved at {} on this PC. The plan's first step must open that picture and look at it carefully, then recreate or describe exactly what is in it.",
+                    att.path
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "\n\nThe user attached a file saved at {} on this PC. The plan's first step must open that file and use what is in it.",
+                    att.path
+                ));
+            }
+        }
         let text = brain
-            .ask_text(&plan_prompt(goal))
+            .ask_text(&prompt)
             .await
             .map_err(|e| Refusal {
                 code: "brain",
@@ -527,6 +607,7 @@ impl Desk {
         goal: &str,
         text: &str,
         script: Option<&str>,
+        attachment: Option<&str>,
     ) -> Result<Value, Refusal> {
         let goal = goal.trim();
         if goal.is_empty() {
@@ -548,6 +629,11 @@ impl Desk {
                     path.display()
                 ));
             }
+        }
+        if let Some(path) = attachment.filter(|p| !p.trim().is_empty()) {
+            prompt.push_str(&format!(
+                "\n\nThe user attached a file at {path} — open it (or look at the picture) as the plan's first step."
+            ));
         }
         let started = self.send(None, None, &prompt)?;
         Ok(json!({
@@ -655,6 +741,196 @@ impl Desk {
             "message": message,
             "log_tail": tail_text(&log, 600),
         }))
+    }
+
+    /// Save an uploaded picture or file where the plan questions can
+    /// find it (`<home>/attachments/`). The dashboard sends the bytes
+    /// base64; the stored path is what later steps refer to.
+    pub fn save_attachment(&self, name: &str, bytes: &[u8]) -> Result<Value, Refusal> {
+        if bytes.is_empty() {
+            return refuse("empty", "that file is empty");
+        }
+        if bytes.len() > 25 * 1024 * 1024 {
+            return refuse("too_large", "that file is bigger than 25 MB — attach a smaller one");
+        }
+        let base_name = Path::new(name)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let cleaned: String = base_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let cleaned = cleaned.trim_matches('-').to_string();
+        let cleaned = if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            "file".to_string()
+        } else {
+            cleaned
+        };
+        let (stem, ext) = match cleaned.rfind('.') {
+            Some(i) if i > 0 => (&cleaned[..i], &cleaned[i..]),
+            _ => (cleaned.as_str(), ""),
+        };
+        let room = 80usize.saturating_sub(ext.len()).max(1);
+        let stem: String = stem.chars().take(room).collect();
+        let file_name = format!("{stem}{ext}");
+        let dir = self.home.join("attachments");
+        std::fs::create_dir_all(&dir).map_err(|e| Refusal {
+            code: "io",
+            message: format!("could not create {}: {e}", dir.display()),
+        })?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut path = dir.join(format!("{stamp}-{file_name}"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stamp}-{n}-{file_name}"));
+            n += 1;
+        }
+        std::fs::write(&path, bytes).map_err(|e| Refusal {
+            code: "io",
+            message: format!("could not save the attached file: {e}"),
+        })?;
+        let kind = if image_mime(bytes).is_some() {
+            "image"
+        } else {
+            "file"
+        };
+        Ok(json!({
+            "path": path.to_string_lossy(),
+            "name": file_name,
+            "size": bytes.len(),
+            "kind": kind,
+        }))
+    }
+
+    /// Load a previously saved attachment for the plan question.
+    /// Only files Teachflow itself saved under `attachments/` load —
+    /// an arbitrary path from the request is refused.
+    fn load_attachment(&self, path: &str) -> Result<Loaded, Refusal> {
+        let refuse_it = || Refusal {
+            code: "attachment",
+            message: "that attached file is not one Teachflow saved — attach it again".to_string(),
+        };
+        let Ok(p) = PathBuf::from(path).canonicalize() else {
+            return Err(refuse_it());
+        };
+        let Ok(d) = self.home.join("attachments").canonicalize() else {
+            return Err(refuse_it());
+        };
+        if !p.starts_with(&d) {
+            return Err(refuse_it());
+        }
+        let bytes = std::fs::read(&p).map_err(|e| Refusal {
+            code: "attachment",
+            message: format!("the attached file could not be read: {e}"),
+        })?;
+        let name = p
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let image = image_mime(&bytes).map(|mime| (bytes.clone(), mime));
+        let text = if image.is_none() {
+            String::from_utf8(bytes.clone()).ok().map(|s| {
+                if s.len() > 12_000 {
+                    let mut cut = 12_000;
+                    while cut > 0 && cut < s.len() && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    format!("{}\n…(the file continues — this is the first part)", &s[..cut])
+                } else {
+                    s
+                }
+            })
+        } else {
+            None
+        };
+        Ok(Loaded {
+            path: p.to_string_lossy().into_owned(),
+            name,
+            image,
+            text,
+        })
+    }
+
+    /// Ask an API/local model about a picture it can see: the
+    /// chat-completions shape a vision model (Ollama qwen2.5-vl,
+    /// OpenAI, …) speaks, with the picture as a data URL. Any failure
+    /// is the caller's cue to fall back to describing it in words.
+    async fn ask_vision(
+        &self,
+        base_url: &str,
+        model: &str,
+        api_key: Option<String>,
+        prompt: &str,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<String, Refusal> {
+        use base64::Engine as _;
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let data_url = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": data_url } },
+            ]}],
+            "temperature": 0.3,
+            "stream": false,
+        });
+        let fail = |message: String| Refusal {
+            code: "vision",
+            message,
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(240))
+            .build()
+            .map_err(|e| fail(format!("{e}")))?;
+        let mut request = client.post(&url).json(&body);
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| fail(format!("the model server did not answer: {e}")))?;
+        let status = response.status();
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|e| fail(format!("the vision answer was not JSON: {e}")))?;
+        if !status.is_success() {
+            return Err(fail(format!(
+                "the model server refused the picture ({status}): {}",
+                value["error"]["message"].as_str().unwrap_or("unknown error")
+            )));
+        }
+        let content = &value["choices"][0]["message"]["content"];
+        let text = match content {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err(fail("the vision answer was empty".to_string()));
+        }
+        Ok(text)
     }
 
     pub fn start_embedded_model(self: &Arc<Self>) {

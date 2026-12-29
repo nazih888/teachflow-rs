@@ -200,6 +200,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/model/connect", post(api_model_connect))
         .route("/api/plan", post(api_plan))
         .route("/api/plan/run", post(api_plan_run))
+        .route(
+            "/api/attach",
+            post(api_attach).layer(axum::extract::DefaultBodyLimit::max(34 * 1024 * 1024)),
+        )
         .route("/api/permissions", post(api_permissions))
         .route("/api/browser/view", post(api_browser_view))
         .route("/api/browser/hide", post(api_browser_hide))
@@ -456,7 +460,12 @@ async fn api_model_connect(State(state): State<Arc<AppState>>, Json(body): Json<
 /// ready script. Nothing runs yet — the dashboard shows the plan first.
 async fn api_plan(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
     let goal = body_str(&body, "goal").unwrap_or_default();
-    let view = state.desk.make_plan(&goal).await.map_err(refused)?;
+    let attachment = body_str(&body, "attachment").filter(|s| !s.trim().is_empty());
+    let view = state
+        .desk
+        .make_plan(&goal, attachment.as_deref())
+        .await
+        .map_err(refused)?;
     Ok(Json(view))
 }
 
@@ -470,11 +479,31 @@ async fn api_plan_run(
     let goal = body_str(&body, "goal").unwrap_or_default();
     let text = body_str(&body, "text").unwrap_or_default();
     let script = body_str(&body, "script").filter(|s| !s.trim().is_empty());
+    let attachment = body_str(&body, "attachment").filter(|s| !s.trim().is_empty());
     let view = state
         .desk
-        .run_plan(&goal, &text, script.as_deref())
+        .run_plan(&goal, &text, script.as_deref(), attachment.as_deref())
         .await
         .map_err(refused)?;
+    Ok(Json(view))
+}
+
+/// Receive an attached picture or file from the plan dialog: the
+/// dashboard sends base64, Teachflow saves it under its own folder
+/// and answers with the path the plan question can refer to.
+async fn api_attach(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    use base64::Engine as _;
+    let name = body_str(&body, "name").unwrap_or_else(|| "file".to_string());
+    let data = body_str(&body, "data").unwrap_or_default();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|_| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "that file did not arrive correctly — attach it again",
+            )
+        })?;
+    let view = state.desk.save_attachment(&name, &bytes).map_err(refused)?;
     Ok(Json(view))
 }
 

@@ -562,6 +562,133 @@ async fn a_blender_plan_is_asked_written_run_and_opened() {
     std::env::remove_var("TEACHFLOW_FAKE_LOG");
 }
 
+/// A raw-TCP fake OpenAI-compatible server: lists one model, captures
+/// every request, and answers chat completions through `answer`,
+/// which sees the request. Returns its base URL (`…/v1`).
+async fn fake_openai(
+    seen: Arc<Mutex<Vec<String>>>,
+    answer: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> String {
+    let answer = Arc::new(answer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let seen = seen.clone();
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                seen.lock().unwrap().push(request.clone());
+                let body = if request.contains("/v1/models") {
+                    json!({ "object": "list", "data": [{ "id": "qwen2.5:3b-instruct-q4_K_M" }] })
+                        .to_string()
+                } else {
+                    json!({ "choices": [{ "message": { "role": "assistant", "content": answer(&request) } }] })
+                        .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+#[tokio::test]
+async fn an_attached_text_file_is_quoted_in_the_plan_question() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_openai(seen.clone(), |_| "1. follow the file".to_string()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let connected = server
+        .post(
+            "/api/model/connect",
+            json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }),
+        )
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    // base64 of "hello world\n", attached like the dashboard sends it.
+    let attached = server
+        .post("/api/attach", json!({ "name": "notes.txt", "data": "aGVsbG8gd29ybGQK" }))
+        .await;
+    assert_eq!(attached.status(), StatusCode::OK);
+    let saved: Value = attached.json().await.unwrap();
+    assert_eq!(saved["kind"], "file", "{saved}");
+    let path = saved["path"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&path).is_file(), "{saved}");
+    assert!(path.contains("attachments"), "{saved}");
+
+    let asked = server
+        .post(
+            "/api/plan",
+            json!({ "goal": "build the thing from my notes", "attachment": path }),
+        )
+        .await;
+    assert_eq!(asked.status(), StatusCode::OK);
+    let joined = seen.lock().unwrap().join("\n");
+    assert!(joined.contains("hello world"), "{joined}");
+    assert!(joined.contains("attached the file"), "{joined}");
+
+    // A path Teachflow did not save itself is refused, not quoted.
+    let refused = server
+        .post("/api/plan", json!({ "goal": "build it", "attachment": "/etc/passwd" }))
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["code"], "attachment", "{body}");
+}
+
+#[tokio::test]
+async fn an_attached_picture_is_sent_to_a_vision_model() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_openai(seen.clone(), |req| {
+        if req.contains("image_url") {
+            "1. open Blender\n2. make the cube from the picture\n```python\nimport bpy\nbpy.ops.mesh.primitive_cube_add()\n```".to_string()
+        } else {
+            "1. plain steps without seeing anything".to_string()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let connected = server
+        .post(
+            "/api/model/connect",
+            json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }),
+        )
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    // The 8-byte PNG signature, base64 — enough for the picture check.
+    let attached = server
+        .post("/api/attach", json!({ "name": "chair.png", "data": "iVBORw0KGgo=" }))
+        .await;
+    assert_eq!(attached.status(), StatusCode::OK);
+    let saved: Value = attached.json().await.unwrap();
+    assert_eq!(saved["kind"], "image", "{saved}");
+
+    let asked = server
+        .post(
+            "/api/plan",
+            json!({ "goal": "make this in Blender", "attachment": saved["path"].as_str().unwrap() }),
+        )
+        .await;
+    assert_eq!(asked.status(), StatusCode::OK);
+    let plan: Value = asked.json().await.unwrap();
+    assert_eq!(plan["app"], "blender", "{plan}");
+    let joined = seen.lock().unwrap().join("\n");
+    assert!(joined.contains("data:image/png;base64,"), "{joined}");
+    assert!(joined.contains("image_url"), "{joined}");
+}
+
 #[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();

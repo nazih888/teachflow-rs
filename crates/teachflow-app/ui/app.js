@@ -1330,6 +1330,43 @@ function planDialog() {
   const dialog = $('planDialog');
   const goal = el('textarea', { rows: 2, dir: 'auto', spellcheck: false, placeholder: t('plan_goal_ph') });
   goal.style.width = '100%';
+  const picker = el('input', { type: 'file', accept: 'image/*,.txt,.md,.csv,.json,.py,.pdf,.zip,.blend' });
+  picker.hidden = true;
+  let attached = null;
+  const chip = el('span', null, '');
+  const renderChip = () => {
+    chip.replaceChildren();
+    if (!attached) return;
+    if (attached.kind === 'image' && attached.dataUrl) {
+      const thumb = el('img', { src: attached.dataUrl, alt: '' });
+      thumb.style.height = '36px';
+      thumb.style.verticalAlign = 'middle';
+      thumb.style.marginRight = '6px';
+      chip.appendChild(thumb);
+    }
+    chip.appendChild(document.createTextNode(attached.name + ' (' + Math.round(attached.size / 1024) + ' KB) '));
+    chip.appendChild(button(t('plan_remove'), () => { attached = null; picker.value = ''; renderChip(); status.textContent = ''; }));
+  };
+  const attachRow = el('div.row', null, button(t('plan_attach'), () => picker.click()), chip);
+  attachRow.style.justifyContent = 'flex-start';
+  attachRow.style.marginTop = '8px';
+  picker.onchange = async () => {
+    const file = picker.files && picker.files[0];
+    if (!file) return;
+    status.textContent = t('plan_asking');
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    }).catch(() => null);
+    const saved = dataUrl ? await attempt(() => api('/api/attach', { name: file.name, data: String(dataUrl).split(',')[1] || '' })) : null;
+    if (!saved) { status.textContent = ''; return; }
+    attached = { ...saved, dataUrl: String(dataUrl) };
+    renderChip();
+    status.textContent = t('plan_attached');
+  };
+
   const status = el('p.muted', null, '');
   const planHead = el('h3', null, t('plan_steps'));
   planHead.hidden = true;
@@ -1343,7 +1380,7 @@ function planDialog() {
   const runBtn = button(t('plan_run'), async () => {
     if (!current) return;
     status.textContent = t('plan_doing');
-    const done = await attempt(() => api('/api/plan/run', { goal: current.goal, text: current.text, script: current.script || undefined }));
+    const done = await attempt(() => api('/api/plan/run', { goal: current.goal, text: current.text, script: current.script || undefined, attachment: attached ? attached.path : undefined }));
     if (done) status.textContent = done.message || t('plan_ready');
   }, true);
   runBtn.hidden = true;
@@ -1352,7 +1389,7 @@ function planDialog() {
     if (!text) { status.textContent = t('plan_need_goal'); return; }
     status.textContent = t('plan_asking');
     runBtn.hidden = true;
-    const plan = await attempt(() => api('/api/plan', { goal: text }));
+    const plan = await attempt(() => api('/api/plan', { goal: text, attachment: attached ? attached.path : undefined }));
     if (!plan) { status.textContent = ''; return; }
     current = plan;
     planBox.textContent = plan.text || '';
@@ -1366,7 +1403,7 @@ function planDialog() {
   }, true);
   dialog.replaceChildren(
     el('h2', null, t('plan_title')),
-    goal, status,
+    goal, attachRow, status,
     planHead, planBox,
     scriptHead, scriptBox,
     el('div.row', null, button(t('cancel'), () => dialog.close()), askBtn, runBtn));
