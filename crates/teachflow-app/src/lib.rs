@@ -2,6 +2,7 @@
 //! setup, HTTP server + embedded UI, and the `teachflow` binary.
 
 pub mod brain;
+pub mod canvas;
 pub mod chat_brain;
 pub mod desk;
 pub mod engine;

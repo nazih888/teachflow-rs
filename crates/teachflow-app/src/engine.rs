@@ -1870,6 +1870,15 @@ impl Engine {
         } else {
             ("stopped", "Task stopped")
         };
+        if let Ok(state_dir) = self.files.state_dir() {
+            crate::canvas::record_lesson(
+                &state_dir,
+                &self.options.goal,
+                kind,
+                &[],
+                message,
+            );
+        }
         crate::notify::attention(title, &message);
         self.push_timeline(0, kind, title, message, json!({}));
         self.emit("finished", None);
@@ -2558,6 +2567,14 @@ impl Engine {
             let workspace_map = self.files.workspace_map();
             if !workspace_map.is_empty() {
                 analysis_prompt.push_str(&workspace_map);
+            }
+            if let Some(canvas) =
+                crate::canvas::load_excerpt_from(self.files.state_dir().ok().as_deref(), 4000)
+            {
+                analysis_prompt.push_str(&format!(
+                    "\n\n## Canvas — lessons from past tasks in this workspace\nPersistent memory Teachflow wrote itself ({}/canvas.md). Follow lessons that fit this task; ignore the rest.\n{canvas}",
+                    self.files.state_dir().map(|d| d.display().to_string()).unwrap_or_default()
+                ));
             }
             let mut attempts = 0;
             let analyzed = loop {
@@ -3276,6 +3293,14 @@ impl Engine {
                     progress: progress_eval.as_ref(),
                 },
             );
+            let prompt =
+                match crate::canvas::load_excerpt_from(self.files.state_dir().ok().as_deref(), 3000)
+                {
+                    Some(canvas) if !canvas.is_empty() => format!(
+                        "Canvas — lessons from past tasks in this workspace (persistent memory; use what fits):\n{canvas}\n\n---\n{prompt}"
+                    ),
+                    _ => prompt,
+                };
             let _turn_nonce = self.new_turn_nonce();
             let brain = self.current_brain();
             let answer = match self.until_stopped(brain.decide(&prompt, &world)).await {
@@ -4222,6 +4247,22 @@ impl Engine {
         let phase = terminal.unwrap_or(EnginePhase::Failed);
         if phase == EnginePhase::Failed && error_msg.is_none() {
             error_msg = Some("the engine stopped before the task was verified complete".into());
+        }
+        if let Ok(state_dir) = self.files.state_dir() {
+            let outcome = match phase {
+                EnginePhase::Completed => "completed",
+                EnginePhase::Failed => "failed",
+                EnginePhase::Stopped => "stopped",
+                _ => "ended",
+            };
+            let steps: Vec<String> = world.plan.steps.iter().map(|s| s.title.clone()).collect();
+            crate::canvas::record_lesson(
+                &state_dir,
+                &world.goal,
+                outcome,
+                &steps,
+                final_message.as_deref().or(error_msg.as_deref()).unwrap_or(""),
+            );
         }
         self.finalize_run(
             world,

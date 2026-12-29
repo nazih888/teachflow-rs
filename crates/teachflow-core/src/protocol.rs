@@ -1203,9 +1203,428 @@ fn validate_decision(mut decision: BrainDecision) -> Result<BrainDecision, Strin
     Ok(decision)
 }
 
+
+// ---------------------------------------------------------------------------
+// Prose fallback: when a chat answers in plain words instead of JSON,
+// interpret the words. A chat that explains, lists steps, names a page
+// element `[e5]`, quotes text to type, or shows a code block can still
+// drive actions — the reply is turned into the same decision/analysis
+// structures the JSON protocol produces. When nothing sensible matches,
+// the original JSON error is returned so the repair retry still fires.
+// ---------------------------------------------------------------------------
+
+fn prose_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn prose_goal_analysis(text: &str) -> Option<GoalAnalysis> {
+    if text.trim().chars().count() < 20 {
+        return None;
+    }
+    let lines = prose_lines(text);
+    let mut steps: Vec<PlanStepDraft> = Vec::new();
+    for line in &lines {
+        let t = line.trim_start_matches('#').trim();
+        let stripped = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .or_else(|| t.strip_prefix("• "))
+            .map(str::to_string)
+            .or_else(|| {
+                let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 {
+                    let rest = &t[digits..];
+                    rest.strip_prefix(". ")
+                        .or_else(|| rest.strip_prefix(") "))
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        if let Some(s) = stripped {
+            let s = s.trim();
+            if s.len() >= 3 {
+                steps.push(PlanStepDraft {
+                    title: clip_chars(s, 160),
+                    ..Default::default()
+                });
+            }
+        }
+        if steps.len() >= 12 {
+            break;
+        }
+    }
+    let objective = lines
+        .iter()
+        .find(|l| !l.starts_with('#') && !l.starts_with("- ") && !l.starts_with("* "))
+        .map(|l| {
+            clip_chars(
+                l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+                    .trim(),
+                240,
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Complete the request".to_string());
+    if steps.is_empty() {
+        steps.push(PlanStepDraft {
+            title: clip_chars(&objective, 160),
+            ..Default::default()
+        });
+    }
+    Some(GoalAnalysis {
+        task_spec: TaskSpec::new(objective),
+        initial_plan: steps,
+        needs_clarification: false,
+        clarification_questions: Vec::new(),
+        reply: None,
+    })
+}
+
+fn is_ref_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0] == b'e' && b[1..].iter().all(|c| c.is_ascii_digit())
+}
+
+/// The first element reference in the text: `[e12]` preferred, then a
+/// standalone `e12` word. Returns the token and its byte position.
+fn first_ref(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' && j > i + 1 {
+                let tok = &text[i + 1..j];
+                if is_ref_token(tok) {
+                    return Some((tok.to_string(), i));
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut start = 0usize;
+    for (idx, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        if ch.is_whitespace() {
+            let w = text[start..idx].trim_matches(|c: char| !c.is_alphanumeric());
+            if is_ref_token(w) {
+                return Some((w.to_string(), start));
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn element_exists(world: &WorldState, ref_id: &str) -> bool {
+    let want = Observation::norm_ref(ref_id);
+    world
+        .last_observation
+        .as_ref()
+        .is_some_and(|o| o.elements.iter().any(|e| Observation::norm_ref(&e.id) == want))
+}
+
+fn search_box(world: &WorldState) -> Option<String> {
+    let o = world.last_observation.as_ref()?;
+    o.elements
+        .iter()
+        .find(|e| {
+            let role = e.role.to_lowercase();
+            let it = e.input_type.clone().unwrap_or_default().to_lowercase();
+            role.contains("search") || role.contains("textbox") || it == "search"
+        })
+        .map(|e| e.id.clone())
+}
+
+fn quoted_text(text: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        if let Some(a) = text.find(q) {
+            let rest = &text[a + q.len_utf8()..];
+            if let Some(b) = rest.find(q) {
+                let s = &rest[..b];
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fenced_block(text: &str) -> Option<(String, String)> {
+    let start = text.find("```")?;
+    let rest = &text[start + 3..];
+    let nl = rest.find('\n')?;
+    let lang = rest[..nl].trim().to_string();
+    let body = &rest[nl + 1..];
+    let end = body.find("```")?;
+    Some((lang, body[..end].trim_end().to_string()))
+}
+
+fn first_url(text: &str) -> Option<String> {
+    for cand in text.split_whitespace() {
+        let c = cand.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';' | ':'));
+        if c.starts_with("http://") || c.starts_with("https://") {
+            return Some(c.trim_end_matches('.').to_string());
+        }
+    }
+    None
+}
+
+fn path_token(text: &str) -> Option<String> {
+    for cand in text.split_whitespace() {
+        let c = cand.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';' | ':'));
+        if c.contains('/') || c.contains('.') {
+            let ext = c.rsplit('.').next().unwrap_or("");
+            if [
+                "rs", "py", "md", "txt", "json", "toml", "html", "css", "js", "ts", "go", "java",
+                "sh",
+            ]
+            .contains(&ext)
+                && !c.starts_with("http")
+            {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn path_token_before_fence(text: &str) -> Option<String> {
+    let upto = text.find("```").map(|i| &text[..i]).unwrap_or(text);
+    for line in upto.lines().rev().take(3) {
+        if let Some(p) = path_token(line) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn search_term(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    for mark in ["search for ", "search the web for "] {
+        if let Some(i) = lower.find(mark) {
+            let rest = &text[i + mark.len()..];
+            let line = rest
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !line.is_empty() {
+                return Some(clip_chars(line, 200));
+            }
+        }
+    }
+    None
+}
+
+fn backtick_command(text: &str) -> Option<String> {
+    let mut it = text.split('`');
+    it.next()?;
+    let cmd = it.next()?.trim();
+    if !cmd.is_empty() && !cmd.contains('\n') {
+        Some(cmd.to_string())
+    } else {
+        None
+    }
+}
+
+/// Interpret a plain-prose chat reply as the next action. The first
+/// recognisable pattern wins, in this order: fenced code (write the named
+/// file, or run it as a shell command), open a named URL, click/type a
+/// referenced element, press Enter, search for a term, read a named file,
+/// run a backticked command, extract page text, or finish.
+fn prose_decision(text: &str, world: &WorldState) -> Option<BrainDecision> {
+    let lower = text.to_lowercase();
+    let purpose = prose_lines(text)
+        .first()
+        .map(|l| clip_chars(l, 160))
+        .unwrap_or_else(|| "From the chat's reply".to_string());
+    let mk = |action: ComputerAction| BrainDecision {
+        purpose: purpose.clone(),
+        action: Some(action),
+        confidence: 0.35,
+        uncertainty: 0.65,
+        ..Default::default()
+    };
+
+    if let Some((lang, body)) = fenced_block(text) {
+        let lang = lang.to_lowercase();
+        if matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh" | "console") {
+            return Some(mk(ComputerAction::TerminalExec {
+                command: body,
+                timeout_ms: None,
+                allow_outside_workspace: None,
+                background: None,
+            }));
+        }
+        if let Some(path) = path_token_before_fence(text) {
+            return Some(mk(ComputerAction::WriteFile {
+                path,
+                content: body,
+            }));
+        }
+    }
+
+    if let Some(url) = first_url(text) {
+        if ["open", "visit", "go to", "navigate", "browse"]
+            .iter()
+            .any(|v| lower.contains(v))
+        {
+            return Some(mk(ComputerAction::OpenTab {
+                url,
+                name: None,
+            }));
+        }
+    }
+
+    let tab = world.active_or_first_tab()?;
+
+    if let Some((ref_id, at)) = first_ref(text) {
+        if element_exists(world, &ref_id) {
+            let before = text[..at].to_lowercase();
+            let window: String = before
+                .chars()
+                .skip(before.chars().count().saturating_sub(80))
+                .collect();
+            let typing = window.contains("type")
+                || window.contains("enter")
+                || window.contains("write");
+            let clicking = window.contains("click")
+                || window.contains("press")
+                || window.contains("open")
+                || window.contains("select");
+            if typing {
+                if let Some(typed) = quoted_text(text) {
+                    return Some(mk(ComputerAction::TypeText {
+                        tab_id: tab.clone(),
+                        ref_id,
+                        text: typed,
+                    }));
+                }
+            }
+            if clicking {
+                return Some(mk(ComputerAction::Click {
+                    tab_id: tab.clone(),
+                    ref_id,
+                }));
+            }
+            if let Some(typed) = quoted_text(text) {
+                return Some(mk(ComputerAction::TypeText {
+                    tab_id: tab.clone(),
+                    ref_id,
+                    text: typed,
+                }));
+            }
+            return Some(mk(ComputerAction::Click {
+                tab_id: tab,
+                ref_id,
+            }));
+        }
+    }
+
+    if lower.contains("press enter") || lower.contains("hit enter") {
+        return Some(mk(ComputerAction::Press {
+            tab_id: tab.clone(),
+            key: "Enter".into(),
+        }));
+    }
+
+    if let Some(term) = search_term(text) {
+        if let Some(el) = search_box(world) {
+            return Some(mk(ComputerAction::TypeText {
+                tab_id: tab.clone(),
+                ref_id: el,
+                text: term,
+            }));
+        }
+    }
+
+    if lower.contains("read") {
+        if let Some(path) = path_token(text) {
+            return Some(mk(ComputerAction::ReadFile { path }));
+        }
+    }
+
+    if lower.contains("run ") {
+        if let Some(cmd) = backtick_command(text) {
+            return Some(mk(ComputerAction::TerminalExec {
+                command: cmd,
+                timeout_ms: None,
+                allow_outside_workspace: None,
+                background: None,
+            }));
+        }
+    }
+
+    if lower.contains("extract") || lower.contains("read the page") {
+        if let Some(id) = world
+            .last_observation
+            .as_ref()
+            .and_then(|o| o.elements.first().map(|e| e.id.clone()))
+        {
+            return Some(mk(ComputerAction::ExtractText {
+                tab_id: tab.clone(),
+                ref_id: id,
+            }));
+        }
+    }
+
+    if ["task complete", "task is complete", "all steps are complete", "all done", "finished"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        return Some(mk(ComputerAction::Finish {
+            message: clip_chars(text.trim(), 300),
+        }));
+    }
+
+    None
+}
+
 /// Parse a brain decision from free-form model output.
 pub fn parse_decision(text: &str, world: &WorldState) -> Result<BrainDecision, String> {
-    let value = extract_json_object(text)?;
+    let value = match extract_json_object(text) {
+        Ok(value) => value,
+        Err(json_error) => {
+            // Not JSON at all: interpret the prose reply instead of
+            // failing. If that also finds nothing, the JSON error is
+            // returned so the repair retry explains the expected format.
+            return match prose_decision(text, world) {
+                Some(mut decision) => {
+                    if let Some(action) = &mut decision.action {
+                        fill_action_defaults(action, world);
+                    }
+                    match validate_decision(decision) {
+                        Ok(valid) => Ok(valid),
+                        Err(_) => Err(json_error),
+                    }
+                }
+                None => Err(json_error),
+            };
+        }
+    };
     let mut value = normalize_decision(value);
     if let Some(error) = value
         .as_object_mut()
@@ -1224,7 +1643,14 @@ pub fn parse_decision(text: &str, world: &WorldState) -> Result<BrainDecision, S
 
 /// Parse an intent analysis from free-form model output.
 pub fn parse_goal_analysis(text: &str) -> Result<GoalAnalysis, String> {
-    let value = extract_json_object(text)?;
+    let value = match extract_json_object(text) {
+        Ok(value) => value,
+        Err(json_error) => {
+            // A chat that answered in plain words with a step list still
+            // gives us a usable plan (see prose_goal_analysis).
+            return prose_goal_analysis(text).ok_or(json_error);
+        }
+    };
     let value = normalize_goal_analysis(value);
     serde_json::from_value(value)
         .map_err(|err| format!("intent analysis does not match the protocol: {err}"))
@@ -1245,6 +1671,123 @@ mod tests {
         let mut world = WorldState::new("t", "goal", spec, plan, permissions);
         world.environment.active_tab_id = Some("tab1".into());
         world
+    }
+
+    fn world_with_elements() -> WorldState {
+        let mut w = world();
+        let el = |id: &str, role: &str, tag: &str, label: &str, input_type: Option<&str>| UIElement {
+            id: id.into(),
+            role: role.into(),
+            label: label.into(),
+            text: String::new(),
+            value: None,
+            placeholder: None,
+            href: None,
+            src: None,
+            tag: tag.into(),
+            input_type: input_type.map(str::to_string),
+            bounds: Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 20.0,
+            },
+            visible: true,
+            enabled: true,
+            checked: None,
+            selected: None,
+            expanded: None,
+            readonly: false,
+            secret: false,
+            identifier: None,
+            region: None,
+            context: None,
+            sources: vec![],
+            confidence: 0.9,
+            spatial: SpatialRelations::default(),
+        };
+        w.last_observation = Some(Observation {
+            id: "o1".into(),
+            tab_id: "tab1".into(),
+            url: "https://shop.example/".into(),
+            title: "Shop".into(),
+            captured_at: chrono::Utc::now(),
+            viewport: Viewport {
+                width: 1280.0,
+                height: 800.0,
+            },
+            scroll: ScrollOffset::default(),
+            elements: vec![
+                el("e5", "textbox", "input", "Search", Some("search")),
+                el("e2", "button", "button", "Search", None),
+            ],
+            regions: vec![],
+            page_type: InterfaceType::SearchResults,
+            state: PageState::default(),
+            text_excerpt: "Shop".into(),
+            document_text_length: 4,
+            screenshot_path: None,
+            screenshot_digest: None,
+            content_hash: "h".into(),
+            source_channels: vec![],
+            accessibility_summary: vec![],
+            auth_form: None,
+        });
+        w
+    }
+
+    #[test]
+    fn prose_plan_becomes_a_goal_analysis() {
+        let text = "Here is the best way to compare monitors:\n1. Open the shop search page\n2. Search for monitors under $300\n3. Compare the first three results\n- Check USB-C on each one";
+        let analysis = parse_goal_analysis(text).unwrap();
+        assert!(
+            analysis.task_spec.objective.contains("best way"),
+            "{}",
+            analysis.task_spec.objective
+        );
+        assert_eq!(analysis.initial_plan.len(), 4);
+        assert!(analysis.initial_plan[0].title.contains("Open the shop"));
+    }
+
+    #[test]
+    fn prose_click_and_type_become_actions() {
+        let w = world_with_elements();
+        let click = parse_decision("Now click [e2] to run the search.", &w).unwrap();
+        assert!(matches!(
+            click.action,
+            Some(ComputerAction::Click { ref ref_id, .. }) if ref_id == "e2"
+        ));
+        let typing = parse_decision("Type \"monitors\" into [e5] and press enter.", &w).unwrap();
+        assert!(matches!(
+            &typing.action,
+            Some(ComputerAction::TypeText { ref_id, text, .. }) if ref_id == "e5" && text == "monitors"
+        ));
+        let searching = parse_decision("Search for wireless headphones", &w).unwrap();
+        assert!(matches!(
+            &searching.action,
+            Some(ComputerAction::TypeText { ref_id, text, .. }) if ref_id == "e5" && text == "wireless headphones"
+        ));
+    }
+
+    #[test]
+    fn prose_url_codeblock_and_finish_become_actions() {
+        let w = world_with_elements();
+        let open = parse_decision("Open https://shop.example/deals please", &w).unwrap();
+        assert!(matches!(
+            &open.action,
+            Some(ComputerAction::OpenTab { url, .. }) if url == "https://shop.example/deals"
+        ));
+        let write = parse_decision(
+            "Save it to notes.md:\n```markdown\n# Deals\n- Monitor A\n```",
+            &w,
+        )
+        .unwrap();
+        assert!(matches!(
+            &write.action,
+            Some(ComputerAction::WriteFile { path, content }) if path == "notes.md" && content.contains("Monitor A")
+        ));
+        let done = parse_decision("All done — the comparison is complete.", &w).unwrap();
+        assert!(matches!(done.action, Some(ComputerAction::Finish { .. })));
     }
 
     #[test]
