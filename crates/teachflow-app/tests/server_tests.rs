@@ -450,6 +450,119 @@ async fn linking_ollama_picks_the_model_and_answers_through_it() {
 }
 
 #[tokio::test]
+async fn a_blender_plan_is_asked_written_run_and_opened() {
+    // A fake brain (a raw-TCP Ollama lookalike) whose answer is a
+    // Blender plan with a Python script, and a fake `blender`
+    // executable that leaves .blend/.png files next to the script,
+    // like the real one.
+    const PLAN: &str = "1. Open Blender\n2. Build a cube and save it\n```python\nimport bpy\nbpy.ops.mesh.primitive_cube_add()\n```";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if request.contains("/v1/models") {
+                    json!({ "object": "list", "data": [{ "id": "qwen2.5:3b-instruct-q4_K_M" }] }).to_string()
+                } else {
+                    json!({ "choices": [{ "message": { "role": "assistant", "content": PLAN } }] }).to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let fake = dir.path().join("blender");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"CALL $*\" >> \"$TEACHFLOW_FAKE_LOG\"\nprev=''; d=''\nfor a in \"$@\"; do if [ \"$prev\" = '--python' ]; then d=$(dirname \"$a\"); fi; prev=\"$a\"; done\ncase \" $* \" in *' --background '*) touch \"$d/chair.blend\" \"$d/chair.png\"; echo built; exit 0;; *) echo gui; exit 0;; esac\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("TEACHFLOW_BLENDER", &fake);
+    std::env::set_var("TEACHFLOW_FAKE_LOG", &log);
+
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let connected = server
+        .post("/api/model/connect", json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }))
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    let asked = server
+        .post("/api/plan", json!({ "goal": "make a chair in Blender" }))
+        .await;
+    assert_eq!(asked.status(), StatusCode::OK);
+    let plan: Value = asked.json().await.unwrap();
+    assert_eq!(plan["app"], "blender", "{plan}");
+    assert!(
+        plan["script"].as_str().unwrap().contains("import bpy"),
+        "{plan}"
+    );
+
+    let ran = server
+        .post(
+            "/api/plan/run",
+            json!({ "goal": plan["goal"], "text": plan["text"], "script": plan["script"] }),
+        )
+        .await;
+    assert_eq!(ran.status(), StatusCode::OK);
+    let done: Value = ran.json().await.unwrap();
+    assert_eq!(done["ok"], true, "{done}");
+    let blend = done["blend"].as_str().unwrap();
+    assert!(std::path::Path::new(blend).is_file(), "{done}");
+    let png = done["png"].as_str().unwrap();
+    assert!(std::path::Path::new(png).is_file(), "{done}");
+
+    // The GUI was opened too: a detached second call, no --background.
+    for _ in 0..60 {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text
+            .lines()
+            .any(|l| l.contains("--python") && !l.contains("--background"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(text.contains("--background --python"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("--python") && !l.contains("--background")),
+        "{text}"
+    );
+
+    // Without Blender installed, the run says how to get it.
+    std::env::set_var("TEACHFLOW_BLENDER", "/nonexistent/blender");
+    let missing = server
+        .post(
+            "/api/plan/run",
+            json!({ "goal": plan["goal"], "text": plan["text"], "script": plan["script"] }),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let body: Value = missing.json().await.unwrap();
+    assert_eq!(body["code"], "no_blender", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("install"), "{body}");
+    std::env::remove_var("TEACHFLOW_BLENDER");
+    std::env::remove_var("TEACHFLOW_FAKE_LOG");
+}
+
+#[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;

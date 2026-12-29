@@ -198,6 +198,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/folders", get(api_folders))
         .route("/api/model", post(api_model))
         .route("/api/model/connect", post(api_model_connect))
+        .route("/api/plan", post(api_plan))
+        .route("/api/plan/run", post(api_plan_run))
         .route("/api/permissions", post(api_permissions))
         .route("/api/browser/view", post(api_browser_view))
         .route("/api/browser/hide", post(api_browser_hide))
@@ -444,6 +446,33 @@ async fn api_model_connect(State(state): State<Arc<AppState>>, Json(body): Json<
     let view = state
         .desk
         .connect_local_model(base_url, model)
+        .await
+        .map_err(refused)?;
+    Ok(Json(view))
+}
+
+/// Ask the chosen brain how to do something ("make a chair in
+/// Blender"): returns the step-by-step plan and, when one fits, a
+/// ready script. Nothing runs yet — the dashboard shows the plan first.
+async fn api_plan(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let goal = body_str(&body, "goal").unwrap_or_default();
+    let view = state.desk.make_plan(&goal).await.map_err(refused)?;
+    Ok(Json(view))
+}
+
+/// Do the plan on this PC: a Blender script is written, run headless
+/// to verify, then opened in Blender's GUI; any other plan becomes a
+/// normal task that follows the steps.
+async fn api_plan_run(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let goal = body_str(&body, "goal").unwrap_or_default();
+    let text = body_str(&body, "text").unwrap_or_default();
+    let script = body_str(&body, "script").filter(|s| !s.trim().is_empty());
+    let view = state
+        .desk
+        .run_plan(&goal, &text, script.as_deref())
         .await
         .map_err(refused)?;
     Ok(Json(view))

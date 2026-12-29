@@ -10,7 +10,8 @@ use crate::sessions::{changes, HandSignIn, ModelChoice, Preferences, Session, Se
 use crate::signin::SharedVault;
 use crate::vault::{KeyPlace, NewSignIn, SignInView, Vault};
 use crate::setup::{
-    build_borrowing_runtime, build_runtime, BrainProviderKind, Runtime, RuntimeRequest,
+    build_borrowing_runtime, build_embedded_brain, build_http_brain, build_runtime,
+    BrainProviderKind, Runtime, RuntimeRequest,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -111,6 +112,144 @@ fn migrate_saved_model(model: &mut Option<ModelChoice>, brain_chosen: bool) -> b
     }
 }
 
+/// The question that turns a goal ("make a chair in Blender") into a
+/// plan a person — or this PC — can follow, plus a ready script when
+/// one fits.
+fn plan_prompt(goal: &str) -> String {
+    format!(
+        "The user wants this done on their own computer: \"{goal}\"\n\n\
+Answer in two parts:\n\
+1. A short numbered plan: the concrete steps to do it on this PC, in order. Keep it brief.\n\
+2. If a script is the right tool (especially for Blender), ONE complete ready-to-run Python script inside a single ```python fenced block. Rules: only the standard library plus the target app's API (bpy for Blender); create the result from scratch; never ask for input and never use the network. The script will be run first with `blender --background --python script.py` to check it works, then opened in Blender's GUI — so no GUI operations. Near the end, SAVE the result into the same folder as the script file itself (for Blender: a .blend file and one rendered preview PNG; use os.path.dirname(os.path.abspath(__file__))).\n\n\
+If no script makes sense, skip part 2. Start directly with the numbered plan, no preamble."
+    )
+}
+
+/// Markdown fenced blocks as (tag, body) pairs, in order.
+fn fenced_blocks(text: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(tag) = line.trim().strip_prefix("```") {
+            let tag = tag.trim().to_lowercase();
+            let mut body = String::new();
+            for l in lines.by_ref() {
+                if l.trim().starts_with("```") {
+                    break;
+                }
+                body.push_str(l);
+                body.push('\n');
+            }
+            blocks.push((tag, body.trim_end().to_string()));
+        }
+    }
+    blocks
+}
+
+/// The script inside a plan answer: the first python fence, or a
+/// fence that clearly carries Blender code.
+fn extract_script(text: &str) -> Option<String> {
+    let mut blenderish = None;
+    for (tag, body) in fenced_blocks(text) {
+        if matches!(tag.as_str(), "python" | "python3" | "py") {
+            return Some(body);
+        }
+        if blenderish.is_none() && body.contains("import bpy") {
+            blenderish = Some(body);
+        }
+    }
+    blenderish
+}
+
+/// Which app a plan is really about, when it names one.
+fn plan_app(goal: &str, script: Option<&str>) -> Option<String> {
+    let g = goal.to_lowercase();
+    let s = script.unwrap_or("").to_lowercase();
+    if g.contains("blender") || s.contains("import bpy") || s.contains("bpy.") {
+        Some("blender".to_string())
+    } else {
+        None
+    }
+}
+
+/// A small filesystem-safe name from the goal words.
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let cut: String = out.trim_matches('-').chars().take(48).collect();
+    let slug = cut.trim_end_matches('-');
+    if slug.is_empty() {
+        "plan".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+/// The last `max` chars of a log.
+fn tail_text(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.trim().to_string();
+    }
+    let mut start = s.len() - max;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", s[start..].trim())
+}
+
+/// Find the Blender executable: an explicit TEACHFLOW_BLENDER override
+/// wins, then PATH, then the usual install spots. An override that
+/// does not point at a real executable means "not found" on purpose,
+/// so tests and odd setups stay deterministic.
+fn find_blender() -> Option<PathBuf> {
+    #[cfg(unix)]
+    fn usable(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file()
+            && p.metadata()
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    fn usable(p: &Path) -> bool {
+        p.is_file()
+    }
+    if let Ok(explicit) = std::env::var("TEACHFLOW_BLENDER") {
+        let path = PathBuf::from(explicit.trim());
+        return if usable(&path) { Some(path) } else { None };
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join("blender");
+            if usable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    for spot in [
+        "/usr/bin/blender",
+        "/usr/local/bin/blender",
+        "/snap/bin/blender",
+        "/opt/blender/blender",
+    ] {
+        let cand = PathBuf::from(spot);
+        if usable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +286,36 @@ mod tests {
             crate::setup::BrainSettings::default().kind,
             crate::setup::BrainProviderKind::Chat
         ));
+    }
+
+    #[test]
+    fn a_python_fence_becomes_the_script() {
+        let text = "Steps:\n1. open Blender\n```python\nimport bpy\nbpy.ops.mesh.primitive_cube_add()\n```\ndone";
+        let script = extract_script(text).expect("script");
+        assert!(script.contains("import bpy"), "{script}");
+        assert_eq!(
+            plan_app("make a chair in Blender", Some(&script)),
+            Some("blender".to_string())
+        );
+    }
+
+    #[test]
+    fn without_a_fence_there_is_no_script_but_blender_is_still_named() {
+        assert_eq!(extract_script("just do it in the Blender GUI"), None);
+        assert_eq!(
+            plan_app("make a chair in Blender", None),
+            Some("blender".to_string())
+        );
+        assert_eq!(plan_app("tidy my downloads", None), None);
+    }
+
+    #[test]
+    fn slugs_are_small_and_safe() {
+        assert_eq!(
+            slugify("Make a Low-Poly Chair in Blender!"),
+            "make-a-low-poly-chair-in-blender"
+        );
+        assert_eq!(slugify("   "), "plan");
     }
 }
 
@@ -275,6 +444,208 @@ impl Desk {
         self.set_local_status(format!("Connected: {model} at {base}."));
         self.choose_model(ModelChoice::Http { base_url: base, model }, None)?;
         Ok(self.settings_view())
+    }
+
+    /// Build the brain that answers one plain question (the plan ask),
+    /// from the saved model choice — the same wiring a task would use,
+    /// without starting a task.
+    async fn plan_brain(
+        &self,
+        model: &ModelChoice,
+    ) -> Result<Arc<dyn BrainProvider>, Refusal> {
+        let mut brain = self.defaults.brain.clone();
+        match model {
+            ModelChoice::Chat { url } => {
+                let chat = self.hub.open_chat(url).await.map_err(|e| Refusal {
+                    code: "chat",
+                    message: format!("your chat could not be opened: {e}"),
+                })?;
+                let brain: Arc<dyn BrainProvider> = chat;
+                Ok(brain)
+            }
+            ModelChoice::Http {
+                base_url,
+                model: name,
+            } => {
+                brain.kind = BrainProviderKind::Http;
+                brain.base_url.clone_from(base_url);
+                brain.model.clone_from(name);
+                brain.api_key = self.settings().key_for(base_url);
+                build_http_brain(&brain).map_err(|e| refuse("brain", format!("{e:#}")))
+            }
+            ModelChoice::Local => {
+                brain.kind = BrainProviderKind::Embedded;
+                brain.model_path = crate::embedded::model_path(&self.home)
+                    .to_string_lossy()
+                    .into_owned();
+                brain.chat_url = String::new();
+                build_embedded_brain(&brain).map_err(|e| refuse("brain", format!("{e:#}")))
+            }
+            ModelChoice::Demo => Ok(Arc::new(crate::brain::DemoBrain::new())),
+        }
+    }
+
+    /// Ask the chosen brain how to do something on this computer.
+    /// Returns the plan text and, when the answer carries one, the
+    /// ready-to-run script inside it. Nothing is executed yet.
+    pub async fn make_plan(&self, goal: &str) -> Result<Value, Refusal> {
+        let goal = goal.trim();
+        if goal.is_empty() {
+            return refuse("empty", "say what you want to make first");
+        }
+        let Some(model) = self.settings().saved.model.clone() else {
+            return refuse(
+                "choose_model",
+                "choose an AI brain first (a chat, an API key, Ollama, or the model inside Teachflow)",
+            );
+        };
+        let brain = self.plan_brain(&model).await?;
+        let text = brain
+            .ask_text(&plan_prompt(goal))
+            .await
+            .map_err(|e| refuse("brain", format!("the AI did not answer: {e}")))?;
+        let script = extract_script(&text);
+        let app = plan_app(goal, script.as_deref());
+        Ok(json!({ "goal": goal, "text": text, "script": script, "app": app }))
+    }
+
+    /// Do a plan on this PC. A Blender script is written to Teachflow's
+    /// plans folder, run headless to verify it works, and then opened
+    /// in Blender's GUI so the result is on screen. Any other plan is
+    /// handed to a normal task that follows the steps.
+    pub async fn run_plan(
+        self: &Arc<Self>,
+        goal: &str,
+        text: &str,
+        script: Option<&str>,
+    ) -> Result<Value, Refusal> {
+        let goal = goal.trim();
+        if goal.is_empty() {
+            return refuse("empty", "say what you want to make first");
+        }
+        if plan_app(goal, script).as_deref() == Some("blender") {
+            if let Some(code) = script {
+                return self.run_blender_plan(goal, code).await;
+            }
+        }
+        let mut prompt = format!("{goal}\n\nFollow this plan, step by step:\n{}", text.trim());
+        if let Some(code) = script {
+            let dir = self.home.join("plans");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{}.py", slugify(goal)));
+            if std::fs::write(&path, code).is_ok() {
+                prompt.push_str(&format!(
+                    "\n\nA ready script was saved at {} — run it with python3 when the plan reaches that step.",
+                    path.display()
+                ));
+            }
+        }
+        let started = self.send(None, None, &prompt)?;
+        Ok(json!({
+            "ok": true,
+            "started": true,
+            "session_id": started["session_id"],
+            "message": "Started. Teachflow is following the plan on this PC — watch the session.",
+        }))
+    }
+
+    async fn run_blender_plan(&self, goal: &str, script: &str) -> Result<Value, Refusal> {
+        let Some(blender) = find_blender() else {
+            return refuse(
+                "no_blender",
+                "Blender was not found on this computer. Install it first (on Debian/Ubuntu: sudo apt install blender), then press Do it again.",
+            );
+        };
+        let slug = slugify(goal);
+        let base = self.home.join("plans");
+        let mut dir = base.join(&slug);
+        let mut n = 2;
+        while dir.exists() {
+            dir = base.join(format!("{slug}-{n}"));
+            n += 1;
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| Refusal {
+            code: "io",
+            message: format!("could not create {}: {e}", dir.display()),
+        })?;
+        let script_path = dir.join(format!("{slug}.py"));
+        std::fs::write(&script_path, script).map_err(|e| Refusal {
+            code: "io",
+            message: format!("could not write {}: {e}", script_path.display()),
+        })?;
+        let running = tokio::process::Command::new(&blender)
+            .args(["--background", "--python"])
+            .arg(&script_path)
+            .output();
+        let output = match tokio::time::timeout(Duration::from_secs(240), running).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return refuse("run_failed", format!("Blender could not be started: {e}"));
+            }
+            Err(_) => {
+                return refuse(
+                    "script_timeout",
+                    "Blender took too long (4 minutes) and was stopped. The script may be stuck — look at the script in the plan.",
+                );
+            }
+        };
+        let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+        log.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            return refuse(
+                "script_failed",
+                format!("Blender ran the script but it failed:\n{}", tail_text(&log, 1200)),
+            );
+        }
+        let (mut blend, mut png): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            paths.sort();
+            for p in paths {
+                let ext = p
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if ext == "blend" && blend.is_none() {
+                    blend = Some(p.clone());
+                }
+                if ext == "png" && png.is_none() {
+                    png = Some(p);
+                }
+            }
+        }
+        let opened = tokio::process::Command::new(&blender)
+            .arg("--python")
+            .arg(&script_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        let mut message = format!("Done. Blender built it in {}", dir.display());
+        if let Some(b) = &blend {
+            message.push_str(&format!(" Saved: {}", b.display()));
+        }
+        if let Some(p) = &png {
+            message.push_str(&format!(" Preview: {}", p.display()));
+        }
+        if opened {
+            message.push_str(" Blender is open showing the result.");
+        }
+        Ok(json!({
+            "ok": true,
+            "app": "blender",
+            "dir": dir.to_string_lossy(),
+            "script": script_path.to_string_lossy(),
+            "blend": blend.map(|p| p.to_string_lossy().into_owned()),
+            "png": png.map(|p| p.to_string_lossy().into_owned()),
+            "message": message,
+            "log_tail": tail_text(&log, 600),
+        }))
     }
 
     pub fn start_embedded_model(self: &Arc<Self>) {

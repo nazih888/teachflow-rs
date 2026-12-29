@@ -698,6 +698,7 @@ function drawDock() {
   $('modelBtn').children[1].textContent = model() ? model().name : t('choose_model');
   $('modelBtn').title = modelChat() ? t('st_' + modelState()) : S.browser.error || '';
   $('scopeBtn').children[1].textContent = t('scope_' + (S.settings.work_scope === 'computer' ? 'computer' : 'project'));
+  $('planBtn').firstElementChild.textContent = t('plan_button');
   $('folderBtn').firstElementChild.textContent = nameOf(folder);
   $('folderBtn').title = folder || '';
   $('folderBtn').disabled = !!S.id;
@@ -1325,6 +1326,54 @@ function folderDialog() {
   show(S.folder);
 }
 
+function planDialog() {
+  const dialog = $('planDialog');
+  const goal = el('textarea', { rows: 2, dir: 'auto', spellcheck: false, placeholder: t('plan_goal_ph') });
+  goal.style.width = '100%';
+  const status = el('p.muted', null, '');
+  const planHead = el('h3', null, t('plan_steps'));
+  planHead.hidden = true;
+  const planBox = el('pre.planbox', null, '');
+  planBox.hidden = true;
+  const scriptHead = el('h3', null, t('plan_script'));
+  scriptHead.hidden = true;
+  const scriptBox = el('pre.planbox', null, '');
+  scriptBox.hidden = true;
+  let current = null;
+  const runBtn = button(t('plan_run'), async () => {
+    if (!current) return;
+    status.textContent = t('plan_doing');
+    const done = await attempt(() => api('/api/plan/run', { goal: current.goal, text: current.text, script: current.script || undefined }));
+    if (done) status.textContent = done.message || t('plan_ready');
+  }, true);
+  runBtn.hidden = true;
+  const askBtn = button(t('plan_ask'), async () => {
+    const text = goal.value.trim();
+    if (!text) { status.textContent = t('plan_need_goal'); return; }
+    status.textContent = t('plan_asking');
+    runBtn.hidden = true;
+    const plan = await attempt(() => api('/api/plan', { goal: text }));
+    if (!plan) { status.textContent = ''; return; }
+    current = plan;
+    planBox.textContent = plan.text || '';
+    planBox.hidden = !plan.text;
+    planHead.hidden = !plan.text;
+    scriptBox.textContent = plan.script || '';
+    scriptBox.hidden = !plan.script;
+    scriptHead.hidden = !plan.script;
+    status.textContent = plan.app === 'blender' ? t('plan_blender_ready') : t('plan_ready');
+    runBtn.hidden = false;
+  }, true);
+  dialog.replaceChildren(
+    el('h2', null, t('plan_title')),
+    goal, status,
+    planHead, planBox,
+    scriptHead, scriptBox,
+    el('div.row', null, button(t('cancel'), () => dialog.close()), askBtn, runBtn));
+  dialog.showModal();
+  goal.focus();
+}
+
 function settingsDialog() {
   const dialog = $('settingsDialog');
   const http = model() && model().kind === 'http' ? model() : {};
@@ -1608,6 +1657,7 @@ function wire() {
   $('folderBtn').onclick = folderDialog;
   $('settingsBtn').onclick = settingsDialog;
   $('modeBtn').onclick = modeMenu;
+  $('planBtn').onclick = planDialog;
   $('scopeBtn').onclick = scopeMenu;
   $('keyBtn').onclick = () => signInsDialog();
   $('signedInBtn').onclick = () => attempt(async () => {

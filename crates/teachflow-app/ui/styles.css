@@ -257,6 +257,7 @@ dialog { background: var(--raised); color: var(--text); border: 1px solid var(--
 dialog::backdrop { background: rgba(0, 0, 0, .55); }
 dialog h2 { font-size: 16px; margin-bottom: 12px; }
 dialog .row { display: flex; gap: 8px; margin-top: 14px; justify-content: flex-end; }
+dialog pre.planbox { border: 1px solid var(--line); border-radius: 8px; padding: 10px; max-height: 240px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 6px 0 0; }
 dialog label { display: block; margin-top: 12px; color: var(--soft); font-size: 13px; }
 dialog label input, dialog label select { display: block; width: 100%; margin-top: 4px; font-size: 14px; }
 dialog h3 { font-size: 13px; margin: 22px 0 2px; }
