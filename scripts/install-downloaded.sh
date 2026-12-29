@@ -71,4 +71,5 @@ echo "Teachflow installed:"
 echo "  app:      $BIN_DIR/teachflow-desktop"
 echo "  command:  teachflow (in $BIN_DIR — make sure it is on your PATH)"
 echo "  launcher: $DESKTOP"
+"$BIN_DIR/teachflow" --version 2>/dev/null | sed 's/^Teachflow //; s/^/  version:  /' || true
 echo "Launch Teachflow from the app grid / dock, or run: teachflow-desktop"

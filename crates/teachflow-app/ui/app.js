@@ -137,6 +137,8 @@ async function loadState() {
     sessions: state.sessions, projects: state.projects, settings: state.settings, browser: state.browser,
     sites: state.chat_sites, running: state.running, sandboxed: state.sandboxed, version: state.version,
   });
+  const bv = $('brandVersion');
+  if (bv) bv.textContent = S.version || '';
   if (!S.folder || !S.projects.includes(S.folder)) S.folder = S.projects[0];
 }
 

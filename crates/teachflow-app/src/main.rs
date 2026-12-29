@@ -775,6 +775,7 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
     let resolved = resolve(&args.shared)?;
     println!("Teachflow doctor");
     println!("================");
+    println!("[ok]   Teachflow {}", teachflow_app::version_string());
 
     // 1. Chrome
     let cfg = teachflow_computer::BrowserConfig {
@@ -954,6 +955,12 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
 #[tokio::main]
 async fn main() {
     init_tracing();
+    // `--version` prints the full build tag (version + commit), so a
+    // fresh download can always be told apart from the previous one.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("Teachflow {}", teachflow_app::version_string());
+        return;
+    }
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Serve(args) => cmd_serve(args).await,

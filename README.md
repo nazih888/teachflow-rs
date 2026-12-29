@@ -132,13 +132,20 @@ CI (`.github/workflows/ci.yml`) runs all tests on every push with a real Chrome 
 
 ### Download (Linux x64)
 
-Every push builds a download: open the newest green run under **Actions**, and take `teachflow-linux-x64` from **Artifacts** (GitHub asks you to sign in). Then:
+Every push builds a download whose name carries its version and build commit — `teachflow-linux-x64-v0.4.0-1a2b3c4`, for example — so a new download is never confused with the previous one. Open the newest green run under **Actions** and take that artifact from **Artifacts** (GitHub asks you to sign in). Then:
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-0 xvfb bubblewrap   # and Google Chrome or Chromium
-unzip teachflow-linux-x64.zip && tar xzf teachflow-linux-x64.tar.gz
-./teachflow/teachflow-desktop
+NEWEST_ZIP=$(ls -t teachflow-linux-x64*.zip | head -n 1)
+echo "Using: $NEWEST_ZIP"
+rm -rf teachflow-update && mkdir -p teachflow-update
+unzip -o "$NEWEST_ZIP" -d teachflow-update
+tar xzf teachflow-update/teachflow-linux-x64-*.tar.gz -C teachflow-update
+./teachflow-update/teachflow/teachflow-desktop
+./teachflow-update/teachflow/teachflow --version   # prints the exact build tag
 ```
+
+The same tag (`v0.4.0 · 1a2b3c4`) sits next to the **Teachflow** name in the app's sidebar, so the running app always shows which build it is.
 
 ### Using it
 
