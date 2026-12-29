@@ -146,6 +146,7 @@ pub fn health_line(state_dir: &Path, home: Option<&Path>) -> String {
     let mut lessons = 0usize;
     let mut standing = 0usize;
     let mut in_standing = false;
+    let mut top_reliability: Option<String> = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
             in_standing = rest.starts_with("Standing lessons");
@@ -154,6 +155,16 @@ pub fn health_line(state_dir: &Path, home: Option<&Path>) -> String {
             }
         } else if in_standing && line.starts_with("- ") {
             standing += 1;
+            if top_reliability.is_none() {
+                if let Some(pos) = line.find("reliability ~") {
+                    let rest = &line[pos + "reliability ~".len()..];
+                    let pct: String =
+                        rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !pct.is_empty() {
+                        top_reliability = Some(pct);
+                    }
+                }
+            }
         }
     }
     let auto_skills = home
@@ -165,8 +176,11 @@ pub fn health_line(state_dir: &Path, home: Option<&Path>) -> String {
         })
         .unwrap_or(0);
     let needs_repair = heal_text(&text).1 || std::str::from_utf8(&bytes).is_err();
+    let top = top_reliability
+        .map(|pct| format!(" · top reliability ~{pct}%"))
+        .unwrap_or_default();
     format!(
-        "Learning kernel: canvas {chars} chars · {lessons} lessons · {standing} standing rules · {auto_skills} auto-skills · {}",
+        "Learning kernel: canvas {chars} chars · {lessons} lessons · {standing} standing rules · {auto_skills} auto-skills{top} · {}",
         if needs_repair {
             "memory needs repair — will self-heal on next use"
         } else {
@@ -482,6 +496,21 @@ mod tests {
         let ex = excerpt(Some(dir.path()), 1200).expect("excerpt");
         assert!(ex.contains("Standing lessons"), "{ex}");
         assert!(ex.contains("always verify"), "{ex}");
+        assert!(ex.contains("recent note 59"), "{ex}");
         assert!(ex.chars().count() <= 1250, "{}", ex.chars().count());
+    }
+
+    #[test]
+    fn health_line_reports_top_reliability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = canvas::canvas_path(dir.path());
+        std::fs::write(
+            &path,
+            "# Canvas\n\n## Standing lessons (consolidated from repeated experience)\n- always verify with evidence (seen 9×, reliability ~90%)\n- older lesson (seen 3×, reliability ~50%)\n",
+        )
+        .unwrap();
+        let line = health_line(dir.path(), None);
+        assert!(line.contains("2 standing rules"), "{line}");
+        assert!(line.contains("reliability ~90%"), "{line}");
     }
 }

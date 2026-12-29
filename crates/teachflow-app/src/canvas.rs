@@ -379,6 +379,7 @@ mod tests {
         let drive = drive_block();
         assert!(drive.contains("evidence"));
         assert!(drive.contains("fewest reliable steps"));
+        assert!(drive.contains("candidate ways alive"));
     }
 
     #[test]
@@ -416,5 +417,47 @@ mod tests {
         let text = std::fs::read_to_string(canvas_path(dir.path())).unwrap();
         assert!(text.chars().count() <= MAX_FILE_CHARS + 700, "{}", text.chars().count());
         assert!(text.contains("goal number 79"), "newest lesson survives");
+    }
+
+    #[test]
+    fn reliability_ranks_proven_lessons_above_lucky_and_failing_ones() {
+        // Hand-computed Beta posteriors (Laplace-smoothed):
+        //   proven-wins:      8 wins, 0 losses  -> 9/10 = ~90%, score .9*ln(9)  = 1.98
+        //   mixed-lesson:     6 wins, 4 losses  -> 7/12 = ~58%, score .58*ln(11) = 1.40
+        //   neutral-note:     4 stopped (neutral) -> 1/2 = ~50%, score .5*ln(5)  = 0.80
+        //   one-lucky:        1 win             -> 2/3  = ~67%, score .67*ln(2)  = 0.46
+        //   frequent-failures: 0 wins, 14 losses -> 1/16 = ~6%,  score .06*ln(15) = 0.17
+        // The most-seen lesson (14 failures) must rank LAST.
+        let entry = |outcome: &str, note: &str| {
+            format!("\n## 2026-01-01 10:00 UTC — {outcome}\n- Goal: g\n- Note: {note}\n")
+        };
+        let mut text = String::from("# Canvas\n");
+        for _ in 0..8 {
+            text.push_str(&entry("completed", "proven-wins"));
+        }
+        for _ in 0..6 {
+            text.push_str(&entry("completed", "mixed-lesson"));
+        }
+        for _ in 0..4 {
+            text.push_str(&entry("failed", "mixed-lesson"));
+        }
+        for _ in 0..4 {
+            text.push_str(&entry("stopped", "neutral-note"));
+        }
+        text.push_str(&entry("completed", "one-lucky"));
+        for _ in 0..14 {
+            text.push_str(&entry("failed", "frequent-failures"));
+        }
+        let out = consolidate(&text);
+        let pos = |needle: &str| out.find(needle).unwrap_or(usize::MAX);
+        assert!(pos("proven-wins") < pos("mixed-lesson"), "{out}");
+        assert!(pos("mixed-lesson") < pos("neutral-note"), "{out}");
+        assert!(pos("neutral-note") < pos("one-lucky"), "{out}");
+        assert!(pos("one-lucky") < pos("frequent-failures"), "{out}");
+        assert!(out.contains("proven-wins (seen 8×, reliability ~90%)"), "{out}");
+        assert!(out.contains("mixed-lesson (seen 10×, reliability ~58%)"), "{out}");
+        assert!(out.contains("neutral-note (seen 4×, reliability ~50%)"), "{out}");
+        assert!(out.contains("one-lucky (seen 1×, reliability ~67%)"), "{out}");
+        assert!(out.contains("frequent-failures (seen 14×, reliability ~6%)"), "{out}");
     }
 }

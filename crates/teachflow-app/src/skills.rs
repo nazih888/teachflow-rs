@@ -307,4 +307,68 @@ mod tests {
         assert_eq!(picked[0].name, "compare-products");
         assert!(relevant(&skills, "write a poem about the sea").is_empty());
     }
+
+    #[test]
+    fn idf_weighting_lets_rare_matches_beat_common_words() {
+        // Eighteen filler skills all say "file task": those words are
+        // everywhere, so they carry little information. One skill owns
+        // the rare word "quuxly". Plain word-counting scores a filler
+        // 6 vs the rare skill 3 and picks wrong; TF-IDF weights the
+        // rare word ~3.35 and the common ones ~1.05, so the rare-word
+        // skill (10.1) beats every filler/common skill (~6.3).
+        let mut skills: Vec<Skill> = (0..18)
+            .map(|i| Skill {
+                id: format!("filler-{i}"),
+                name: "Filler".into(),
+                description: "file task stuff".into(),
+                body: "more file task words".into(),
+                links: Vec::new(),
+            })
+            .collect();
+        skills.push(Skill {
+            id: "common".into(),
+            name: "Common".into(),
+            description: "file task".into(),
+            body: "file task".into(),
+            links: Vec::new(),
+        });
+        skills.push(Skill {
+            id: "rare".into(),
+            name: "Rare".into(),
+            description: "quuxly".into(),
+            body: "quuxly".into(),
+            links: Vec::new(),
+        });
+        let picked = relevant(&skills, "quuxly file task");
+        assert_eq!(picked.first().map(|s| s.id.as_str()), Some("rare"));
+    }
+
+    #[test]
+    fn shipped_probability_skills_teach_the_methods() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let prob = parse(
+            &std::fs::read_to_string(root.join("probabilistic-planning/SKILL.md")).unwrap(),
+            "probabilistic-planning",
+        );
+        assert!(
+            prob.body.to_lowercase().contains("expected value"),
+            "{}",
+            prob.body
+        );
+        assert!(prob.links.iter().any(|l| l == "bayesian-reasoning"));
+        let quantum = parse(
+            &std::fs::read_to_string(root.join("quantum-style-reasoning/SKILL.md")).unwrap(),
+            "quantum-style-reasoning",
+        );
+        for concept in ["Superposition", "Interference", "Entanglement", "Measurement"] {
+            assert!(quantum.body.contains(concept), "{concept} missing");
+        }
+        assert!(quantum.description.contains("no quantum hardware"));
+        let ev = parse(
+            &std::fs::read_to_string(root.join("expected-value/SKILL.md")).unwrap(),
+            "expected-value",
+        );
+        assert!(ev.body.contains("EV ="), "{}", ev.body);
+        assert!(ev.body.contains("Information gain"), "{}", ev.body);
+    }
 }
