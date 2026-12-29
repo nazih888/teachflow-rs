@@ -84,7 +84,18 @@ fn find(pattern: &str, text: &str) -> Vec<String> {
 }
 
 fn answer(chat: &Chat, message: &str) -> String {
-    let turn = find(r"\[Teachflow message (t-[0-9a-z]+)\]", message)[0].clone();
+    let turn = find(r"\[Teachflow message (t-[0-9a-z]+)\]", message)
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    // Plain conversational turns (no schema prompt) are answered in
+    // plain text, like a real chat would.
+    if !message.contains("Intent Understanding")
+        && !message.contains("## CURRENT OBJECTIVE")
+        && message.contains("what did you change?")
+    {
+        return "The greeting in **greeting.txt**.".to_string();
+    }
     if message.contains("Intent Understanding") {
         if message.contains("what did you change?") {
             return json!({ "turn": turn, "reply": "The greeting in **greeting.txt**." }).to_string();

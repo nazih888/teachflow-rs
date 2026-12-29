@@ -394,16 +394,22 @@ impl Conversation {
     }
 
     /// The text to send. The rules are long, so a conversation gets them once.
-    fn compose(&self, prompt: &str, turn: &str) -> String {
+    fn compose(&self, prompt: &str, turn: &str, json_reply: bool) -> String {
         let text = match prompt.strip_prefix(DECISION_HEADER) {
             Some(state) if self.knows_rules => format!(
                 "Next turn. The rules, the tools and the JSON schema from the start of this conversation still apply, including rule 11 about <untrusted> text.\n{state}"
             ),
             _ => prompt.to_string(),
         };
-        format!(
-            "{MESSAGE_MARK} {turn}]\n{text}\n\nREPLY FORMAT: a single ```json code block that contains exactly one JSON object, and nothing before or after it. This replaces the \"no markdown\" rule. Begin the object with \"turn\": \"{turn}\"."
-        )
+        if json_reply {
+            format!(
+                "{MESSAGE_MARK} {turn}]\n{text}\n\nREPLY FORMAT: a single ```json code block that contains exactly one JSON object, and nothing before or after it. This replaces the \"no markdown\" rule. Begin the object with \"turn\": \"{turn}\"."
+            )
+        } else {
+            // Plain-text turn: same marked conversation format, but no
+            // JSON instruction — the chat answers in prose.
+            format!("{MESSAGE_MARK} {turn}]\n{text}")
+        }
     }
 }
 
@@ -860,7 +866,7 @@ impl ChatBrain {
         parse: &(impl Fn(&str) -> Result<T, String> + Sync),
     ) -> Result<Result<T, String>, BrainError> {
         let turn = format!("t-{}", short_id());
-        let message = conversation.compose(prompt, &turn);
+        let message = conversation.compose(prompt, &turn, true);
         let reply = self.send_and_read(&message, true).await?;
         conversation.turns += 1;
         conversation.chars += message.len() + reply.len();
@@ -923,11 +929,21 @@ impl BrainProvider for ChatBrain {
     }
 
     async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
-        // Plain-text turn: no JSON format instruction is appended (that
-        // is ask_json's contract via compose) and completion is
-        // stability-based, not JSON-parse-based — a chat answer is
-        // prose, not a schema. The caller strips fences if any.
-        self.send_and_read(prompt, false).await
+        // Plain-text turn through the same marked conversation: no JSON
+        // format instruction (that is ask_json's contract via compose)
+        // and completion is stability-based, not JSON-parse-based — a
+        // chat answer is prose, not a schema. The caller strips
+        // fences if the chat wrapped the reply anyway.
+        let mut conversation = self.conversation.lock().await;
+        if conversation.is_full() {
+            self.new_conversation(&mut conversation).await?;
+        }
+        let turn = format!("t-{}", short_id());
+        let message = conversation.compose(prompt, &turn, false);
+        let reply = self.send_and_read(&message, false).await?;
+        conversation.turns += 1;
+        conversation.chars += message.len() + reply.len();
+        Ok(reply)
     }
 
     async fn analyze(
@@ -1000,17 +1016,17 @@ mod tests {
     fn rules_are_sent_once_per_conversation() {
         let prompt = format!("{DECISION_HEADER}\n\n## CURRENT OBJECTIVE\nfind a monitor");
         let mut conversation = Conversation::default();
-        let first = conversation.compose(&prompt, "t-1");
+        let first = conversation.compose(&prompt, "t-1", true);
         assert!(first.starts_with("[Teachflow message t-1]"));
         assert!(first.contains(DECISION_HEADER));
         assert!(first.contains("\"turn\": \"t-1\""));
         conversation.knows_rules = true;
-        let second = conversation.compose(&prompt, "t-2");
+        let second = conversation.compose(&prompt, "t-2", true);
         assert!(!second.contains("DECISION SCHEMA"));
         assert!(second.contains("find a monitor"));
         assert!(second.len() + 3_000 < first.len());
         // Prompts without the rules (the analysis) always go out complete.
-        assert!(conversation.compose("Analyse this", "t-3").contains("Analyse this"));
+        assert!(conversation.compose("Analyse this", "t-3", true).contains("Analyse this"));
     }
 
     #[test]

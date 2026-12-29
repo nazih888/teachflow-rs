@@ -1863,8 +1863,16 @@ impl Engine {
     /// into the chat. Falls back to normal analysis when the current
     /// brain cannot answer in plain text.
     async fn answer_conversationally(&self, raw_goal: &str) -> bool {
+        let history = self.options.session_history.trim();
+        let history_block = if history.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n## EARLIER IN THIS SESSION\nThe user is continuing a conversation. \"It\", \"that\" and \"the file\" can refer to this. It is background, not a new request.\n{history}\n"
+            )
+        };
         let prompt = format!(
-            "The user wrote you a direct message (not a task for the computer):\n\n{raw_goal}\n\nReply directly, helpfully and briefly in plain text, like a chat answer. Do not wrap the reply in JSON or code fences. Only if answering truly needs their files, browser or computer, say so in one sentence instead."
+            "The user wrote you a direct message (not a task for the computer):{history_block}\nThe user now says: {raw_goal}\n\nReply directly, helpfully and briefly in plain text, like a chat answer. Do not wrap the reply in JSON or code fences. Only if answering truly needs their files, browser or computer, say so in one sentence instead."
         );
         let brain = self.current_brain();
         let answer = match self.until_stopped(brain.ask_text(&prompt)).await {
@@ -1903,6 +1911,7 @@ impl Engine {
             s.pending_prompt = None;
             s.error = None;
             s.final_message = Some(message.to_string());
+            s.completion = Some(CompletionReport::answered());
             s.finished_at = Some(Utc::now());
         });
         if let Ok(state_dir) = self.files.state_dir() {
