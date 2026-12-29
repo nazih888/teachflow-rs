@@ -739,6 +739,43 @@ async fn plan_effort_is_recorded_and_unknown_tiers_are_refused() {
 }
 
 #[tokio::test]
+async fn a_message_with_an_attached_text_file_quotes_it_to_the_brain() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_openai(seen.clone(), |req| {
+        if req.contains("hello world") {
+            "I can see your file: it says hello world.".to_string()
+        } else {
+            "nothing attached".to_string()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let connected = server
+        .post(
+            "/api/model/connect",
+            json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }),
+        )
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    let attached = server
+        .post("/api/attach", json!({ "name": "notes.txt", "data": "aGVsbG8gd29ybGQK" }))
+        .await;
+    assert_eq!(attached.status(), StatusCode::OK);
+    let saved: Value = attached.json().await.unwrap();
+
+    let id = server
+        .say(json!({ "text": "what does my file say?", "attachment": saved["path"].as_str().unwrap() }))
+        .await;
+    let turn = server.finished(&id).await;
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["answer"], "I can see your file: it says hello world.", "{turn}");
+    let joined = seen.lock().unwrap().join("\n");
+    assert!(joined.contains("attached a file"), "{joined}");
+}
+
+#[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;

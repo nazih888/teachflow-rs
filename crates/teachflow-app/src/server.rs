@@ -366,12 +366,14 @@ async fn api_state(State(state): State<Arc<AppState>>) -> ApiResult {
 
 async fn api_message(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
     let text = body_str(&body, "text").unwrap_or_default();
+    let attachment = body_str(&body, "attachment").filter(|s| !s.trim().is_empty());
     state
         .desk
         .send(
             body_str(&body, "session_id").as_deref(),
             body_str(&body, "folder").as_deref(),
             &text,
+            attachment.as_deref(),
         )
         .map(Json)
         .map_err(refused)

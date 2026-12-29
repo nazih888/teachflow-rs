@@ -56,6 +56,8 @@
 
       <footer id="dock">
         <div id="ask"></div>
+        <input id="attachPicker" type="file" hidden accept="image/*,.txt,.md,.csv,.json,.py,.pdf,.zip,.blend">
+        <div id="attachChip" hidden></div>
         <form id="composer">
           <textarea id="goalInput" rows="1" dir="auto" autocomplete="off" spellcheck="false"></textarea>
           <button id="startBtn" class="send" type="submit" data-label="send">
@@ -68,6 +70,7 @@
           <button id="modelBtn" type="button" class="pick"><b class="dot"></b><span></span><i></i></button>
           <button id="scopeBtn" type="button" class="pick scope"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1"/><path d="M5 14h6"/></svg><span></span><i></i></button>
           <span class="grow"></span>
+          <button id="attachBtn" type="button" class="pick"><span></span></button>
           <button id="planBtn" type="button" class="pick"><span></span></button>
           <button id="folderBtn" type="button" class="pick" dir="ltr"><span></span></button>
         </div>

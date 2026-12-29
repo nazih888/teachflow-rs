@@ -705,7 +705,7 @@ impl Desk {
                 "\n\nThe user attached a file at {path} — open it (or look at the picture) as the plan's first step."
             ));
         }
-        let started = self.send(None, None, &prompt)?;
+        let started = self.send(None, None, &prompt, None)?;
         trace.finish_local();
         Ok(json!({
             "ok": true,
@@ -1549,6 +1549,7 @@ impl Desk {
         session_id: Option<&str>,
         folder: Option<&str>,
         text: &str,
+        attachment: Option<&str>,
     ) -> Result<Value, Refusal> {
         let text = text.trim();
         if text.is_empty() {
@@ -1599,10 +1600,27 @@ impl Desk {
             }
         };
         let turn = Turn::new(text, &model_name(&model));
+        let effective_prompt = match attachment.filter(|p| !p.trim().is_empty()) {
+            Some(path) => {
+                let att = self.load_attachment(path)?;
+                match (&att.text, &att.image) {
+                    (Some(content), _) => format!(
+                        "The user attached a file ({}) with this content:\n---\n{content}\n---\n\n{text}",
+                        att.name
+                    ),
+                    _ => format!(
+                        "The user attached a {} saved at {} on this PC. Open it (or look at the picture) before answering.\n\n{text}",
+                        if att.image.is_some() { "picture" } else { "file" },
+                        att.path
+                    ),
+                }
+            }
+            None => text.to_string(),
+        };
         let start = Start {
             session_id: session.id.clone(),
             turn_id: turn.id.clone(),
-            prompt: text.to_string(),
+            prompt: effective_prompt,
             workspace: PathBuf::from(&session.workspace),
             model,
             history: session.history(),

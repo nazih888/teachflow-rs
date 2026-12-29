@@ -381,7 +381,7 @@ function drawTalk() {
   const follow = atEnd();
   const turns = (S.session && S.session.turns) || [];
   $('empty').hidden = !!S.id;
-  $('emptyHint').textContent = model() ? t('hint_ready', { folder: nameOf(S.folder) }) : t('hint_model');
+  $('emptyHint').textContent = model() && model().kind === 'local' ? t('hint_embedded') : model() ? t('hint_ready', { folder: nameOf(S.folder) }) : t('hint_model');
   const old = new Map(Array.from($('talk').children).map((n) => [n.dataset.id, n]));
   turns.forEach((turn, i) => {
     let box = old.get(turn.id);
@@ -698,6 +698,7 @@ function drawDock() {
   $('modelBtn').children[1].textContent = model() ? model().name : t('choose_model');
   $('modelBtn').title = modelChat() ? t('st_' + modelState()) : S.browser.error || '';
   $('scopeBtn').children[1].textContent = t('scope_' + (S.settings.work_scope === 'computer' ? 'computer' : 'project'));
+  $('attachBtn').firstElementChild.textContent = t('attach_btn');
   $('planBtn').firstElementChild.textContent = t('plan_button');
   $('folderBtn').firstElementChild.textContent = nameOf(folder);
   $('folderBtn').title = folder || '';
@@ -719,7 +720,9 @@ async function send() {
   box.value = '';
   grow();
   try {
-    const sent = await api('/api/messages', { text, session_id: S.id, folder: S.id ? undefined : S.folder });
+    const sent = await api('/api/messages', { text, session_id: S.id, folder: S.id ? undefined : S.folder, attachment: attachedFile ? attachedFile.path : undefined });
+    attachedFile = null;
+    renderAttachChip();
     if (sent.session_id !== S.id) {
       S.drafts.new = '';
       S.id = sent.session_id;
@@ -1326,6 +1329,21 @@ function folderDialog() {
   show(S.folder);
 }
 
+let attachedFile = null;
+function chatAttach(saved, dataUrl) {
+  attachedFile = { ...saved, dataUrl };
+  renderAttachChip();
+}
+function renderAttachChip() {
+  const chip = $('attachChip');
+  chip.replaceChildren();
+  chip.hidden = !attachedFile;
+  if (!attachedFile) return;
+  if (attachedFile.kind === 'image') chip.appendChild(el('img', { src: attachedFile.dataUrl, alt: '' }));
+  chip.appendChild(el('span', null, attachedFile.name + ' (' + Math.round(attachedFile.size / 1024) + ' KB)'));
+  chip.appendChild(button(t('plan_remove'), () => { attachedFile = null; renderAttachChip(); }));
+}
+
 function planDialog() {
   const dialog = $('planDialog');
   const goal = el('textarea', { rows: 2, dir: 'auto', spellcheck: false, placeholder: t('plan_goal_ph') });
@@ -1716,6 +1734,22 @@ function wire() {
   $('settingsBtn').onclick = settingsDialog;
   $('modeBtn').onclick = modeMenu;
   $('planBtn').onclick = planDialog;
+  $('attachBtn').onclick = () => $('attachPicker').click();
+  $('attachPicker').onchange = async () => {
+    const picker = $('attachPicker');
+    const file = picker.files && picker.files[0];
+    if (!file) return;
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    }).catch(() => null);
+    const saved = dataUrl ? await attempt(() => api('/api/attach', { name: file.name, data: String(dataUrl).split(',')[1] || '' })) : null;
+    picker.value = '';
+    if (saved) chatAttach(saved, String(dataUrl));
+  };
+
   $('scopeBtn').onclick = scopeMenu;
   $('keyBtn').onclick = () => signInsDialog();
   $('signedInBtn').onclick = () => attempt(async () => {

@@ -255,6 +255,9 @@ body:not(.with-panel) #split { display: none; }
 #toast.bad { background: #7e2e2b; color: #fff; }
 dialog { background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(520px, 92vw); max-height: 86vh; }
 dialog::backdrop { background: rgba(0, 0, 0, .55); }
+#attachChip { display: flex; align-items: center; gap: 8px; padding: 6px 2px 0; font-size: 13px; color: var(--soft); }
+#attachChip[hidden] { display: none; }
+#attachChip img { height: 36px; border-radius: 6px; }
 dialog h2 { font-size: 16px; margin-bottom: 12px; }
 dialog .row { display: flex; gap: 8px; margin-top: 14px; justify-content: flex-end; }
 dialog pre.planbox { border: 1px solid var(--line); border-radius: 8px; padding: 10px; max-height: 240px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 6px 0 0; }
