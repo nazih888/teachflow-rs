@@ -503,7 +503,10 @@ impl Desk {
         let text = brain
             .ask_text(&plan_prompt(goal))
             .await
-            .map_err(|e| refuse("brain", format!("the AI did not answer: {e}")))?;
+            .map_err(|e| Refusal {
+                code: "brain",
+                message: format!("the AI did not answer: {e}"),
+            })?;
         let script = extract_script(&text);
         let app = plan_app(goal, script.as_deref());
         Ok(json!({ "goal": goal, "text": text, "script": script, "app": app }))
@@ -1436,5 +1439,8 @@ fn tell(engine: &Engine, text: &str) -> Result<(), String> {
     match snap.pending_prompt.filter(|p| !p.reason.starts_with("brain:")) {
         Some(prompt) => engine.answer_prompt(&prompt.id, text, snap.turn_nonce.as_deref()),
         None => engine.intervene(InterventionKind::Instruction, text),
+    }
+}
+t),
     }
 }
