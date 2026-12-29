@@ -80,7 +80,7 @@ pub fn context_size_for_ram(ram_gb: Option<f64>) -> u32 {
 /// metered connections). Progress goes to `report`.
 pub async fn ensure_model_downloaded(
     home: &Path,
-    report: &mut dyn FnMut(String),
+    report: &mut (dyn FnMut(String) + Send),
 ) -> Result<PathBuf, String> {
     let path = model_path(home);
     if let Ok(meta) = std::fs::metadata(&path) {

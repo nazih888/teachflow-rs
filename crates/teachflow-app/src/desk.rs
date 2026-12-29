@@ -467,6 +467,7 @@ impl Desk {
                 chat_url: String::new(),
                 chat_timeout_secs: self.defaults.brain.chat_timeout_secs,
                 advisor: false,
+                model_path: String::new(),
             };
             let engine = self.active().as_ref().and_then(|a| a.engine.clone());
             if let Some(engine) = engine {
