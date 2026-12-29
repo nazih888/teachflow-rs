@@ -867,6 +867,25 @@ async fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<i32> {
             println!("[ok]   Brain provider: chat, no API key → {}", resolved.brain.chat_url);
             println!("       Sign in to it once and it is remembered.");
         }
+        BrainProviderKind::Embedded => {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| resolved.workspace.clone());
+            let path = teachflow_app::embedded::model_path(&home);
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > 50_000_000 {
+                println!(
+                    "[ok]   Brain provider: embedded model inside Teachflow → {} ({:.0} MB on disk)",
+                    path.display(),
+                    size as f64 / 1_000_000.0
+                );
+            } else {
+                println!(
+                    "[--]   Brain provider: embedded model inside Teachflow → {} (not downloaded yet; the app downloads it on first start)",
+                    path.display()
+                );
+            }
+        }
     }
 
     // 3b. This PC, for choosing a local model
