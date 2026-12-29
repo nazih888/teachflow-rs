@@ -234,6 +234,7 @@ const READ_BODY: &str = r#"
   return {
     count: answers.length,
     text: text,
+    last_text: last ? textOf(last).trim() : '',
     busy: pick('busy').length > 0,
     activity: pick('activity').reduce((n, e) => n + size(textOf(e)), 0),
     pending: box ? size(textOf(box)) : 0,
@@ -294,6 +295,10 @@ struct Probe {
 struct ChatState {
     count: usize,
     text: String,
+    /// The last answer element's own text, unfiltered. Plain-text turns
+    /// read this: `text` is JSON extraction, and its page-wide fallback
+    /// can resurrect an earlier turn's code block.
+    last_text: String,
     busy: bool,
     /// Non-blank characters still waiting in the message box.
     pending: usize,
@@ -799,6 +804,14 @@ impl ChatBrain {
             }
         }
 
+        // JSON turns read the extracted `text`; plain turns read the
+        // last answer's own text. The baseline is captured in the same
+        // terms, right before sending.
+        let before_text = if expect_json {
+            before.text.clone()
+        } else {
+            before.last_text.clone()
+        };
         let started = Instant::now();
         self.type_and_send(message).await?;
 
@@ -819,8 +832,9 @@ impl ChatBrain {
                 Err(err @ BrainError::NotConfigured(_)) => return Err(err),
                 Err(_) => continue,
             };
+            let cur_text: &str = if expect_json { &state.text } else { &state.last_text };
             let answered =
-                state.count > before.count || (!state.text.is_empty() && state.text != before.text);
+                state.count > before.count || (!cur_text.is_empty() && cur_text != before_text.as_str());
             if !answered {
                 // A limit banner can sit on a page that still answers, so it
                 // only counts when nothing else happens for a while.
@@ -835,12 +849,12 @@ impl ChatBrain {
                 continue;
             }
             if state.busy
-                || state.text.is_empty()
-                || state.text != last_text
+                || cur_text.is_empty()
+                || cur_text != last_text.as_str()
                 || state.activity != last_activity
             {
                 stable_polls = 0;
-                last_text = state.text;
+                last_text = cur_text.to_string();
                 last_activity = state.activity;
                 continue;
             }
