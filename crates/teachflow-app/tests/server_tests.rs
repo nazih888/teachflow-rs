@@ -309,11 +309,17 @@ async fn a_new_user_is_asked_to_choose_a_chat_first() {
     assert!(state["sessions"].as_array().unwrap().is_empty());
     assert!(state["chat_sites"].as_array().unwrap().len() >= 4);
 
-    // The choice is still there after a restart.
+    // A demo choice made through the API works for now, but it is never
+    // persisted as the app's brain: after a restart it is dropped and
+    // the user is asked to choose a real chat/model again. (Older builds
+    // offered the demo in the chooser and saved it by default; that trap
+    // is migrated away on startup.)
     assert_eq!(server.post("/api/model", json!({ "kind": "demo" })).await.status(), StatusCode::OK);
+    let state: Value = server.signed_get("/api/state").await.json().await.unwrap();
+    assert_eq!(state["settings"]["model"]["kind"], "demo");
     let again = Server::run(AppState::new(dir.path().to_path_buf(), defaults(false))).await;
     let state: Value = again.signed_get("/api/state").await.json().await.unwrap();
-    assert_eq!(state["settings"]["model"]["kind"], "demo");
+    assert!(state["settings"]["model"].is_null());
 }
 
 #[tokio::test]
