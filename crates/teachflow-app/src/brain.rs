@@ -254,19 +254,28 @@ impl HttpBrain {
     }
 
     async fn complete(&self, prompt: &str) -> Result<String, BrainError> {
+        self.complete_inner(prompt, false).await
+    }
+
+    async fn complete_inner(&self, prompt: &str, plain: bool) -> Result<String, BrainError> {
+        let system = if plain {
+            "Answer the user's message directly and helpfully in plain text. No JSON and no code fences unless the user asks for them.".to_string()
+        } else {
+            format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
+        };
         let mut body = json!({
             "model": self.model,
-            "temperature": self.temperature,
+            "temperature": if plain { self.temperature.min(0.7) } else { self.temperature },
             "max_tokens": self.max_tokens,
             "messages": [
                 {
                     "role": "system",
-                    "content": format!("You are Teachflow's reasoning core. Follow the response format in the user message exactly and reply with only one valid JSON object. {}", crate::canvas::drive_block())
+                    "content": system
                 },
                 { "role": "user", "content": prompt }
             ]
         });
-        if self.json_mode {
+        if self.json_mode && !plain {
             // Local servers (Ollama, LM Studio, llama.cpp) understand this
             // and then every reply is parseable JSON — a small model's
             // biggest weakness, removed. Cloud APIs are left alone.
@@ -328,7 +337,7 @@ impl BrainProvider for HttpBrain {
     }
 
     async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
-        self.complete(prompt).await
+        self.complete_inner(prompt, true).await
     }
 
     async fn analyze(

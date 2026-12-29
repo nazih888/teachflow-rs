@@ -767,7 +767,11 @@ impl ChatBrain {
         Ok(())
     }
 
-    async fn send_and_read(&self, message: &str) -> Result<String, BrainError> {
+    async fn send_and_read(
+        &self,
+        message: &str,
+        expect_json: bool,
+    ) -> Result<String, BrainError> {
         let mut before = self.read_state().await?;
         let idle_by = Instant::now() + Duration::from_secs(60);
         // Still answering means: the busy sign is there, or the answer (or,
@@ -836,7 +840,8 @@ impl ChatBrain {
             }
             stable_polls += 1;
             // Complete JSON is done. Anything else may still be on its way.
-            let complete = protocol::extract_json_object(&last_text).is_ok();
+            // Plain-text turns are done as soon as the text is stable.
+            let complete = !expect_json || protocol::extract_json_object(&last_text).is_ok();
             if stable_polls >= if complete { 2 } else { 10 } {
                 if !complete && last_text.chars().count() < 600 {
                     if let Some(problem) = chat_problem(&last_text) {
@@ -856,7 +861,7 @@ impl ChatBrain {
     ) -> Result<Result<T, String>, BrainError> {
         let turn = format!("t-{}", short_id());
         let message = conversation.compose(prompt, &turn);
-        let reply = self.send_and_read(&message).await?;
+        let reply = self.send_and_read(&message, true).await?;
         conversation.turns += 1;
         conversation.chars += message.len() + reply.len();
         let parsed = check_turn(&reply, &turn).and_then(|_| parse(&reply));
@@ -918,7 +923,11 @@ impl BrainProvider for ChatBrain {
     }
 
     async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
-        self.send_and_read(prompt).await
+        // Plain-text turn: no JSON format instruction is appended (that
+        // is ask_json's contract via compose) and completion is
+        // stability-based, not JSON-parse-based — a chat answer is
+        // prose, not a schema. The caller strips fences if any.
+        self.send_and_read(prompt, false).await
     }
 
     async fn analyze(

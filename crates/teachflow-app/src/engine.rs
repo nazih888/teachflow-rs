@@ -1858,6 +1858,66 @@ impl Engine {
     }
 
     /// End a run that never got as far as having a world state.
+    /// Conversational fast-path: a greeting or plain question gets a
+    /// plain-text chat answer — no task spec, no JSON ritual forced
+    /// into the chat. Falls back to normal analysis when the current
+    /// brain cannot answer in plain text.
+    async fn answer_conversationally(&self, raw_goal: &str) -> bool {
+        let prompt = format!(
+            "The user wrote you a direct message (not a task for the computer):\n\n{raw_goal}\n\nReply directly, helpfully and briefly in plain text, like a chat answer. Do not wrap the reply in JSON or code fences. Only if answering truly needs their files, browser or computer, say so in one sentence instead."
+        );
+        let brain = self.current_brain();
+        let answer = match self.until_stopped(brain.ask_text(&prompt)).await {
+            Some(Ok(answer)) => answer,
+            _ => return false,
+        };
+        let trimmed = answer.trim();
+        let answer = trimmed
+            .strip_prefix("```")
+            .map(|rest| {
+                let body = match rest.find('\n') {
+                    Some(i) => &rest[i + 1..],
+                    None => rest,
+                };
+                body.trim().strip_suffix("```").unwrap_or(body).trim()
+            })
+            .unwrap_or(trimmed)
+            .to_string();
+        if answer.is_empty() {
+            return false;
+        }
+        self.push_timeline(
+            0,
+            "chat_answer",
+            "Answering your message",
+            raw_goal.to_string(),
+            json!({}),
+        );
+        self.answer_done(&answer);
+        true
+    }
+
+    fn answer_done(&self, message: &str) {
+        self.with_state(|s| {
+            s.phase = EnginePhase::Completed;
+            s.pending_prompt = None;
+            s.error = None;
+            s.final_message = Some(message.to_string());
+            s.finished_at = Some(Utc::now());
+        });
+        if let Ok(state_dir) = self.files.state_dir() {
+            crate::kernel::record(
+                &state_dir,
+                &self.options.goal,
+                "completed",
+                &[],
+                message,
+            );
+        }
+        self.push_timeline(0, "finished", "Answered", message, json!({}));
+        self.emit("finished", None);
+    }
+
     fn end_before_start(&self, phase: EnginePhase, message: &str) {
         self.with_state(|s| {
             s.phase = phase;
@@ -2545,6 +2605,11 @@ impl Engine {
             }
         } else {
             let raw_goal = self.options.goal.trim().to_string();
+            if intent::is_conversational(&raw_goal)
+                && self.answer_conversationally(&raw_goal).await
+            {
+                return;
+            }
             self.push_timeline(
                 0,
                 "analysis_started",

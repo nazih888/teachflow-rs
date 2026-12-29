@@ -1111,3 +1111,53 @@ async fn stop_does_not_wait_for_a_long_command() {
     assert_eq!(wait_terminal(&engine).await.phase, EnginePhase::Stopped);
     assert!(asked.elapsed() < Duration::from_secs(5));
 }
+
+
+struct PlainChatBrain;
+
+#[async_trait::async_trait]
+impl BrainProvider for PlainChatBrain {
+    fn name(&self) -> &str {
+        "plain-chat"
+    }
+
+    async fn ask_text(&self, prompt: &str) -> Result<String, BrainError> {
+        assert!(prompt.contains("direct message"), "{prompt}");
+        Ok("```\nDirect answer, no JSON.\n```".to_string())
+    }
+
+    async fn analyze(
+        &self,
+        _raw_goal: &str,
+        _baseline: &TaskSpec,
+        _prompt: &str,
+    ) -> Result<GoalAnalysis, BrainError> {
+        Err(BrainError::Request(
+            "analyze must not be called for a conversational message".into(),
+        ))
+    }
+
+    async fn decide(
+        &self,
+        _prompt: &str,
+        _world: &WorldState,
+    ) -> Result<BrainDecision, BrainError> {
+        Err(BrainError::Request("decide must not be called".into()))
+    }
+
+    async fn readiness(&self) -> Result<BrainReadiness, BrainError> {
+        Ok(BrainReadiness::Ready)
+    }
+}
+
+#[tokio::test]
+async fn a_plain_question_gets_a_plain_answer_without_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = base_options("hello i need your answer not any model brain");
+    let (engine, _mock) = spawn_engine(dir.path(), options, Arc::new(PlainChatBrain), |_| {});
+    let snap = wait_until(&engine, "conversational answer", |s| {
+        s.phase == EnginePhase::Completed
+    })
+    .await;
+    assert_eq!(snap.final_message.as_deref(), Some("Direct answer, no JSON."));
+}

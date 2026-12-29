@@ -562,6 +562,120 @@ pub fn apply_intervention(spec: &mut TaskSpec, text: &str) -> bool {
     true
 }
 
+/// Is this a plain conversational message (greeting, thanks, a direct
+/// question) rather than a task for the computer? Conversational
+/// messages get a plain-text chat answer — forcing them through the
+/// JSON task-spec ritual makes the chat emit raw schema JSON at the
+/// user, exactly the ugliness this avoids. Explicit computer work
+/// (open/download/fix/run...) always wins over chat shape.
+pub fn is_conversational(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().count() > 240 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    const TASK_MARKERS: &[&str] = &[
+        "http://",
+        "https://",
+        "www.",
+        "go to ",
+        "navigate",
+        "visit ",
+        "download",
+        "upload",
+        "click",
+        "save to",
+        "save the file",
+        "create a file",
+        "make a file",
+        "run the",
+        "execute",
+        "install",
+        "fix the",
+        "debug",
+        "delete the",
+        "remove the file",
+        "move the file",
+        "rename",
+        "cargo ",
+        "npm ",
+        "git push",
+        "search for ",
+        "search the web",
+        "look up online",
+    ];
+    if TASK_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    fn starts_with_word(lower: &str, word: &str) -> bool {
+        lower == word
+            || lower.starts_with(&format!("{word} "))
+            || lower.starts_with(&format!("{word},"))
+            || lower.starts_with(&format!("{word}،"))
+            || lower.starts_with(&format!("{word}!"))
+            || lower.starts_with(&format!("{word}."))
+            || lower.starts_with(&format!("{word}?"))
+            || lower.starts_with(&format!("{word}؟"))
+    }
+    const GREETINGS: &[&str] = &[
+        "hello",
+        "hi",
+        "hey",
+        "salam",
+        "marhaban",
+        "good morning",
+        "good evening",
+        "good afternoon",
+        "how are you",
+        "thanks",
+        "thank you",
+        "bye",
+        "goodbye",
+        "ok",
+        "okay",
+        "yes",
+        "مرحبا",
+        "سلام",
+        "شكرا",
+        "صباح الخير",
+        "مساء الخير",
+    ];
+    if GREETINGS.iter().any(|g| starts_with_word(&lower, g)) {
+        return true;
+    }
+    const QUESTION_STARTS: &[&str] = &[
+        "what",
+        "why",
+        "how",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "which",
+        "can you",
+        "could you",
+        "do you",
+        "does it",
+        "is it",
+        "are you",
+        "is there",
+        "tell me",
+        "explain",
+        "describe",
+        "translate",
+        "give me an example",
+        "ما",
+        "لماذا",
+        "كيف",
+        "متى",
+        "أين",
+        "هل",
+    ];
+    QUESTION_STARTS.iter().any(|q| starts_with_word(&lower, q))
+        || text.ends_with('?')
+        || text.ends_with('؟')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +708,23 @@ mod tests {
         assert_eq!(spec.explicit_requirements.len(), before + 1);
         assert!(apply_intervention(&mut spec, "remove: monitors"));
         assert!(spec.explicit_requirements.iter().any(|r| r.removed));
+    }
+
+    #[test]
+    fn greetings_and_questions_are_conversational() {
+        assert!(is_conversational("hello i need your answer not any model brain"));
+        assert!(is_conversational("What is the capital of France?"));
+        assert!(is_conversational("thanks!"));
+        assert!(is_conversational("سلام، كيف حالك؟"));
+        assert!(is_conversational("Explain recursion briefly"));
+    }
+
+    #[test]
+    fn computer_tasks_are_not_conversational() {
+        assert!(!is_conversational("Open https://example.com and save the first video"));
+        assert!(!is_conversational("Fix the bug in src/main.rs"));
+        assert!(!is_conversational("Download the report from the site"));
+        assert!(!is_conversational("normalize the file names in this folder"));
+        assert!(!is_conversational("Search for wireless headphones on the shop site"));
     }
 }
