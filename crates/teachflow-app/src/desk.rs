@@ -92,9 +92,60 @@ pub fn model_name(model: &ModelChoice) -> String {
     }
 }
 
+/// A demo choice saved by an older build — when the chooser offered the
+/// offline demo and demo was the settings default — is dropped, unless
+/// the user explicitly named `--provider demo` this time. The demo brain
+/// only plays a canned script; a saved demo choice must never silently
+/// become the app's brain again. Returns true when a choice was dropped.
+fn migrate_saved_model(model: &mut Option<ModelChoice>, brain_chosen: bool) -> bool {
+    if !brain_chosen && matches!(model, Some(ModelChoice::Demo)) {
+        *model = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_demo_choice_is_dropped_unless_explicitly_chosen() {
+        let mut model = Some(ModelChoice::Demo);
+        assert!(migrate_saved_model(&mut model, false));
+        assert!(model.is_none());
+
+        let mut model = Some(ModelChoice::Demo);
+        assert!(!migrate_saved_model(&mut model, true));
+        assert!(matches!(model, Some(ModelChoice::Demo)));
+    }
+
+    #[test]
+    fn a_real_saved_choice_is_kept() {
+        let mut model = Some(ModelChoice::Chat { url: "https://chatgpt.com/".into() });
+        assert!(!migrate_saved_model(&mut model, false));
+        assert!(model.is_some());
+        let mut model = None;
+        assert!(!migrate_saved_model(&mut model, false));
+        assert!(model.is_none());
+    }
+
+    #[test]
+    fn the_default_brain_is_a_real_chat_not_the_demo() {
+        assert!(matches!(
+            crate::setup::BrainSettings::default().kind,
+            crate::setup::BrainProviderKind::Chat
+        ));
+    }
+}
+
 impl Desk {
     pub fn new(home: PathBuf, defaults: ServerDefaults, events: broadcast::Sender<ServerEvent>) -> Arc<Self> {
         let mut saved = Preferences::load(&home);
+        if migrate_saved_model(&mut saved.model, defaults.brain_chosen) {
+            saved.save(&home);
+        }
         if defaults.brain_chosen {
             // Named on the command line, so it goes before the last choice.
             let brain = &defaults.brain;

@@ -510,6 +510,13 @@ impl BrainProvider for DemoBrain {
         &self.name
     }
 
+    async fn ask_text(&self, _prompt: &str) -> Result<String, BrainError> {
+        // The demo brain has no model behind it. Answer honestly in
+        // plain text instead of letting the caller fall through to the
+        // canned shop script for a simple question.
+        Ok("This is Teachflow's offline demo: no AI model is connected, so there is no real answer to give. The demo command plays a scripted shop walkthrough; to get actual answers, choose a real AI chat or an API/local model.".to_string())
+    }
+
     async fn analyze(
         &self,
         raw_goal: &str,
@@ -1157,5 +1164,13 @@ mod tests {
         // of it was observed, so it must not pass as verified.
         assert!(report.unsatisfied_requirements.is_empty() && report.missing_deliverables.is_empty());
         assert_eq!(report.status, teachflow_core::completion::CompletionStatus::Unverified);
+    }
+
+    #[tokio::test]
+    async fn demo_brain_answers_plain_questions_honestly() {
+        let brain = DemoBrain::new();
+        let text = brain.ask_text("what is your name").await.unwrap();
+        assert!(text.contains("offline demo"), "{text}");
+        assert!(text.contains("no AI model is connected"), "{text}");
     }
 }

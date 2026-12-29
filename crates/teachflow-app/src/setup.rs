@@ -75,7 +75,9 @@ pub struct BrainSettings {
 impl Default for BrainSettings {
     fn default() -> Self {
         Self {
-            kind: BrainProviderKind::Demo,
+            // A real chat by default. The scripted demo brain must
+            // never be what a fresh install silently runs.
+            kind: BrainProviderKind::Chat,
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: None,
             model: DEFAULT_MODEL.to_string(),

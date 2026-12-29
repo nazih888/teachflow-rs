@@ -234,7 +234,7 @@ async fn the_saved_key_only_goes_to_its_own_address() {
 #[tokio::test]
 async fn the_demo_runs_without_questions_and_does_not_claim_to_be_verified() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let server = Server::start(dir.path(), BrainSettings { kind: BrainProviderKind::Demo, ..BrainSettings::default() }).await;
     let text = "Compare monitors under $300 and recommend the best one";
     let id = server.say(json!({ "text": text })).await;
     let turn = server.finished(&id).await;
@@ -321,7 +321,7 @@ async fn projects_are_folders_that_exist_and_are_not_ours() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join("src")).unwrap();
-    let server = Server::start(home.path(), BrainSettings::default()).await;
+    let server = Server::start(home.path(), BrainSettings { kind: BrainProviderKind::Demo, ..BrainSettings::default() }).await;
     let inner = home.path().join(".teachflow");
     std::fs::create_dir_all(&inner).unwrap();
     for wrong in ["", "src", "/no/such/folder", inner.to_str().unwrap()] {

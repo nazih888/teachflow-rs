@@ -637,7 +637,7 @@ async fn cmd_demo(args: DemoArgs) -> anyhow::Result<i32> {
     let request = RuntimeRequest {
         workspace,
         options,
-        brain: BrainSettings::default(),
+        brain: BrainSettings { kind: BrainProviderKind::Demo, ..BrainSettings::default() },
         browser: BrowserSettings::default(),
         mock: true,
     };
