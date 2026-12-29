@@ -28,7 +28,7 @@ pub(crate) const MAX_FILE_CHARS: usize = 48_000;
 /// approach instead of repeating it. Quality and speed are not extras;
 /// they are how the next attempt gets better than the last.
 pub fn drive_block() -> &'static str {
-    "DRIVE — be thirsty: reach the goal completely, and prove it with evidence before saying done. Prefer the fewest reliable steps: search boxes, shortcuts and direct addresses beat long click trails; batch independent reads. Reuse the Canvas lessons and skills above before inventing a new way. If a click or step has no effect, change approach — never repeat the same thing and hope. Quality first, speed second, shortcuts never at the cost of either. Look for better skills and technology as you work — the kernel scouts the workspace, remembers every new technology it finds, and prioritizes matching skills. When something unexpected happens, note the lesson so it is never paid for twice."
+    "DRIVE — be thirsty: reach the goal completely, and prove it with evidence before saying done. Prefer the fewest reliable steps: search boxes, shortcuts and direct addresses beat long click trails; batch independent reads. Reuse the Canvas lessons and skills above before inventing a new way. If a click or step has no effect, change approach — never repeat the same thing and hope. Quality first, speed second, shortcuts never at the cost of either. Look for better skills and technology as you work — the kernel scouts the workspace, remembers every new technology it finds, and prioritizes matching skills. Think in probabilities: keep several candidate ways alive with rough chances, let each observation raise or lower them, and verify to collapse to one — never bet everything on the first guess. When something unexpected happens, note the lesson so it is never paid for twice."
 }
 
 
@@ -132,37 +132,78 @@ pub fn record_lesson(state_dir: &Path, goal: &str, outcome: &str, steps: &[Strin
 pub(crate) fn consolidate(text: &str) -> String {
     let header_end = text.find("\n## ").map(|i| i + 1).unwrap_or(0);
     let header = &text[..header_end];
-    let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    #[derive(Default)]
+    struct Stats {
+        seen: usize,
+        succeeded: usize,
+        failed: usize,
+        last: usize,
+    }
+    let mut stats: std::collections::HashMap<String, Stats> = std::collections::HashMap::new();
     let mut idx = 0usize;
+    // Outcome of the entry currently being read, from its heading
+    // ("## 2026-… — completed"). Unknown/stopped headings are neutral
+    // evidence: they count as seen, but move neither posterior.
+    let mut outcome_success = true;
+    let mut outcome_known = false;
     for line in text.lines() {
-        if let Some(note) = line.trim().strip_prefix("- Note:") {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") {
+            if trimmed.contains("completed") {
+                outcome_success = true;
+                outcome_known = true;
+            } else if trimmed.contains("failed") {
+                outcome_success = false;
+                outcome_known = true;
+            } else {
+                outcome_known = false;
+            }
+        } else if let Some(note) = trimmed.strip_prefix("- Note:") {
             let note = note.trim();
             if !note.is_empty() {
-                let e = counts.entry(note.to_string()).or_insert((0, idx));
-                e.0 += 1;
-                e.1 = idx;
+                let e = stats.entry(note.to_string()).or_default();
+                e.seen += 1;
+                if outcome_known {
+                    if outcome_success {
+                        e.succeeded += 1;
+                    } else {
+                        e.failed += 1;
+                    }
+                }
+                e.last = idx;
             }
         }
         idx += 1;
     }
-    let mut notes: Vec<(String, usize, usize)> =
-        counts.into_iter().map(|(n, (c, l))| (n, c, l)).collect();
-    notes.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    // Probabilistic ranking: every recurring note carries a
+    // Beta-posterior reliability (Laplace-smoothed success rate:
+    // (successes + 1) / (successes + failures + 2)) and is ranked by
+    // reliability × log-evidence. A lesson proven 20 times at ~90%
+    // outranks one seen once at 50% — and a lesson that keeps failing
+    // sinks toward the bottom however often it was seen.
+    let reliability = |s: &Stats| -> f64 {
+        (s.succeeded as f64 + 1.0) / (s.succeeded as f64 + s.failed as f64 + 2.0)
+    };
+    let score = |s: &Stats| -> f64 { reliability(s) * (s.seen as f64).ln_1p() };
+    let mut notes: Vec<(String, Stats)> = stats.into_iter().collect();
+    notes.sort_by(|a, b| {
+        score(&b.1)
+            .partial_cmp(&score(&a.1))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.last.cmp(&a.1.last))
+    });
     notes.truncate(20);
     let mut standing =
         String::from("\n## Standing lessons (consolidated from repeated experience)\n");
-    for (note, count, _) in &notes {
-        if *count > 1 {
-            standing.push_str(&format!("- {note} (seen {count}×)\n"));
-        } else {
-            standing.push_str(&format!("- {note}\n"));
-        }
+    for (note, s) in &notes {
+        let pct = (reliability(s) * 100.0).round() as i64;
+        standing.push_str(&format!(
+            "- {note} (seen {}×, reliability ~{pct}%)\n",
+            s.seen
+        ));
     }
     let total = text.chars().count();
-    let tail: String = text
-        .chars()
-        .skip(total.saturating_sub(12_000))
-        .collect();
+    let tail: String = text.chars().skip(total.saturating_sub(12_000)).collect();
     let tail = match tail.find("\n## ") {
         Some(i) => &tail[i + 1..],
         None => &tail[..],
@@ -291,6 +332,7 @@ mod tests {
         let text = std::fs::read_to_string(canvas_path(dir.path())).unwrap();
         assert!(text.contains("Standing lessons"), "{text}");
         assert!(text.contains("(seen "), "{text}");
+        assert!(text.contains("reliability ~"), "{text}");
         assert!(text.contains("fresh unique note"), "{text}");
         assert!(text.chars().count() <= MAX_FILE_CHARS + 700, "{}", text.chars().count());
     }

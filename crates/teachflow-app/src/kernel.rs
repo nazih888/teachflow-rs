@@ -12,6 +12,9 @@
 //!   kept, garbage dropped, caps re-enforced.
 //! - **Bounded.** File size, notes, steps and excerpts all have hard
 //!   caps; memory use stays flat forever, on any hardware.
+//! - **Probabilistic.** Lessons carry reliability earned from success
+//!   and failure evidence (Beta posterior); standing rules rank by
+//!   reliability × evidence and always ride along in excerpts.
 //! - **Verified.** A drafted skill is only kept if the skill loader can
 //!   actually read it back; otherwise it is rolled back.
 //!
@@ -30,11 +33,49 @@ pub fn excerpt(state_dir: Option<&Path>, max_chars: usize) -> Option<String> {
     let dir = state_dir?;
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heal(dir)));
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        canvas::load_excerpt_from(Some(dir), max_chars)
+        excerpt_inner(dir, max_chars)
     })) {
         Ok(v) => v,
         Err(_) => None,
     }
+}
+
+/// Excerpt with a probabilistic twist: standing lessons carry the
+/// highest-reliability knowledge (rules proven again and again), so
+/// they always ride along in the prompt — even when the newest-tail
+/// budget alone would push them out. Recent lessons fill the rest.
+fn excerpt_inner(dir: &Path, max_chars: usize) -> Option<String> {
+    let text = std::fs::read_to_string(canvas::canvas_path(dir)).ok()?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return Some(text);
+    }
+    if max_chars > 400 {
+        if let Some(section) = standing_section(&text) {
+            let section_chars = section.chars().count();
+            if section_chars + 200 < max_chars {
+                let budget = max_chars - section_chars - 40;
+                let tail: String = text
+                    .chars()
+                    .skip(total.saturating_sub(budget))
+                    .collect();
+                let tail = tail.lines().skip(1).collect::<Vec<_>>().join("\n");
+                return Some(format!("{section}\n…(recent lessons)\n{tail}"));
+            }
+        }
+    }
+    canvas::load_excerpt_from(Some(dir), max_chars)
+}
+
+fn standing_section(text: &str) -> Option<String> {
+    let start = text.find("## Standing lessons")?;
+    let rest = &text[start..];
+    let end = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
+    Some(rest[..end].trim().to_string())
 }
 
 /// Append one lesson. Heals first (so binary garbage can't wipe
@@ -423,5 +464,24 @@ mod tests {
         assert!(text.contains("## Technology watch"), "{text}");
         assert_eq!(text.matches("- Rust").count(), 1, "{text}");
         assert_eq!(text.matches("- Docker").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn standing_lessons_always_ride_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = canvas::canvas_path(dir.path());
+        let mut text = String::from(
+            "# Canvas\n\n## Standing lessons (consolidated from repeated experience)\n- always verify with evidence (seen 9×, reliability ~90%)\n",
+        );
+        for i in 0..60 {
+            text.push_str(&format!(
+                "\n## 2026-01-01 — completed\n- Goal: goal {i}\n- Note: recent note {i}\n"
+            ));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let ex = excerpt(Some(dir.path()), 1200).expect("excerpt");
+        assert!(ex.contains("Standing lessons"), "{ex}");
+        assert!(ex.contains("always verify"), "{ex}");
+        assert!(ex.chars().count() <= 1250, "{}", ex.chars().count());
     }
 }

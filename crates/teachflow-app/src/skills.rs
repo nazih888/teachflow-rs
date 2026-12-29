@@ -3,7 +3,7 @@
 //! folder works too). When a task matches a skill, its text joins the
 //! analysis prompt so the plan follows it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use teachflow_core::permissions::STATE_DIR;
 
@@ -123,30 +123,49 @@ fn tokens(text: &str) -> Vec<String> {
 /// two; their text is long).
 pub fn relevant<'a>(skills: &'a [Skill], task: &str) -> Vec<&'a Skill> {
     let task_tokens: HashSet<String> = tokens(task).into_iter().collect();
-    let mut scored: Vec<(usize, &Skill)> = skills
+    // TF-IDF weighting: a word that appears in many skills ("file", "task")
+    // says little; a rare word found in exactly one skill is a strong
+    // signal. Weighting matches by log-rarity keeps the pick sharp as
+    // the library grows toward hundreds of skills.
+    let n = skills.len() as f64;
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for skill in skills {
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.extend(tokens(&skill.name));
+        seen.extend(tokens(&skill.description));
+        seen.extend(tokens(&skill.body));
+        for token in seen {
+            *df.entry(token).or_insert(0) += 1;
+        }
+    }
+    let idf = |token: &str| -> f64 {
+        let d = df.get(token).copied().unwrap_or(0) as f64;
+        ((n + 1.0) / (d + 1.0)).ln() + 1.0
+    };
+    let mut scored: Vec<(f64, &Skill)> = skills
         .iter()
         .map(|skill| {
-            let mut score = 0usize;
+            let mut score = 0.0f64;
             for token in tokens(&skill.name) {
                 if task_tokens.contains(&token) {
-                    score += 3;
+                    score += 3.0 * idf(&token);
                 }
             }
             for token in tokens(&skill.description) {
                 if task_tokens.contains(&token) {
-                    score += 2;
+                    score += 2.0 * idf(&token);
                 }
             }
             for token in tokens(&skill.body) {
                 if task_tokens.contains(&token) {
-                    score += 1;
+                    score += 1.0 * idf(&token);
                 }
             }
             (score, skill)
         })
-        .filter(|(score, _)| *score > 0)
+        .filter(|(score, _)| *score > 0.0)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.truncate(2);
     scored.into_iter().map(|(_, skill)| skill).collect()
 }
