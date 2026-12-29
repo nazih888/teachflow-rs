@@ -8,6 +8,7 @@ pub mod chat_brain;
 pub mod desk;
 pub mod embedded;
 pub mod engine;
+pub mod pipeline;
 pub mod hub;
 pub mod server;
 pub mod sessions;

@@ -1350,6 +1350,17 @@ function planDialog() {
   const attachRow = el('div.row', null, button(t('plan_attach'), () => picker.click()), chip);
   attachRow.style.justifyContent = 'flex-start';
   attachRow.style.marginTop = '8px';
+  const effortSel = el('select', null,
+    el('option', { value: 'low' }, t('effort_low')),
+    el('option', { value: 'medium' }, t('effort_medium')),
+    el('option', { value: 'high' }, t('effort_high')),
+    el('option', { value: 'xhigh' }, t('effort_xhigh')),
+    el('option', { value: 'max' }, t('effort_max')));
+  effortSel.value = 'medium';
+  const effortRow = el('div.row', null, el('span', null, t('plan_effort')), effortSel);
+  effortRow.style.justifyContent = 'flex-start';
+  effortRow.style.marginTop = '8px';
+
   picker.onchange = async () => {
     const file = picker.files && picker.files[0];
     if (!file) return;
@@ -1376,12 +1387,20 @@ function planDialog() {
   scriptHead.hidden = true;
   const scriptBox = el('pre.planbox', null, '');
   scriptBox.hidden = true;
+  const criteriaList = el('ul', null, '');
+  criteriaList.hidden = true;
   let current = null;
   const runBtn = button(t('plan_run'), async () => {
     if (!current) return;
     status.textContent = t('plan_doing');
-    const done = await attempt(() => api('/api/plan/run', { goal: current.goal, text: current.text, script: current.script || undefined, attachment: attached ? attached.path : undefined }));
-    if (done) status.textContent = done.message || t('plan_ready');
+    const done = await attempt(() => api('/api/plan/run', { goal: current.goal, text: current.text, script: current.script || undefined, effort: effortSel.value, attachment: attached ? attached.path : undefined }));
+    if (done) {
+      let msg = done.message || t('plan_ready');
+      if (Array.isArray(done.verify) && done.verify.length) {
+        msg += ' · ' + t('plan_checks') + ': ' + done.verify.filter((v) => v.ok).length + '/' + done.verify.length;
+      }
+      status.textContent = msg;
+    }
   }, true);
   runBtn.hidden = true;
   const askBtn = button(t('plan_ask'), async () => {
@@ -1389,7 +1408,7 @@ function planDialog() {
     if (!text) { status.textContent = t('plan_need_goal'); return; }
     status.textContent = t('plan_asking');
     runBtn.hidden = true;
-    const plan = await attempt(() => api('/api/plan', { goal: text, attachment: attached ? attached.path : undefined }));
+    const plan = await attempt(() => api('/api/plan', { goal: text, effort: effortSel.value, attachment: attached ? attached.path : undefined }));
     if (!plan) { status.textContent = ''; return; }
     current = plan;
     planBox.textContent = plan.text || '';
@@ -1399,13 +1418,15 @@ function planDialog() {
     scriptBox.hidden = !plan.script;
     scriptHead.hidden = !plan.script;
     status.textContent = plan.app === 'blender' ? t('plan_blender_ready') : t('plan_ready');
+    criteriaList.replaceChildren(...(plan.criteria || []).map((c) => el('li', null, c)));
+    criteriaList.hidden = !(plan.criteria && plan.criteria.length);
     runBtn.hidden = false;
   }, true);
   dialog.replaceChildren(
     el('h2', null, t('plan_title')),
-    goal, attachRow, status,
+    goal, attachRow, effortRow, status,
     planHead, planBox,
-    scriptHead, scriptBox,
+    scriptHead, scriptBox, criteriaList,
     el('div.row', null, button(t('cancel'), () => dialog.close()), askBtn, runBtn));
   dialog.showModal();
   goal.focus();

@@ -458,12 +458,25 @@ async fn api_model_connect(State(state): State<Arc<AppState>>, Json(body): Json<
 /// Ask the chosen brain how to do something ("make a chair in
 /// Blender"): returns the step-by-step plan and, when one fits, a
 /// ready script. Nothing runs yet — the dashboard shows the plan first.
+fn effort_of(body: &Value) -> Result<crate::pipeline::Effort, ApiError> {
+    match body_str(body, "effort") {
+        None => Ok(crate::pipeline::Effort::Medium),
+        Some(s) => crate::pipeline::Effort::parse(&s).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("unknown effort '{s}' (use low, medium, high, xhigh or max)"),
+            )
+        }),
+    }
+}
+
 async fn api_plan(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
     let goal = body_str(&body, "goal").unwrap_or_default();
     let attachment = body_str(&body, "attachment").filter(|s| !s.trim().is_empty());
+    let effort = effort_of(&body)?;
     let view = state
         .desk
-        .make_plan(&goal, attachment.as_deref())
+        .make_plan(&goal, attachment.as_deref(), effort)
         .await
         .map_err(refused)?;
     Ok(Json(view))
@@ -482,7 +495,7 @@ async fn api_plan_run(
     let attachment = body_str(&body, "attachment").filter(|s| !s.trim().is_empty());
     let view = state
         .desk
-        .run_plan(&goal, &text, script.as_deref(), attachment.as_deref())
+        .run_plan(&goal, &text, script.as_deref(), attachment.as_deref(), effort_of(&body)?)
         .await
         .map_err(refused)?;
     Ok(Json(view))

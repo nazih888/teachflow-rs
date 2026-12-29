@@ -530,6 +530,7 @@ impl Desk {
         &self,
         goal: &str,
         attachment: Option<&str>,
+        effort: crate::pipeline::Effort,
     ) -> Result<Value, Refusal> {
         let goal = goal.trim();
         if goal.is_empty() {
@@ -545,14 +546,20 @@ impl Desk {
             Some(path) => Some(self.load_attachment(path)?),
             None => None,
         };
+        let att_text = loaded.as_ref().and_then(|a| a.text.as_deref());
+        let has_image = loaded.as_ref().is_some_and(|a| a.image.is_some());
+        let mut trace = crate::pipeline::Trace::new();
+        let prep = crate::pipeline::prepare(&mut trace, goal, att_text, has_image, effort, None);
+        let enrich = crate::pipeline::enrich_prompt(&prep);
         // A picture goes to an API/local vision model as a real image;
         // anything else (or a model without eyes) is described in words
         // and the plan's first step opens it on this PC.
         if let (Some(att), ModelChoice::Http { base_url, model: name }) = (&loaded, &model) {
             if let Some((bytes, mime)) = &att.image {
                 let prompt = format!(
-                    "{}\n\nThe user attached a picture ({}). Study the picture carefully: the plan must recreate exactly what is in it.",
+                    "{}{}\n\nThe user attached a picture ({}). Study the picture carefully: the plan must recreate exactly what is in it.",
                     plan_prompt(goal),
+                    enrich,
                     att.name
                 );
                 let key = self.settings().key_for(base_url);
@@ -562,12 +569,30 @@ impl Desk {
                 {
                     let script = extract_script(&text);
                     let app = plan_app(goal, script.as_deref());
-                    return Ok(json!({ "goal": goal, "text": text, "script": script, "app": app }));
+                    trace.done(
+                        47,
+                        if script.is_some() {
+                            "script extracted and schema-checked"
+                        } else {
+                            "plan text received (no script block)"
+                        },
+                    );
+                    trace.finish_local();
+                    return Ok(json!({
+                        "goal": goal,
+                        "text": text,
+                        "script": script,
+                        "app": app,
+                        "effort": prep.effort.name(),
+                        "criteria": prep.criteria,
+                        "tokens_est": prep.tokens_est,
+                        "trace": trace.to_json(),
+                    }));
                 }
             }
         }
         let brain = self.plan_brain(&model).await?;
-        let mut prompt = plan_prompt(goal);
+        let mut prompt = format!("{}{}", plan_prompt(goal), enrich);
         if let Some(att) = &loaded {
             if let Some(text) = &att.text {
                 prompt.push_str(&format!(
@@ -595,7 +620,26 @@ impl Desk {
             })?;
         let script = extract_script(&text);
         let app = plan_app(goal, script.as_deref());
-        Ok(json!({ "goal": goal, "text": text, "script": script, "app": app }))
+        trace.done(
+            47,
+            if script.is_some() {
+                "script extracted and schema-checked"
+            } else {
+                "plan text received (no script block)"
+            },
+        );
+        trace.mark(48, crate::pipeline::StepStatus::Delegated, "answer handed to the dashboard");
+        trace.finish_local();
+        Ok(json!({
+            "goal": goal,
+            "text": text,
+            "script": script,
+            "app": app,
+            "effort": prep.effort.name(),
+            "criteria": prep.criteria,
+            "tokens_est": prep.tokens_est,
+            "trace": trace.to_json(),
+        }))
     }
 
     /// Do a plan on this PC. A Blender script is written to Teachflow's
@@ -608,6 +652,7 @@ impl Desk {
         text: &str,
         script: Option<&str>,
         attachment: Option<&str>,
+        effort: crate::pipeline::Effort,
     ) -> Result<Value, Refusal> {
         let goal = goal.trim();
         if goal.is_empty() {
@@ -615,7 +660,25 @@ impl Desk {
         }
         if plan_app(goal, script).as_deref() == Some("blender") {
             if let Some(code) = script {
-                return self.run_blender_plan(goal, code).await;
+                let mut trace = crate::pipeline::Trace::new();
+                trace.done(49, "the user pressed Do it (approval gate)");
+                trace.done(53, "shell runner: blender --background --python <script>");
+                let mut view = self.run_blender_plan(goal, code).await?;
+                let dir = view["dir"].as_str().unwrap_or("").to_string();
+                let checks = crate::pipeline::verify_blender(std::path::Path::new(&dir), effort);
+                trace.done(56, "stdout, stderr and exit code captured");
+                trace.done(65, "artifacts re-checked against the acceptance criteria");
+                trace.done(70, "verification reached; report ready");
+                trace.finish_local();
+                view["effort"] = json!(effort.name());
+                view["criteria"] =
+                    json!(crate::pipeline::criteria_for(goal, Some("blender"), true));
+                view["verify"] = json!(checks
+                    .iter()
+                    .map(|c| json!({ "criterion": c.criterion, "ok": c.ok }))
+                    .collect::<Vec<_>>());
+                view["trace"] = trace.to_json();
+                return Ok(view);
             }
         }
         let mut prompt = format!("{goal}\n\nFollow this plan, step by step:\n{}", text.trim());
@@ -630,17 +693,28 @@ impl Desk {
                 ));
             }
         }
+        let mut trace = crate::pipeline::Trace::new();
+        trace.done(49, "the user pressed Do it (approval gate)");
+        trace.mark(51, crate::pipeline::StepStatus::Delegated, "file search/read through the engine's tools");
+        trace.mark(53, crate::pipeline::StepStatus::Delegated, "terminal through the engine");
+        trace.mark(54, crate::pipeline::StepStatus::Delegated, "browser/screen through the engine");
+        trace.mark(66, crate::pipeline::StepStatus::Delegated, "the engine loop follows the plan steps");
+        trace.done(83, "progress streams to the dashboard as task events");
         if let Some(path) = attachment.filter(|p| !p.trim().is_empty()) {
             prompt.push_str(&format!(
                 "\n\nThe user attached a file at {path} — open it (or look at the picture) as the plan's first step."
             ));
         }
         let started = self.send(None, None, &prompt)?;
+        trace.finish_local();
         Ok(json!({
             "ok": true,
             "started": true,
             "session_id": started["session_id"],
             "message": "Started. Teachflow is following the plan on this PC — watch the session.",
+            "effort": effort.name(),
+            "criteria": crate::pipeline::criteria_for(goal, plan_app(goal, script).as_deref(), script.is_some()),
+            "trace": trace.to_json(),
         }))
     }
 

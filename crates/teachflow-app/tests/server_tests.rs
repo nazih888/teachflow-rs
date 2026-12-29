@@ -690,6 +690,55 @@ async fn an_attached_picture_is_sent_to_a_vision_model() {
 }
 
 #[tokio::test]
+async fn plan_effort_is_recorded_and_unknown_tiers_are_refused() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_openai(seen.clone(), |_| "1. build the chair".to_string()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), BrainSettings::default()).await;
+    let connected = server
+        .post(
+            "/api/model/connect",
+            json!({ "base_url": base, "model": "qwen2.5:3b-instruct" }),
+        )
+        .await;
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    let asked = server
+        .post(
+            "/api/plan",
+            json!({ "goal": "make a chair in Blender", "effort": "high" }),
+        )
+        .await;
+    assert_eq!(asked.status(), StatusCode::OK);
+    let plan: Value = asked.json().await.unwrap();
+    assert_eq!(plan["effort"], "high", "{plan}");
+    assert!(
+        plan["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().contains(".blend")),
+        "{plan}"
+    );
+    let trace = plan["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 100, "{plan}");
+    assert!(
+        trace.iter().all(|s| s["status"] != "pending"),
+        "{plan}"
+    );
+
+    let bad = server
+        .post(
+            "/api/plan",
+            json!({ "goal": "make a chair", "effort": "turbo" }),
+        )
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad.json().await.unwrap();
+    assert!(body["error"].as_str().unwrap().contains("effort"), "{body}");
+}
+
+#[tokio::test]
 async fn the_browser_panel_is_empty_until_a_chat_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), BrainSettings::default()).await;
