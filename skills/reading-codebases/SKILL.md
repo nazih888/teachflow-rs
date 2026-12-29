@@ -1,7 +1,7 @@
 ---
 name: Reading codebases
 description: Reading and navigating an unfamiliar codebase — map the structure, find entry points and the owner of each behavior, trace one path end-to-end before editing
-links: coding, implementation-planning
+links: coding, implementation-planning, teachflow-development, refactoring-safely
 ---
 
 Before changing code you don't know, build a mental map. Guessing where

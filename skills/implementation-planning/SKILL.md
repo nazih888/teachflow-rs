@@ -1,7 +1,7 @@
 ---
 name: Implementation planning
 description: Implementation planning for multi-step features — map files and responsibilities first, right-sized tasks each ending in a testable deliverable with its own check
-links: reading-codebases, test-driven-development, verification-before-completion
+links: reading-codebases, test-driven-development, verification-before-completion, writing-good-tests
 ---
 
 For a spec or feature spanning several steps, plan before touching code.
