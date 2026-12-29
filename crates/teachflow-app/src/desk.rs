@@ -1441,6 +1441,3 @@ fn tell(engine: &Engine, text: &str) -> Result<(), String> {
         None => engine.intervene(InterventionKind::Instruction, text),
     }
 }
-t),
-    }
-}
