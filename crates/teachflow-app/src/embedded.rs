@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use serde_json::Value;
 use teachflow_core::permissions::STATE_DIR;
 
