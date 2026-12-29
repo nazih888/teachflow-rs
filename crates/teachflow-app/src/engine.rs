@@ -3302,7 +3302,10 @@ impl Engine {
                     ),
                     _ => prompt,
                 };
-            let prompt = format!("{}\n\n---\n{prompt}", crate::canvas::drive_block());
+            // The drive goes last: chat brains recognize decision prompts
+            // by their header at the very start and strip the rules that
+            // were already sent once — a prefix would defeat that.
+            let prompt = format!("{prompt}\n\n---\n{}", crate::canvas::drive_block());
             let _turn_nonce = self.new_turn_nonce();
             let brain = self.current_brain();
             let answer = match self.until_stopped(brain.decide(&prompt, &world)).await {
