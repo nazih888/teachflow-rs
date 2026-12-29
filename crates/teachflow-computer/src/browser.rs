@@ -746,6 +746,10 @@ impl BrowserAdapter {
         match action {
             ComputerAction::Navigate { tab_id, url } => self.action_navigate(tab_id, url).await,
             ComputerAction::Click { tab_id, ref_id } => self.action_click(tab_id, ref_id).await,
+            ComputerAction::DoubleClick { tab_id, ref_id } => {
+                self.action_double_click(tab_id, ref_id).await
+            }
+            ComputerAction::Hover { tab_id, ref_id } => self.action_hover(tab_id, ref_id).await,
             ComputerAction::TypeText { tab_id, ref_id, text } => {
                 self.action_type(tab_id, ref_id, text).await
             }
@@ -910,6 +914,87 @@ impl BrowserAdapter {
     }
 
     async fn action_click(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
+        self.click_impl(tab_id, ref_id, false).await
+    }
+
+    async fn action_double_click(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+    ) -> ComputerResult<ActionResult> {
+        self.click_impl(tab_id, ref_id, true).await
+    }
+
+    /// Hover: move the mouse over the element and dwell, so hover menus
+    /// open and hover-only controls appear for the next observation.
+    async fn action_hover(&self, tab_id: &str, ref_id: &str) -> ComputerResult<ActionResult> {
+        let mut client = self.connect(tab_id).await?;
+        let info = match self.ensure_visible(&mut client, ref_id).await {
+            Ok(v) => v,
+            Err(err) => {
+                client.close().await;
+                return Err(err);
+            }
+        };
+        let ox = info.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let oy = info.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let width = info.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let height = info.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if width < 1.0 || height < 1.0 {
+            client.close().await;
+            return Err(ComputerError::ElementNotFound(format!(
+                "{ref_id} has no hoverable size"
+            )));
+        }
+        let (x, y, verified) = match self
+            .verified_click_point(&mut client, ref_id, ox, oy, width, height)
+            .await
+        {
+            Some((px, py, hit)) => (px, py, Some(hit)),
+            None => (ox + width / 2.0, oy + height / 2.0, None),
+        };
+        let label = info
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let role = info
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await
+            .map_err(ComputerError::Cdp)?;
+        // Dwell: hover menus animate in — give them a moment, then let
+        // the engine's post-action observation capture what appeared.
+        sleep(Duration::from_millis(450)).await;
+        client.close().await;
+        let cover_note = if verified == Some(false) {
+            "; warning: the hover point is covered by another element — hovering may reveal nothing"
+        } else {
+            ""
+        };
+        let mut out = ActionResult::ok(format!(
+            "Hovering [{ref_id}] {role} \"{label}\" at ({x:.0}, {y:.0}){cover_note}"
+        ));
+        out.data = json!({
+            "ref": ref_id, "label": label, "role": role,
+            "point": [x, y], "verified_hit": verified
+        });
+        Ok(out)
+    }
+
+    async fn click_impl(
+        &self,
+        tab_id: &str,
+        ref_id: &str,
+        double: bool,
+    ) -> ComputerResult<ActionResult> {
         let mut client = self.connect(tab_id).await?;
         let info = match self.ensure_visible(&mut client, ref_id).await {
             Ok(v) => v,
@@ -954,26 +1039,32 @@ impl BrowserAdapter {
             .await
             .map_err(ComputerError::Cdp)?;
         sleep(Duration::from_millis(25)).await;
-        client
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed", "x": x, "y": y,
-                    "button": "left", "buttons": 1, "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(ComputerError::Cdp)?;
-        client
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased", "x": x, "y": y,
-                    "button": "left", "buttons": 0, "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(ComputerError::Cdp)?;
+        let presses = if double { 2 } else { 1 };
+        for press in 1..=presses {
+            if press > 1 {
+                sleep(Duration::from_millis(70)).await;
+            }
+            client
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mousePressed", "x": x, "y": y,
+                        "button": "left", "buttons": 1, "clickCount": press
+                    }),
+                )
+                .await
+                .map_err(ComputerError::Cdp)?;
+            client
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseReleased", "x": x, "y": y,
+                        "button": "left", "buttons": 0, "clickCount": press
+                    }),
+                )
+                .await
+                .map_err(ComputerError::Cdp)?;
+        }
         sleep(Duration::from_millis(120)).await;
         let ready = Self::wait_ready_client(&mut client, Duration::from_secs(8)).await;
         let (url, title) = self.page_info(&mut client).await;
@@ -984,8 +1075,9 @@ impl BrowserAdapter {
         } else {
             ""
         };
+        let verb = if double { "Double-clicked" } else { "Clicked" };
         let mut out = ActionResult::ok(format!(
-            "Clicked [{ref_id}] {} \"{}\"; now on {} — \"{}\"{}",
+            "{verb} [{ref_id}] {} \"{}\"; now on {} — \"{}\"{}",
             role,
             label,
             if url.is_empty() { "(unknown address)" } else { &url },
@@ -997,7 +1089,7 @@ impl BrowserAdapter {
         out.data = json!({
             "ref": ref_id, "label": label, "role": role,
             "url": url, "title": title, "ready": ready, "details": details.summary(),
-            "point": [x, y], "verified_hit": verified
+            "point": [x, y], "verified_hit": verified, "double": double
         });
         Ok(out)
     }

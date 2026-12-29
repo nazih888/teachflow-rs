@@ -487,6 +487,8 @@ fn canonical_tool(tool: &str) -> String {
         "screenshot_screen" | "look_at_screen" | "screen" | "observe_desktop" | "see_screen"
         | "look_screen" => "observe_screen",
         "click_screen" | "desktop_click" | "mouse_click" | "click_desktop" => "click_at",
+        "doubleclick" | "dblclick" | "double_click_at" => "double_click",
+        "mouse_over" | "hover_over" | "mouseover" | "move_mouse" => "hover",
         "type_screen" | "type_desktop" | "desktop_type" | "type_on_computer" => "type_on_screen",
         "press_screen" | "press_key_screen" | "desktop_press" | "hotkey_screen" => "press_on_screen",
         "done" | "complete" | "finish_task" | "task_complete" => "finish",
@@ -579,6 +581,10 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
         }
         "close_tab" => required_string(map, "tab_id"),
         "click" => {
+            required_string(map, "tab_id");
+            required_string(map, "ref");
+        }
+        "double_click" | "hover" => {
             required_string(map, "tab_id");
             required_string(map, "ref");
         }
@@ -832,7 +838,7 @@ fn normalize_action(action: &mut Value) -> Result<(), String> {
         "list_tabs" | "list_files" | "terminal_list_jobs" => {}
         other => {
             return Err(format!(
-                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, list_dir, copy_file, move_file, delete_path, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
+                "unknown tool '{other}'. Supported tools: observe, navigate, open_tab, close_tab, list_tabs, click, double_click, hover, type_text, press, scroll, select_option, upload_file, download, extract_text, screenshot, wait, read_file, write_file, edit_file, list_files, search_files, terminal_exec, terminal_spawn, terminal_write, terminal_read, terminal_list_jobs, terminal_kill, list_dir, copy_file, move_file, delete_path, sign_in, sign_up, observe_screen, click_at, type_on_screen, press_on_screen, launch_app, ask_user, finish"
             ));
         }
     }
@@ -1107,6 +1113,8 @@ pub fn fill_action_defaults(action: &mut ComputerAction, world: &WorldState) {
     match action {
         ComputerAction::Navigate { tab_id, .. }
         | ComputerAction::Click { tab_id, .. }
+        | ComputerAction::DoubleClick { tab_id, .. }
+        | ComputerAction::Hover { tab_id, .. }
         | ComputerAction::TypeText { tab_id, .. }
         | ComputerAction::Press { tab_id, .. }
         | ComputerAction::SelectOption { tab_id, .. }
@@ -1125,6 +1133,8 @@ pub fn fill_action_defaults(action: &mut ComputerAction, world: &WorldState) {
     }
     match action {
         ComputerAction::Click { ref_id, .. }
+        | ComputerAction::DoubleClick { ref_id, .. }
+        | ComputerAction::Hover { ref_id, .. }
         | ComputerAction::TypeText { ref_id, .. }
         | ComputerAction::SelectOption { ref_id, .. }
         | ComputerAction::UploadFile { ref_id, .. }
@@ -1515,6 +1525,16 @@ fn prose_decision(text: &str, world: &WorldState) -> Option<BrainDecision> {
                 || window.contains("press")
                 || window.contains("open")
                 || window.contains("select");
+            let hovering = window.contains("hover")
+                || window.contains("mouse over")
+                || window.contains("move the mouse")
+                || window.contains("move your mouse");
+            if hovering && !typing {
+                return Some(mk(ComputerAction::Hover {
+                    tab_id: tab.clone(),
+                    ref_id,
+                }));
+            }
             if typing {
                 if let Some(typed) = quoted_text(text) {
                     return Some(mk(ComputerAction::TypeText {
@@ -1525,6 +1545,12 @@ fn prose_decision(text: &str, world: &WorldState) -> Option<BrainDecision> {
                 }
             }
             if clicking {
+                if window.contains("double") {
+                    return Some(mk(ComputerAction::DoubleClick {
+                        tab_id: tab.clone(),
+                        ref_id,
+                    }));
+                }
                 return Some(mk(ComputerAction::Click {
                     tab_id: tab.clone(),
                     ref_id,
@@ -1767,6 +1793,41 @@ mod tests {
             &searching.action,
             Some(ComputerAction::TypeText { ref_id, text, .. }) if ref_id == "e5" && text == "wireless headphones"
         ));
+    }
+
+    #[test]
+    fn prose_double_click_and_hover_become_actions() {
+        let w = world_with_elements();
+        let dbl = parse_decision("Double-click [e2] to open the folder.", &w).unwrap();
+        assert!(matches!(
+            dbl.action,
+            Some(ComputerAction::DoubleClick { ref ref_id, .. }) if ref_id == "e2"
+        ));
+        let hov = parse_decision("Hover over [e2] to reveal the menu.", &w).unwrap();
+        assert!(matches!(
+            hov.action,
+            Some(ComputerAction::Hover { ref ref_id, .. }) if ref_id == "e2"
+        ));
+    }
+
+    #[test]
+    fn json_double_click_and_hover_parse() {
+        let text = r#"{"action":{"tool":"double_click","ref":"e3"}}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::DoubleClick { tab_id, ref_id } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e3");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let text = r#"{"action":{"tool":"hover","ref":"e4"}}"#;
+        match parse_decision(text, &world()).unwrap().action.unwrap() {
+            ComputerAction::Hover { tab_id, ref_id } => {
+                assert_eq!(tab_id, "tab1");
+                assert_eq!(ref_id, "e4");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 
     #[test]

@@ -451,6 +451,7 @@ pub fn publication_reason(
 ) -> Option<String> {
     match action {
         ComputerAction::Click { .. }
+        | ComputerAction::DoubleClick { .. }
         | ComputerAction::Press { .. }
         | ComputerAction::Download { .. }
         | ComputerAction::SelectOption { .. } => {}
@@ -533,6 +534,7 @@ pub fn action_is_mutating(action: &ComputerAction) -> bool {
             | ComputerAction::Screenshot { .. }
             | ComputerAction::Wait { .. }
             | ComputerAction::Scroll { .. }
+            | ComputerAction::Hover { .. }
             | ComputerAction::ReadFile { .. }
             | ComputerAction::ListFiles
             | ComputerAction::SearchFiles { .. }
@@ -1091,6 +1093,16 @@ pub fn check_action(
             let element = check_ref_target(action, world, &mut b);
             gate_form_submit(element.as_ref(), &mut b);
         }
+        ComputerAction::DoubleClick { .. } => {
+            let element = check_ref_target(action, world, &mut b);
+            gate_form_submit(element.as_ref(), &mut b);
+        }
+        ComputerAction::Hover { tab_id, .. } => {
+            if let Some(reason) = tab_denial(permissions, tab_id) {
+                b.deny(reason);
+            }
+            check_ref_target(action, world, &mut b);
+        }
         ComputerAction::TypeText { tab_id, .. } => {
             if let Some(reason) = tab_denial(permissions, tab_id) {
                 b.deny(reason);
@@ -1320,6 +1332,7 @@ pub fn check_action(
         let is_ui_action = matches!(
             action,
             ComputerAction::Click { .. }
+                | ComputerAction::DoubleClick { .. }
                 | ComputerAction::Press { .. }
                 | ComputerAction::Download { .. }
                 | ComputerAction::SelectOption { .. }

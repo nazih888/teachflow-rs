@@ -1191,6 +1191,21 @@ pub enum ComputerAction {
         #[serde(rename = "ref")]
         ref_id: String,
     },
+    /// Double-click an element (file rows, calendar cells, words in a
+    /// document...). Same verified targeting and safety gates as Click.
+    DoubleClick {
+        tab_id: String,
+        #[serde(rename = "ref")]
+        ref_id: String,
+    },
+    /// Move the mouse over an element and dwell — opens hover menus and
+    /// reveals hover-only controls for the next observation. Clicks
+    /// nothing; mutates nothing.
+    Hover {
+        tab_id: String,
+        #[serde(rename = "ref")]
+        ref_id: String,
+    },
     TypeText {
         tab_id: String,
         #[serde(rename = "ref")]
@@ -1383,6 +1398,8 @@ impl ComputerAction {
             ComputerAction::CloseTab { .. } => "close_tab",
             ComputerAction::ListTabs => "list_tabs",
             ComputerAction::Click { .. } => "click",
+            ComputerAction::DoubleClick { .. } => "double_click",
+            ComputerAction::Hover { .. } => "hover",
             ComputerAction::TypeText { .. } => "type_text",
             ComputerAction::Press { .. } => "press",
             ComputerAction::Scroll { .. } => "scroll",
@@ -1426,6 +1443,8 @@ impl ComputerAction {
             ComputerAction::Navigate { tab_id, .. }
             | ComputerAction::CloseTab { tab_id }
             | ComputerAction::Click { tab_id, .. }
+            | ComputerAction::DoubleClick { tab_id, .. }
+            | ComputerAction::Hover { tab_id, .. }
             | ComputerAction::TypeText { tab_id, .. }
             | ComputerAction::Press { tab_id, .. }
             | ComputerAction::Scroll { tab_id, .. }
@@ -1442,6 +1461,8 @@ impl ComputerAction {
     pub fn ref_id(&self) -> Option<&str> {
         match self {
             ComputerAction::Click { ref_id, .. }
+            | ComputerAction::DoubleClick { ref_id, .. }
+            | ComputerAction::Hover { ref_id, .. }
             | ComputerAction::TypeText { ref_id, .. }
             | ComputerAction::SelectOption { ref_id, .. }
             | ComputerAction::UploadFile { ref_id, .. }
@@ -1456,6 +1477,10 @@ impl ComputerAction {
     pub fn signature(&self) -> String {
         match self {
             ComputerAction::Click { tab_id, ref_id } => format!("click:{tab_id}:{ref_id}"),
+            ComputerAction::DoubleClick { tab_id, ref_id } => {
+                format!("double_click:{tab_id}:{ref_id}")
+            }
+            ComputerAction::Hover { tab_id, ref_id } => format!("hover:{tab_id}:{ref_id}"),
             ComputerAction::TypeText { tab_id, ref_id, text } => {
                 let preview: String = text.chars().take(40).collect();
                 format!("type:{tab_id}:{ref_id}:{preview}")

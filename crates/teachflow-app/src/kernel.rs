@@ -170,6 +170,139 @@ fn heal_text(text: &str) -> (String, bool) {
     (healed, changed)
 }
 
+
+/// Technologies the kernel watches for in a workspace, by manifest or
+/// signature filename. Filename-only on purpose: free, instant and safe
+/// on watch-class hardware — no file contents are read.
+pub fn scout_techs(file_names: &[String]) -> Vec<&'static str> {
+    fn push(techs: &mut Vec<&'static str>, tech: &'static str) {
+        if !techs.contains(&tech) {
+            techs.push(tech);
+        }
+    }
+    let has = |name: &str| file_names.iter().any(|f| f == name);
+    let ends = |suffix: &str| file_names.iter().any(|f| f.ends_with(suffix));
+    let mut techs: Vec<&'static str> = Vec::new();
+    if has("Cargo.toml") || ends(".rs") {
+        push(&mut techs, "Rust");
+    }
+    if has("package.json")
+        || ends(".ts")
+        || ends(".tsx")
+        || ends(".js")
+        || ends(".jsx")
+        || ends(".mjs")
+    {
+        push(&mut techs, "JavaScript/TypeScript (Node)");
+    }
+    if has("requirements.txt") || has("pyproject.toml") || has("setup.py") || ends(".py") {
+        push(&mut techs, "Python");
+    }
+    if has("go.mod") {
+        push(&mut techs, "Go");
+    }
+    if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
+        push(&mut techs, "Java/Kotlin (JVM)");
+    }
+    if ends(".csproj") || ends(".sln") {
+        push(&mut techs, ".NET");
+    }
+    if has("Gemfile") {
+        push(&mut techs, "Ruby");
+    }
+    if has("composer.json") {
+        push(&mut techs, "PHP");
+    }
+    if has("Dockerfile") {
+        push(&mut techs, "Docker");
+    }
+    if has("Makefile") || has("makefile") {
+        push(&mut techs, "Make");
+    }
+    if ends(".html") {
+        push(&mut techs, "HTML/CSS");
+    }
+    if ends(".sh") {
+        push(&mut techs, "Shell scripting");
+    }
+    techs
+}
+
+/// The relevance query for skill picking: the goal, enriched with the
+/// technologies the scout found in this workspace.
+pub fn scout_query(goal: &str, techs: &[&str]) -> String {
+    if techs.is_empty() {
+        goal.to_string()
+    } else {
+        format!("{goal} {}", techs.join(" "))
+    }
+}
+
+/// Remember technologies seen in workspaces, in the Canvas
+/// "Technology watch" section — deduplicated and capped. This is where
+/// the kernel decides new technology goes: the watch list, so future
+/// plans and skill picks treat it as known territory.
+pub fn watch_techs(state_dir: &Path, techs: &[&str]) {
+    if techs.is_empty() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        heal(state_dir);
+        let path = canvas::canvas_path(state_dir);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|_| canvas::HEADER.to_string());
+        let marker = "## Technology watch";
+        let mut known: Vec<String> = Vec::new();
+        let (before, after): (String, String) = match text.find(marker) {
+            Some(start) => {
+                let rest = &text[start + marker.len()..];
+                let (section, after) = match rest.find("\n## ") {
+                    Some(i) => (&rest[..i], &rest[i + 1..]),
+                    None => (rest, ""),
+                };
+                for line in section.lines() {
+                    if let Some(name) = line.trim().strip_prefix("- ") {
+                        known.push(name.trim().to_string());
+                    }
+                }
+                (text[..start].to_string(), after.to_string())
+            }
+            None => (text.clone(), String::new()),
+        };
+        let mut fresh: Vec<&str> = Vec::new();
+        for tech in techs {
+            if !known.iter().any(|k| k == tech) && !fresh.contains(tech) {
+                fresh.push(tech);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        known.extend(fresh.iter().map(|t| t.to_string()));
+        if known.len() > 40 {
+            known.drain(..known.len() - 40);
+        }
+        let mut section = String::from(marker);
+        section.push_str(
+            "\nTechnologies Teachflow has seen in its workspaces. Matching skills are prioritized for these.\n",
+        );
+        for name in &known {
+            section.push_str(&format!("- {name}\n"));
+        }
+        section.push('\n');
+        let mut rebuilt = before;
+        if !rebuilt.is_empty() && !rebuilt.ends_with("\n\n") {
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str(&section);
+        rebuilt.push_str(&after);
+        if canvas::atomic_write(&path, &rebuilt).is_ok() {
+            // Re-enforce every kernel invariant (caps included).
+            heal(state_dir);
+        }
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +390,38 @@ mod tests {
         assert!(line.contains("Learning kernel"), "{line}");
         assert!(line.contains("1 lessons"), "{line}");
         assert!(line.contains("healthy"), "{line}");
+    }
+
+    #[test]
+    fn scout_detects_workspace_technologies() {
+        let names: Vec<String> = [
+            "Cargo.toml",
+            "index.html",
+            "main.py",
+            "Dockerfile",
+            "package.json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let techs = scout_techs(&names);
+        assert!(techs.contains(&"Rust"), "{techs:?}");
+        assert!(techs.contains(&"Docker"), "{techs:?}");
+        assert!(techs.contains(&"Python"), "{techs:?}");
+        assert!(techs.contains(&"JavaScript/TypeScript (Node)"), "{techs:?}");
+        let query = scout_query("fix the build", &techs);
+        assert!(query.contains("fix the build") && query.contains("Rust"), "{query}");
+    }
+
+    #[test]
+    fn watch_techs_remembers_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        watch_techs(dir.path(), &["Rust"]);
+        watch_techs(dir.path(), &["Rust", "Docker"]);
+        watch_techs(dir.path(), &["Rust", "Docker"]);
+        let text = std::fs::read_to_string(canvas::canvas_path(dir.path())).unwrap();
+        assert!(text.contains("## Technology watch"), "{text}");
+        assert_eq!(text.matches("- Rust").count(), 1, "{text}");
+        assert_eq!(text.matches("- Docker").count(), 1, "{text}");
     }
 }

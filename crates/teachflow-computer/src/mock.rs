@@ -379,6 +379,14 @@ impl AgentComputer for MockComputer {
             ComputerAction::Click { tab_id, ref_id } => {
                 Ok(self.mutate(tab_id, action, format!("Clicked [{ref_id}]")))
             }
+            ComputerAction::DoubleClick { tab_id, ref_id } => Ok(self.mutate(
+                tab_id,
+                action,
+                format!("Double-clicked [{ref_id}]"),
+            )),
+            ComputerAction::Hover { ref_id, .. } => {
+                Ok(ActionResult::ok(format!("Hovering over [{ref_id}]")))
+            }
             ComputerAction::TypeText { tab_id, ref_id, text } => Ok(self.mutate(
                 tab_id,
                 action,

@@ -2555,7 +2555,26 @@ impl Engine {
             let baseline = intent::baseline_spec(&raw_goal);
             let mut analysis_prompt = ctx.build_analysis_prompt(&raw_goal, &baseline);
             if let Some(home) = &self.options.home {
-                let block = crate::skills::prompt_block(home, &raw_goal);
+                // Kernel scout: detect this workspace's technologies,
+                // remember new ones in the Canvas technology watch, and
+                // let matching skills win the relevance pick.
+                let file_names: Vec<String> = self
+                    .files
+                    .list_files()
+                    .map(|entries| entries.iter().map(|e| e.name.clone()).collect())
+                    .unwrap_or_default();
+                let techs = crate::kernel::scout_techs(&file_names);
+                if !techs.is_empty() {
+                    if let Ok(state_dir) = self.files.state_dir() {
+                        crate::kernel::watch_techs(&state_dir, &techs);
+                    }
+                    analysis_prompt.push_str(&format!(
+                        "\n\nKernel scout — technologies detected in this workspace: {}. New technologies are remembered (Canvas technology watch) and matching skills prioritized.\n",
+                        techs.join(", ")
+                    ));
+                }
+                let query = crate::kernel::scout_query(&raw_goal, &techs);
+                let block = crate::skills::prompt_block(home, &query);
                 if !block.is_empty() {
                     analysis_prompt.push_str(&block);
                 }
@@ -4057,6 +4076,7 @@ impl Engine {
                             needs_sync = true;
                         }
                         ComputerAction::Click { .. }
+                        | ComputerAction::DoubleClick { .. }
                         | ComputerAction::Press { .. }
                         | ComputerAction::Download { .. } => {
                             needs_sync = true;
@@ -4093,6 +4113,8 @@ impl Engine {
                     let post_tab: Option<Option<String>> = match &action {
                         ComputerAction::Navigate { tab_id, .. }
                         | ComputerAction::Click { tab_id, .. }
+                        | ComputerAction::DoubleClick { tab_id, .. }
+                        | ComputerAction::Hover { tab_id, .. }
                         | ComputerAction::Press { tab_id, .. }
                         | ComputerAction::SelectOption { tab_id, .. }
                         | ComputerAction::UploadFile { tab_id, .. }

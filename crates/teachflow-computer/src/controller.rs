@@ -245,6 +245,8 @@ impl AgentComputer for ComputerController {
             | ComputerAction::Observe { .. }
             | ComputerAction::Navigate { .. }
             | ComputerAction::Click { .. }
+            | ComputerAction::DoubleClick { .. }
+            | ComputerAction::Hover { .. }
             | ComputerAction::TypeText { .. }
             | ComputerAction::Press { .. }
             | ComputerAction::Scroll { .. }

@@ -28,7 +28,7 @@ pub(crate) const MAX_FILE_CHARS: usize = 48_000;
 /// approach instead of repeating it. Quality and speed are not extras;
 /// they are how the next attempt gets better than the last.
 pub fn drive_block() -> &'static str {
-    "DRIVE — be thirsty: reach the goal completely, and prove it with evidence before saying done. Prefer the fewest reliable steps: search boxes, shortcuts and direct addresses beat long click trails; batch independent reads. Reuse the Canvas lessons and skills above before inventing a new way. If a click or step has no effect, change approach — never repeat the same thing and hope. Quality first, speed second, shortcuts never at the cost of either. When something unexpected happens, note the lesson so it is never paid for twice."
+    "DRIVE — be thirsty: reach the goal completely, and prove it with evidence before saying done. Prefer the fewest reliable steps: search boxes, shortcuts and direct addresses beat long click trails; batch independent reads. Reuse the Canvas lessons and skills above before inventing a new way. If a click or step has no effect, change approach — never repeat the same thing and hope. Quality first, speed second, shortcuts never at the cost of either. Look for better skills and technology as you work — the kernel scouts the workspace, remembers every new technology it finds, and prioritizes matching skills. When something unexpected happens, note the lesson so it is never paid for twice."
 }
 
 
